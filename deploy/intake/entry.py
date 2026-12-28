@@ -378,6 +378,10 @@ def run(args):
                     **({"limited_history": True} if "segment" in receipt else {}))
     if args.action == "first-batch":
         from .batch import prepare
+        from .transfer import historical
+        view = historical(args.trust)
+        if view is not None:
+            return view
         batch = prepare(args.trust)
         unknown = any(frame(a)["status"] == "unknown" for a in batch.attempts)
         return dict(result="read-original" if unknown else "verified-inputs", imported=False, admitted=False,

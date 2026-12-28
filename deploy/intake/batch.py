@@ -175,7 +175,7 @@ def notice_facts(ctx, row):
     return facts, signals
 
 
-def ordinary_attempts(ctx, events):
+def notice_history(ctx, events):
     """Project occupied keys and their outstanding inbox checks. Neither alone confirms a batch."""
     attempts, issues, unknown, messages, inbox = {}, {}, {}, {}, []
     for event in events:
@@ -240,20 +240,29 @@ def ordinary_attempts(ctx, events):
                         UNKNOWN)
                 inbox.append((row, at, issues[key], known))
         attempt.update(status=name, evidence=fingerprint(row))
+    return attempts, tuple(inbox)
+
+
+def ordinary_attempts(ctx, events):
+    attempts, inbox = notice_history(ctx, events)
     require(all(a.get("status") not in (None, "unknown") for a in attempts.values()), UNKNOWN)
-    return tuple(wire(a) for a in attempts.values()), tuple(inbox)
+    return tuple(wire(a) for a in attempts.values()), inbox
 
 
 def checked_attempts(ctx, events):
-    """Replay literal clocks locally. Only the original monitor can resolve digest-only receipts."""
     attempts, inbox = ordinary_attempts(ctx, events)
+    return attempts, missing_receipts(inbox)
+
+
+def missing_receipts(inbox):
+    """Replay literal clocks locally. Only the original monitor can resolve digest-only receipts."""
     if inbox:
         require(callable(getattr(goal.Goal, "check_local_mail", None))
                 and callable(getattr(goal_native, "check_mail_time", None)), UNKNOWN)
     for row, at, issue, known in inbox:
         if "clock" in row:
             goal_native.check_mail_time(row["clock"], issue["issued_at"], at, known=known)
-    return attempts, tuple(entry for entry in inbox if "clock" not in entry[0])
+    return tuple(entry for entry in inbox if "clock" not in entry[0])
 
 
 def history(ctx, head, records):
@@ -872,6 +881,20 @@ def check_holder(watch, source, batch, records):
                 require(all(row[k] != holder[k] for k in ("session", "taskId", "dispatchId")), HOLDER)
 
 
+def read_index(watch, identity):
+    c = watch.watch.config
+    batch = fields(sources.fact(watch.trust, "goal-batch", MISSING),
+                   "link holder at through series decision originals head attempts pending"
+                   + (" observations coverage" if "handover" in c else ""),
+                   "segment" if "origin_route" in c else "")
+    start = goal.now_ms()
+    require(batch["link"] == watch.link and type(batch["at"]) is type(batch["through"]) is int
+            and batch["at"] <= start < batch["through"] <= batch["at"] + MAX_AGE * 1000, DRIFT)
+    through = goal_link.earliest(batch["through"], identity["through"] * 1000, goal_link.command_limit())
+    batch_clock.begin(start, through)
+    return batch, start, through
+
+
 @batch_clock.serial()
 def prepare(trust):
     """Project to the single existing holder. Do not enroll, append, check, send or assume import."""
@@ -880,16 +903,8 @@ def prepare(trust):
     watch = goal_link.Watch(trust, identity["subject"], expected=ports.scope, until=identity["through"] * 1000)
     ctx, source = watch.watch, watch.source()
     delegated = "handover" in ctx.config
-    batch = fields(sources.fact(trust, "goal-batch", MISSING),
-                   "link holder at through series decision originals head attempts pending"
-                   + (" observations coverage" if delegated else ""),
-                   "segment" if "origin_route" in ctx.config else "")
-    start = goal.now_ms()
-    require(batch["link"] == watch.link and identity["session"] == ctx.config["coordinator"]
-            and type(batch["at"]) is type(batch["through"]) is int
-            and batch["at"] <= start < batch["through"] <= batch["at"] + MAX_AGE * 1000, DRIFT)
-    through = goal_link.earliest(batch["through"], identity["through"] * 1000, goal_link.command_limit())
-    batch_clock.begin(start, through)
+    require(identity["session"] == ctx.config["coordinator"], DRIFT)
+    batch, start, through = read_index(watch, identity)
     require(batch["pending"] == [], UNKNOWN)
     records = originals(watch, batch)
     require(batch["head"] is not None or not any(r["kind"] == "admitted" for r in records.values()), UNKNOWN)

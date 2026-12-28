@@ -1,4 +1,4 @@
-"""Read a single enrolled handoff from the calling coordinator's original Run.
+"""Read an enrolled Run handoff or a direct transfer to the calling coordinator's chat.
 
 The original is the full inbox row. The independent non-consuming check has an object payload
 and no clocks. Keep it separate and compare only the common fields. No mail is ever executed.
@@ -76,7 +76,11 @@ def check_window(response, args):
     for part in orca.command_parts(response):
         require(goal_native.no_failure(part), MISSING)
         intact(part)
-        require(all(part.get(k, run) == run for k in ("run_id", "runId")), TRUNCATED)
+        if args[1] == "--terminal" and args[2].startswith("orca_session_id:"):
+            require(part.get("terminal", args[2]) == args[2]
+                    and all(part.get(k) is None for k in ("run_id", "runId")), TRUNCATED)
+        else:
+            require(all(part.get(k, run) == run for k in ("run_id", "runId")), TRUNCATED)
         if "status" in part:
             require(text(part["status"]) and orca.status_code(part["status"]) not in
                     ("partial", "incomplete", "truncated", "unknown", "timeout", "timed_out",
@@ -152,9 +156,13 @@ def selected(data, targets):
 
 def original(row, request, *, initial):
     run = request["run"]
+    require(row.get("run_id") == run and row.get("to_handle") == "run:" + run, INVALID)
+    return _content(row, request, initial=initial)
+
+
+def _content(row, request, *, initial):
     sender = row.get("from_handle")
-    require(row.get("run_id") == run and text(sender) and sender == request["sender"]
-            and row.get("to_handle") == "run:" + run and type(row.get("payload")) is str
+    require(text(sender) and sender == request["sender"] and type(row.get("payload")) is str
             and type(row.get("subject")) is str and type(row.get("body")) is str, INVALID)
     try:
         payload = decode(row["payload"].encode())
@@ -235,8 +243,40 @@ class Reading(ExitStack):
 
 def inbox(ctx, invoke, request, *, timeline=None, reading=None):
     """Each new window is a fresh observation, never a page to splice onto another."""
-    run = selectors(request)["run"]
-    targets = [request["handoff"], *request.get("updates", [])]
+    selectors(request)
+    return _inbox(ctx, invoke, request, [request["handoff"], *request.get("updates", [])], timeline, reading)
+
+
+def last_update(ctx, invoke, request, reading):
+    """Read only the transfer to the current coordinator. Never select the original or sender Run."""
+    require(selectors(request).get("updates"), MISSING)
+    return _inbox(ctx, invoke, request, [request["updates"][-1]], None, reading)
+
+
+def _direct_update(ctx, invoke, request, here):
+    """A chat can receive the handoff before it has a Run. The sender's Run stays in the pinned envelope."""
+    from . import policy
+    require(here == policy.own_session(), INVALID)
+    key = request["updates"][-1]
+    address = ("--terminal", here)
+    ids, rows = selected(read(ctx, invoke, "inbox", *address, "--limit", str(MAILBOX_LIMIT), "--full"), [key])
+    require(len(ids) < MAILBOX_LIMIT, TRUNCATED)
+    require(key in rows, MISSING)
+    row = rows[key]
+    require(row.get("to_handle") == here and "thread_id" in row and row["thread_id"] in (None, "")
+            and re.fullmatch(r"run_[a-z0-9_-]+", identifier(row.get("run_id"))), INVALID)
+    event, payload = _content(row, request, initial=False)
+    _, recent = selected(read(ctx, invoke, "check", *address, "--all", "--types", "handoff"), [key])
+    compare(row, recent.get(key), payload)
+    require(all(recent[key].get(k, here) == here for k in ("to", "to_handle"))
+            and recent[key].get("run_id", row["run_id"]) == row["run_id"]
+            and recent[key].get("thread_id") in (None, ""), INVALID)
+    checkpoint()
+    return event
+
+
+def _inbox(ctx, invoke, request, targets, timeline, reading):
+    run = request["run"]
     started = goal.now_ms()
     seen = {}
     def window(limit, *address):
@@ -250,7 +290,7 @@ def inbox(ctx, invoke, request, *, timeline=None, reading=None):
             if key in rows:
                 full = canonical(rows[key])
                 require(key not in seen or seen[key][0] == full, TRUNCATED)
-                event, payload = original(rows[key], request, initial=key == targets[0])
+                event, payload = original(rows[key], request, initial=key == request["handoff"])
                 observations[key] = event, payload
                 seen[key] = full, event
         events = [seen[key][1] for key in targets if key in seen]
@@ -259,7 +299,8 @@ def inbox(ctx, invoke, request, *, timeline=None, reading=None):
         return ids, rows, observations
 
     ids, rows, observations = window(LIMIT, "--run", run)
-    if len(ids) == LIMIT:
+    run_full = len(ids) == LIMIT
+    if run_full:
         terminal = ("--terminal", "run:" + run)
         ids, rows, observations = window(MAILBOX_LIMIT, *terminal)
         if len(ids) == MAILBOX_LIMIT:
@@ -269,9 +310,11 @@ def inbox(ctx, invoke, request, *, timeline=None, reading=None):
             ids, rows, observations = window(EXTENDED_LIMIT, *terminal)
             require(len(ids) == len(set(ids)) == proof["count"] and previous <= set(ids)
                     and fingerprint(ids) == proof["ids"], TRUNCATED)
-        require(len(rows) == len(targets), TRUNCATED)
-    else:
-        require(len(rows) == len(targets), MISSING)
+    # Only last_update selects a sole update. Never move an initial request or a
+    # conflicting, partial or previously seen Run record to a different mailbox.
+    if not seen and request["handoff"] not in targets:
+        return _direct_update(ctx, invoke, request, reading.here)
+    require(len(rows) == len(targets), TRUNCATED if run_full else MISSING)
     _, recent = selected(read(ctx, invoke, "check", "--run", run, "--all", "--types", "handoff"), targets)
     for key in targets:
         compare(rows[key], recent.get(key), observations[key][1])
@@ -292,13 +335,18 @@ def text(value):
 
 
 def linked(route, rows, envelope):
+    item_link(route, rows)
+    require(envelope["delivered"] <= rows[0]["at"] * 1_000_000, UNLINKED)
+
+
+def item_link(route, rows):
+    """The made event and question identify the original chat even after reassignment."""
     made = [r for r in rows if r["kind"] == "made"]
     require(len(made) == 1 and made[0] is rows[0], UNLINKED)
     start = made[0]
     actor, data = start["actor"], start["data"]
     require(actor.get("kind") == "bot" and identifier(actor.get("botId"))
-            and actor.get("chatId") == session(route["session"])
-            and envelope["delivered"] <= start["at"] * 1_000_000, UNLINKED)
+            and actor.get("chatId") == session(route["session"]), UNLINKED)
     # The native description contains an entire message token, not a link in data.links.
     # Reject substring matches, multiple IDs, duplicate tokens and conflicting structured pointers.
     description = data.get("description")
