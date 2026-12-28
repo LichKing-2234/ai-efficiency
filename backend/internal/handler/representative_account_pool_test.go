@@ -3,6 +3,7 @@ package handler
 import (
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -13,6 +14,8 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -30,7 +33,7 @@ import (
 
 func TestRepresentativeAccountPoolReviewRequiresAdministrator(t *testing.T) {
 	ctx := context.Background()
-	db := testdb.Open(t)
+	db, dsn := testdb.OpenWithDSN(t)
 	source, run := createRelayPlanningHandlerDirectory(t, ctx, db, "dept-alpha")
 	alpha := db.DirectoryDepartment.Query().Where(directorydepartment.ExternalIDEQ("dept-alpha")).OnlyX(ctx)
 	beta := db.DirectoryDepartment.Create().SetSourceID(source.ID).SetLastSeenRunID(run.ID).
@@ -90,7 +93,7 @@ func TestRepresentativeAccountPoolReviewRequiresAdministrator(t *testing.T) {
 	registerRepresentativeAccountRoutes(router.Group("/user/relay-accounts"), service, zap.NewNop())
 
 	tokens := map[string]string{}
-	send := func(actor string, group int64, action string, input any, status int) []byte {
+	doRequest := func(actor string, group int64, action string, input any) *httptest.ResponseRecorder {
 		t.Helper()
 		encoded, err := json.Marshal(input)
 		if err != nil {
@@ -111,8 +114,13 @@ func TestRepresentativeAccountPoolReviewRequiresAdministrator(t *testing.T) {
 		}
 		response := httptest.NewRecorder()
 		router.ServeHTTP(response, request)
+		return response
+	}
+	send := func(actor string, group int64, action string, input any, status int) []byte {
+		t.Helper()
+		response := doRequest(actor, group, action, input)
 		if response.Code != status {
-			t.Fatalf("%s %s as %s = %d, want %d: %s", method, url, actor, response.Code, status, response.Body.String())
+			t.Fatalf("%s as %s in group %d = %d, want %d: %s", action, actor, group, response.Code, status, response.Body.String())
 		}
 		return response.Body.Bytes()
 	}
@@ -292,20 +300,57 @@ func TestRepresentativeAccountPoolReviewRequiresAdministrator(t *testing.T) {
 		newRouter.POST("/admin/relay-planning/operations/:operation_id/recovery/pool-receipt", auth.RequireAdmin(), NewRelayPlanningHandler(service).RecoverPoolReceipt)
 		router = newRouter
 
-		localReview := preview("alpha", 11, local)
-		directoryWrite, err := db.Tx(ctx)
+		observer, err := sql.Open("postgres", dsn)
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer directoryWrite.Rollback()
-		directoryWrite.DirectorySource.UpdateOneID(source.ID).SetName("Fixture publication").SaveX(ctx)
-		start := time.Now()
-		confirm("alpha", 11, local, localReview, http.StatusConflict)
-		t.Logf("busy Directory publication was bounded after %s", time.Since(start))
-		if facts.received != 0 {
-			t.Fatal("busy Directory authority dispatched")
+		t.Cleanup(func() { _ = observer.Close() })
+		apply := poolDirectoryPublisher(t, db, source.ID)
+		publish := func(alpha, beta []string) {
+			t.Helper()
+			if err := apply(alpha, beta); err != nil {
+				t.Fatal(err)
+			}
 		}
-		if err := directoryWrite.Rollback(); err != nil {
+		alphaGrants := []string{"member-both", "member-alpha"}
+		betaGrants := []string{"member-both", "member-beta"}
+		localReview := preview("alpha", 11, local)
+		var pausePublication atomic.Bool
+		publicationReached, publicationRelease, resumePublication := poolFixturePause(t)
+		db.DirectorySource.Use(func(next ent.Mutator) ent.Mutator {
+			return ent.MutateFunc(func(ctx context.Context, mutation ent.Mutation) (ent.Value, error) {
+				value, err := next.Mutate(ctx, mutation)
+				if err == nil {
+					_, publishing := mutation.(*ent.DirectorySourceMutation).LastSuccessfulRunID()
+					if publishing && pausePublication.CompareAndSwap(true, false) {
+						close(publicationReached)
+						<-publicationRelease
+					}
+				}
+				return value, err
+			})
+		})
+		pausePublication.Store(true)
+		published := make(chan error, 1)
+		go func() { published <- apply(alphaGrants, betaGrants) }()
+		awaitPoolFixture(t, publicationReached, "Directory Apply did not reach source publication")
+
+		requestStarted := time.Now()
+		admissionReply := make(chan *httptest.ResponseRecorder, 1)
+		go func() {
+			admissionReply <- doRequest("alpha", 11, "/pool/confirm", map[string]any{"changes": local, "review": localReview})
+		}()
+		dbWait, reply := observePoolFixtureLockWait(t, observer, "directory_sources", "ShareLock", admissionReply)
+		if dbWait > 0 {
+			t.Logf("Apply first: longest sampled admission PostgreSQL lock wait %s; HTTP request elapsed %s", dbWait, time.Since(requestStarted))
+		} else {
+			t.Logf("Apply first: HTTP request elapsed %s; PostgreSQL waiter was not sampled", time.Since(requestStarted))
+		}
+		if reply.Code != http.StatusConflict || facts.received != 0 {
+			t.Fatalf("admission while Directory was publishing: %d %s, Relay requests %d", reply.Code, reply.Body, facts.received)
+		}
+		resumePublication()
+		if err := awaitPoolFixture(t, published, "Directory Apply did not finish"); err != nil {
 			t.Fatal(err)
 		}
 		confirm("alpha", 11, local, localReview, http.StatusNoContent)
@@ -313,7 +358,6 @@ func TestRepresentativeAccountPoolReviewRequiresAdministrator(t *testing.T) {
 			t.Fatalf("local edit changed other groups: %v", got)
 		}
 
-		publish := poolDirectoryPublisher(t, db, source.ID)
 		crossReview := preview("both", 11, move)
 		publish([]string{"member-both", "member-alpha"}, []string{"member-beta"})
 		raw := confirm("both", 11, move, crossReview, http.StatusForbidden)
@@ -355,7 +399,39 @@ func TestRepresentativeAccountPoolReviewRequiresAdministrator(t *testing.T) {
 		crossReview = preview("both", 11, move)
 		facts.proveRollback = false
 		facts.unknownResponse = true
-		confirm("both", 11, move, crossReview, http.StatusBadGateway)
+
+		admissionReached, admissionRelease, resumeAdmission := poolFixturePause(t)
+		var pauseAdmission atomic.Bool
+		pauseAdmission.Store(true)
+		db.RelationshipOperation.Use(func(next ent.Mutator) ent.Mutator {
+			return ent.MutateFunc(func(ctx context.Context, mutation ent.Mutation) (ent.Value, error) {
+				value, err := next.Mutate(ctx, mutation)
+				key, _ := mutation.(*ent.RelationshipOperationMutation).OperationKey()
+				if err == nil && key == "representative-account-pool:"+crossReview.OperationKey &&
+					pauseAdmission.CompareAndSwap(true, false) {
+					close(admissionReached)
+					<-admissionRelease
+				}
+				return value, err
+			})
+		})
+		crossReply := make(chan *httptest.ResponseRecorder, 1)
+		go func() {
+			crossReply <- doRequest("both", 11, "/pool/confirm", map[string]any{"changes": move, "review": crossReview})
+		}()
+		awaitPoolFixture(t, admissionReached, "admission did not reach its transaction")
+		applyStarted := time.Now()
+		laterPublication := make(chan error, 1)
+		go func() { laterPublication <- apply([]string{"member-alpha"}, []string{"member-beta"}) }()
+		dbWait, _ = observePoolFixtureLockWait(t, observer, "directory_sync_runs", "RowExclusiveLock", nil)
+		resumeAdmission()
+		if err := awaitPoolFixture(t, laterPublication, "Apply did not finish after admission"); err != nil {
+			t.Fatal(err)
+		}
+		t.Logf("Admission first: sampled Directory Apply PostgreSQL lock wait %s; Apply elapsed %s", dbWait, time.Since(applyStarted))
+		if reply := awaitPoolFixture(t, crossReply, "admitted write did not return"); reply.Code != http.StatusBadGateway {
+			t.Fatalf("want original admitted operation to report its unknown outcome: %d %s", reply.Code, reply.Body)
+		}
 		if facts.received != 3 {
 			t.Fatalf("expected one admitted cross-group write after the rejected attempt: %d", facts.received)
 		}
@@ -363,12 +439,20 @@ func TestRepresentativeAccountPoolReviewRequiresAdministrator(t *testing.T) {
 			t.Fatal("unknown receipt released affected Mappings")
 		}
 
-		// Directory publication is independent of the Relay receipt. The already
-		// admitted operation remains discoverable with its own opaque key.
-		publish([]string{"member-alpha"}, []string{"member-beta"})
+		// Directory publication was ordered after the local admission, independently
+		// of the Relay receipt. Only the actor's opaque key remains discoverable.
 		options := send("both", 0, "/user/relay-accounts/options", nil, http.StatusOK)
 		if !strings.Contains(string(options), `"data":[]`) {
 			t.Fatalf("revoked account still sees groups: %s", options)
+		}
+		navigation := "/user/relay-accounts/navigation"
+		noGroupsPending := send("both", 0, navigation, nil, http.StatusOK)
+		if !strings.Contains(string(noGroupsPending), `"data":{"has_groups":false,"has_pending_operations":true}`) {
+			t.Fatalf("navigation should expose only pending availability: %s", noGroupsPending)
+		}
+		otherNavigation := send("admin", 0, navigation, nil, http.StatusOK)
+		if !strings.Contains(string(otherNavigation), `"data":{"has_groups":false,"has_pending_operations":false}`) {
+			t.Fatalf("navigation exposed another actor's operation: %s", otherNavigation)
 		}
 		page := send("both", 0, "/user/relay-accounts/pool/operations", nil, http.StatusOK)
 		if !strings.Contains(string(page), fmt.Sprintf(`"data":[{"operation_key":%q}]`, crossReview.OperationKey)) {
@@ -415,6 +499,9 @@ func TestRepresentativeAccountPoolReviewRequiresAdministrator(t *testing.T) {
 		raw = send("both", 0, statusPath, nil, http.StatusOK)
 		if !strings.Contains(string(raw), `"status":"committed"`) {
 			t.Fatalf("owner could not see its resolved receipt: %s", raw)
+		}
+		if settled := send("both", 0, navigation, nil, http.StatusOK); !strings.Contains(string(settled), `"data":{"has_groups":false,"has_pending_operations":false}`) {
+			t.Fatalf("navigation retained a settled receipt: %s", settled)
 		}
 		if got := relations()[21]; !reflect.DeepEqual(got, []relay.AccountGroupRelationship{{GroupID: 12, Priority: 3}}) || facts.received != 3 {
 			t.Fatalf("the status check replayed or lost the move: %v, requests=%d", got, facts.received)
@@ -572,12 +659,15 @@ func (poolTestDirectoryCredential) ResolveCredential(context.Context, string) (s
 	return "synthetic-fixture-directory-key", true, nil
 }
 
-func poolDirectoryPublisher(t *testing.T, client *ent.Client, sourceID int) func([]string, []string) {
+func poolDirectoryPublisher(t *testing.T, client *ent.Client, sourceID int) func([]string, []string) error {
 	t.Helper()
 	var departmentGrants [2][]string
+	var fixtureMu sync.Mutex
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/departments":
+			fixtureMu.Lock()
+			defer fixtureMu.Unlock()
 			_ = json.NewEncoder(w).Encode([]map[string]any{
 				{"id": "dept-alpha", "name": "Department Alpha", "leaders": departmentGrants[0]},
 				{"id": "dept-beta", "name": "Department Beta", "leaders": departmentGrants[1]},
@@ -638,16 +728,70 @@ steps:
 	}); err != nil {
 		t.Fatal(err)
 	}
-	return func(alpha, beta []string) {
-		t.Helper()
+	return func(alpha, beta []string) error {
+		fixtureMu.Lock()
 		departmentGrants = [2][]string{alpha, beta}
+		fixtureMu.Unlock()
 		run, err := service.RunSource(ctx, sourceID, "apply", "manual")
 		if err != nil {
-			t.Fatal(err)
+			return err
 		}
 		result, err := service.ExecuteRun(ctx, run.ID)
 		if err != nil || result == nil || (result.Status != "completed" && result.Status != "completed_with_warnings") {
-			t.Fatalf("synthetic Directory publication did not complete: %v %v", result, err)
+			return fmt.Errorf("synthetic Directory publication did not complete: %v %v", result, err)
+		}
+		return nil
+	}
+}
+
+func poolFixturePause(t *testing.T) (chan struct{}, <-chan struct{}, func()) {
+	t.Helper()
+	reached, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	unpause := func() { once.Do(func() { close(release) }) }
+	t.Cleanup(unpause)
+	return reached, release, unpause
+}
+
+func awaitPoolFixture[T any](t *testing.T, result <-chan T, timeoutMessage string) T {
+	t.Helper()
+	select {
+	case value := <-result:
+		return value
+	case <-time.After(5 * time.Second):
+		t.Fatal(timeoutMessage)
+		var zero T
+		return zero
+	}
+}
+
+func observePoolFixtureLockWait(t *testing.T, observer *sql.DB, relation, mode string, replies <-chan *httptest.ResponseRecorder) (time.Duration, *httptest.ResponseRecorder) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	ticker := time.NewTicker(5 * time.Millisecond)
+	defer ticker.Stop()
+	var longest int64
+	for {
+		var milliseconds int64
+		err := observer.QueryRowContext(ctx, `
+			SELECT COALESCE(MAX(EXTRACT(EPOCH FROM clock_timestamp() - waitstart) * 1000), 0)::bigint
+			FROM pg_locks
+			WHERE locktype = 'relation' AND relation = to_regclass($1) AND mode = $2
+			AND NOT granted AND waitstart IS NOT NULL`, relation, mode).Scan(&milliseconds)
+		if err != nil {
+			t.Fatalf("observe %s on %s: %v", mode, relation, err)
+		}
+		longest = max(longest, milliseconds)
+		if replies == nil && longest >= 15 {
+			return time.Duration(longest) * time.Millisecond, nil
+		}
+		select {
+		case reply := <-replies:
+			return time.Duration(longest) * time.Millisecond, reply
+		case <-ticker.C:
+		case <-ctx.Done():
+			t.Fatalf("did not observe PostgreSQL waiting for %s on %s", mode, relation)
 		}
 	}
 }

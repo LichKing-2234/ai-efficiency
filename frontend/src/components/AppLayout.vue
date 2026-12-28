@@ -7,6 +7,11 @@ const ImpersonationBanner = defineAsyncComponent(() => import('./ImpersonationBa
 import ElementPlusLocaleProvider from './ElementPlusLocaleProvider.vue'
 import { useDesktopLayout } from '@/composables/useMediaQuery'
 import { useI18n } from '@/i18n'
+import type { RepresentativeRelayNavigation } from '@/api/representativeRelayAccounts'
+
+defineProps<{
+  representativeRelayNavigation?: Partial<RepresentativeRelayNavigation> & { actorId: number }
+}>()
 
 const mobileNavOpen = ref(false)
 const desktopLayout = useDesktopLayout()
@@ -44,7 +49,7 @@ watch(desktopLayout, (isDesktop) => {
         </el-button>
       </header>
 
-      <AppSidebar class="hidden h-screen md:flex" />
+      <AppSidebar :representative-relay-navigation="representativeRelayNavigation" class="hidden h-screen md:flex" />
 
       <main class="min-h-screen min-w-0 flex-1 overflow-auto p-4 sm:p-6 lg:p-8 md:h-screen md:min-h-0">
         <ImpersonationBanner />
@@ -71,7 +76,7 @@ watch(desktopLayout, (isDesktop) => {
           />
         </template>
         <div id="mobile-navigation" class="h-full">
-          <AppSidebar v-if="mobileNavOpen" mobile @navigate="closeMobileNav" />
+          <AppSidebar v-if="mobileNavOpen" :representative-relay-navigation="representativeRelayNavigation" mobile @navigate="closeMobileNav" />
         </div>
       </el-drawer>
     </div>

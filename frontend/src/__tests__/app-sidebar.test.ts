@@ -6,6 +6,7 @@ import AppSidebar from '@/components/AppSidebar.vue'
 import { setLocale } from '@/i18n'
 import { useAuthStore } from '@/stores/auth'
 import { useWorkItemsStore } from '@/stores/workItems'
+import { getRepresentativeRelayNavigation } from '@/api/representativeRelayAccounts'
 
 vi.mock('@/api/auth', () => ({
   login: vi.fn(),
@@ -15,6 +16,10 @@ vi.mock('@/api/auth', () => ({
 
 vi.mock('@/api/workItems', () => ({
   getWorkItemCounts: vi.fn(),
+}))
+
+vi.mock('@/api/representativeRelayAccounts', () => ({
+  getRepresentativeRelayNavigation: vi.fn(),
 }))
 
 function createTestRouter(initialPath = '/') {
@@ -27,6 +32,8 @@ function createTestRouter(initialPath = '/') {
       { path: '/user', component: { template: '<div>User</div>' } },
       { path: '/usage', component: { template: '<div>Usage</div>' } },
       { path: '/usage/team', component: { template: '<div>Team Usage</div>' } },
+      { path: '/relay-accounts', component: { template: '<div>Relay Accounts</div>' } },
+      { path: '/relay-planning', component: { template: '<div>Relay Planning</div>' } },
       { path: '/sessions', component: { template: '<div>Sessions</div>' } },
       { path: '/admin/users', component: { template: '<div>Admin Users</div>' } },
       { path: '/admin/directory/offboarding', component: { template: '<div>Offboarding</div>' } },
@@ -45,6 +52,7 @@ describe('AppSidebar', () => {
     setActivePinia(createPinia())
     setLocale('en-US')
     vi.clearAllMocks()
+    vi.mocked(getRepresentativeRelayNavigation).mockResolvedValue({ has_groups: false })
     const api = await import('@/api/workItems') as any
     api.getWorkItemCounts.mockResolvedValue({
       data: {
@@ -57,6 +65,56 @@ describe('AppSidebar', () => {
         },
       },
     })
+  })
+
+  it.each([false, true])('opens the receipt view without a Relay assignment and hides the link after resolution (mobile: %s)', async (mobile) => {
+    const router = createTestRouter()
+    await router.push('/usage')
+    await router.isReady()
+    const pinia = createPinia()
+    useAuthStore(pinia).user = { id: 2, username: 'alice', email: 'alice@example.com', role: 'user', auth_source: 'ldap' }
+    vi.mocked(getRepresentativeRelayNavigation).mockResolvedValueOnce({ has_groups: false, has_pending_operations: true })
+    const wrapper = mount(AppSidebar, { props: { mobile }, global: { plugins: [pinia, router] } })
+    try {
+      await flushPromises()
+      const link = wrapper.get('a[href="/relay-accounts"]')
+      expect(link.text()).toContain('Check account pool results')
+      expect(wrapper.find('a[href="/relay-planning"]').exists()).toBe(false)
+      await link.trigger('click')
+      await flushPromises()
+      expect(router.currentRoute.value.path).toBe('/relay-accounts')
+
+      await wrapper.setProps({ representativeRelayNavigation: { actorId: 2, has_groups: false, has_pending_operations: false } })
+      expect(wrapper.find('a[href="/relay-accounts"]').exists()).toBe(false)
+      expect(getRepresentativeRelayNavigation).toHaveBeenCalledTimes(1)
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('discards a pending navigation response and a page hint from a previous user', async () => {
+    const router = createTestRouter()
+    await router.push('/usage')
+    await router.isReady()
+    const pinia = createPinia()
+    const auth = useAuthStore(pinia)
+    auth.user = { id: 2, username: 'alice', email: 'alice@example.com', role: 'user', auth_source: 'ldap' }
+    let respond!: (value: { has_groups: boolean; has_pending_operations: boolean }) => void
+    vi.mocked(getRepresentativeRelayNavigation).mockReturnValueOnce(new Promise((resolve) => { respond = resolve }))
+    const wrapper = mount(AppSidebar, {
+      props: { representativeRelayNavigation: { actorId: 2, has_groups: false, has_pending_operations: true } },
+      global: { plugins: [pinia, router] },
+    })
+    try {
+      expect(wrapper.get('a[href="/relay-accounts"]').text()).toContain('Check account pool results')
+      auth.user = { id: 3, username: 'bob', email: 'bob@example.org', role: 'user', auth_source: 'ldap' }
+      respond({ has_groups: true, has_pending_operations: true })
+      await flushPromises()
+      expect(wrapper.find('a[href="/relay-accounts"]').exists()).toBe(false)
+      expect(wrapper.find('a[href="/relay-planning"]').exists()).toBe(false)
+    } finally {
+      wrapper.unmount()
+    }
   })
 
   it('renders app title', async () => {

@@ -37,6 +37,16 @@ export async function listRepresentativeRelayGroups() {
   return response.data.data ?? []
 }
 
+export interface RepresentativeRelayNavigation {
+  has_groups: boolean
+  has_pending_operations?: boolean
+}
+
+export async function getRepresentativeRelayNavigation() {
+  const response = await client.get<ApiResponse<RepresentativeRelayNavigation>>(`${path}/navigation`)
+  return response.data.data ?? { has_groups: false }
+}
+
 export async function getRepresentativeRelayPool(group: RepresentativeRelayGroup) {
   const response = await client.get<ApiResponse<RepresentativeRelayPool>>(`${path}/groups/${group.group_id}`, {
     params: { provider_id: group.provider_id },

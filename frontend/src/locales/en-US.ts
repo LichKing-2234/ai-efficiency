@@ -29,6 +29,7 @@ const enUS = {
   'nav.relayPlanning': 'Relay Planning',
   'nav.opsMonitoring': 'Relay Monitoring',
   'nav.relayAccounts': 'Relay Accounts',
+  'nav.relayPoolReceipts': 'Check account pool results',
   'nav.adminConsole': 'Admin Console',
   'nav.adminSection': 'Administration',
   'nav.relayAccountManagementSection': 'Relay Management',

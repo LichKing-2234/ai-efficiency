@@ -334,12 +334,21 @@ type PendingPoolOperation struct {
 	OperationKey string `json:"operation_key"`
 }
 
-func (s *Service) ListPendingRepresentativePoolOperations(ctx context.Context, actorID int) ([]PendingPoolOperation, error) {
-	keys, err := s.client.RelationshipOperation.Query().Where(
+func (s *Service) pendingRepresentativePoolQuery(actorID int) *ent.RelationshipOperationQuery {
+	return s.client.RelationshipOperation.Query().Where(
 		relationshipoperation.InitiatedByUserIDEQ(actorID),
 		relationshipoperation.OperationKeyHasPrefix(representativePoolOperationPrefix),
 		relationshipoperation.LifecycleIn(relationshipoperation.LifecycleApplying, relationshipoperation.LifecycleInterrupted),
-	).Order(ent.Desc(relationshipoperation.FieldID)).Select(relationshipoperation.FieldOperationKey).Strings(ctx)
+	)
+}
+
+func (s *Service) HasPendingRepresentativePoolOperations(ctx context.Context, actorID int) (bool, error) {
+	return s.pendingRepresentativePoolQuery(actorID).Exist(ctx)
+}
+
+func (s *Service) ListPendingRepresentativePoolOperations(ctx context.Context, actorID int) ([]PendingPoolOperation, error) {
+	keys, err := s.pendingRepresentativePoolQuery(actorID).
+		Order(ent.Desc(relationshipoperation.FieldID)).Select(relationshipoperation.FieldOperationKey).Strings(ctx)
 	if err != nil {
 		return nil, err
 	}

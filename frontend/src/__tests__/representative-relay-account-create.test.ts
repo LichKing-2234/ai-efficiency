@@ -15,6 +15,7 @@ import {
 } from '@/api/representativeRelayAccounts'
 import { clearBrowserSession, replaceBrowserSession } from '@/auth/browserSession'
 import RepresentativeRelayAccountsView from '@/views/RepresentativeRelayAccountsView.vue'
+import { createPinia } from 'pinia'
 
 vi.mock('@/api/representativeRelayAccounts', () => ({
   confirmRepresentativeAccountPool: vi.fn(),
@@ -42,6 +43,7 @@ const pool = {
 const mountView = (planning = false) => mount(RepresentativeRelayAccountsView, {
   props: { planning },
   global: {
+    plugins: [createPinia()],
     stubs: {
       AppLayout: { template: '<main><slot /></main>' },
       ElSelect: true,

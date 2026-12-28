@@ -4,6 +4,7 @@ import { ElMessage } from 'element-plus'
 import AppLayout from '@/components/AppLayout.vue'
 import RepresentativeAccountPoolEditor from '@/components/relay/RepresentativeAccountPoolEditor.vue'
 import { usePageOwner } from '@/composables/usePageSession'
+import { useAuthStore } from '@/stores/auth'
 import {
   createRepresentativeRelayAccount,
   createRepresentativeRelayAccounts,
@@ -29,6 +30,7 @@ import { useI18n } from '@/i18n'
 const props = defineProps<{ planning?: boolean }>()
 const { t, locale } = useI18n()
 const ownsPage = usePageOwner()
+const actorId = useAuthStore().user?.id
 const copy = computed(() => locale.value === 'zh-CN' ? {
   group: 'Relay 分组',
   plannedMembers: '已保存的规划成员',
@@ -138,10 +140,12 @@ const copy = computed(() => locale.value === 'zh-CN' ? {
 })
 
 const groups = ref<RepresentativeRelayGroup[]>([])
+const groupsLoaded = ref(false)
 const groupKey = ref('')
 const pool = ref<RepresentativeRelayPool | null>(null)
 const poolEditorOpen = ref(false)
 const pendingPools = ref<PendingRepresentativePoolOperation[]>([])
+const pendingPoolsLoaded = ref(false)
 const pendingPoolsUnavailable = ref(false)
 const checkingPool = ref('')
 const plannedMembers = ref<RepresentativeRelayPlan['planned_members']>([])
@@ -171,6 +175,11 @@ let detailRequest = 0
 
 const keyFor = (group: RepresentativeRelayGroup) => `${group.provider_id}/${group.group_id}`
 const group = computed(() => groups.value.find((item) => keyFor(item) === groupKey.value))
+const relayNavigation = computed(() => actorId === undefined ? undefined : {
+  actorId,
+  has_groups: groupsLoaded.value ? groups.value.length > 0 : undefined,
+  has_pending_operations: pendingPoolsLoaded.value ? pendingPools.value.length > 0 : undefined,
+})
 const filtered = computed(() => {
   const query = search.value.trim().toLowerCase()
   return (pool.value?.accounts ?? []).filter((item) => `${item.name} ${item.id} ${item.type}`.toLowerCase().includes(query))
@@ -274,8 +283,8 @@ async function refreshAfterWrite(captured: number, target: RepresentativeRelayGr
 
 async function finishPoolEdit() {
   void loadPendingPools()
-  const target = group.value
-  if (target && await refreshAfterWrite(request, target) && pool.value) ElMessage.success(copy.value.applied)
+  await loadGroups()
+  if (ownsPage()) ElMessage.success(copy.value.applied)
 }
 
 async function loadPendingPools() {
@@ -284,6 +293,7 @@ async function loadPendingPools() {
     const operations = await listPendingRepresentativePoolOperations()
     if (ownsPage()) {
       pendingPools.value = operations
+      pendingPoolsLoaded.value = true
       pendingPoolsUnavailable.value = false
     }
   } catch {
@@ -304,7 +314,7 @@ async function checkPendingPool(key: string) {
     pendingPools.value = pendingPools.value.filter((item) => item.operation_key !== key)
     if (result === 'committed') ElMessage.success(copy.value.applied)
     else ElMessage.info(copy.value.poolRejected)
-    if (group.value) await loadPool()
+    if (group.value) await loadGroups()
   } catch {
     if (ownsPage()) ElMessage.info(copy.value.poolUnknown)
   } finally {
@@ -410,8 +420,13 @@ async function loadGroups() {
   try {
     const options = await listRepresentativeRelayGroups()
     if (ownsRequest(captured)) {
+      const previousKey = groupKey.value
       groups.value = options
-      groupKey.value = options[0] ? keyFor(options[0]) : ''
+      groupsLoaded.value = true
+      groupKey.value = options.some((option) => keyFor(option) === previousKey)
+        ? previousKey
+        : options[0] ? keyFor(options[0]) : ''
+      if (groupKey.value && groupKey.value === previousKey) await loadPool()
     }
   } catch {
     if (ownsRequest(captured)) error.value = copy.value.unavailable
@@ -430,7 +445,7 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <AppLayout>
+  <AppLayout :representative-relay-navigation="relayNavigation">
     <section class="mx-auto max-w-5xl space-y-5" v-loading="loading">
       <h1 class="text-2xl font-semibold text-slate-900">{{ t(planning ? 'nav.relayPlanning' : 'nav.relayAccounts') }}</h1>
       <el-alert v-if="error" :title="error" type="error" :closable="false" />

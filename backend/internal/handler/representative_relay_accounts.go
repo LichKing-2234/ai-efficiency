@@ -17,6 +17,33 @@ import (
 )
 
 func registerRepresentativeAccountRoutes(routes *gin.RouterGroup, service *relayplanning.Service, logger *zap.Logger) {
+	routes.GET("/navigation", func(c *gin.Context) {
+		actor := auth.GetUserContext(c)
+		if actor == nil {
+			pkg.Error(c, http.StatusUnauthorized, "authentication required")
+			return
+		}
+		c.Header("Cache-Control", "no-store")
+		var groupsErr error
+		if actor.Role != "admin" {
+			groups, err := service.RepresentativeAccountGroups(c.Request.Context(), actor.UserID)
+			groupsErr = err
+			if err == nil && len(groups) > 0 {
+				pkg.Success(c, gin.H{"has_groups": true})
+				return
+			}
+		}
+		pending, err := service.HasPendingRepresentativePoolOperations(c.Request.Context(), actor.UserID)
+		if err != nil {
+			writeRepresentativeAccountError(c, err)
+			return
+		}
+		if !pending && groupsErr != nil {
+			writeRepresentativeAccountError(c, groupsErr)
+			return
+		}
+		pkg.Success(c, gin.H{"has_groups": false, "has_pending_operations": pending})
+	})
 	routes.GET("/options", func(c *gin.Context) {
 		actor := auth.GetUserContext(c)
 		if actor == nil {

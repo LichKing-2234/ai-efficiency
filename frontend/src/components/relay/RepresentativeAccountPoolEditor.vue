@@ -187,6 +187,7 @@ async function check() {
       pending.value = ''
       preview.value = null
       error.value = copy.value.rejected
+      emit('pending')
     }
   } catch {
     if (active) error.value = copy.value.pending
