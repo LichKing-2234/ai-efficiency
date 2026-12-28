@@ -181,8 +181,9 @@ async function loadPool() {
   }
   loading.value = true
   try {
-    const plan = props.planning ? await getRepresentativeRelayPlan(target) : null
-    const next = props.planning ? plan : await getRepresentativeRelayPool(target)
+    const planning = props.planning
+    const plan = planning ? await getRepresentativeRelayPlan(target) : null
+    const next = planning ? plan : await getRepresentativeRelayPool(target)
     if (!ownsRequest(captured)) return
     pool.value = next
     plannedMembers.value = plan?.planned_members ?? []
@@ -195,7 +196,10 @@ async function loadPool() {
   }
 }
 
-watch(groupKey, () => {
+watch([groupKey, () => props.planning], ([nextGroup], [previousGroup]) => {
+  // Both routes share the same group options. Preserve the initial lookup
+  // if navigation occurs before there is a selected group.
+  if (!nextGroup && !previousGroup) return
   batchResults.value = []
   search.value = ''
   void loadPool()

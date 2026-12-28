@@ -73,6 +73,47 @@ it('reviews a rename before confirming it for the selected group', async () => {
   }
 })
 
+it('reloads the selected group when switching from its accounts page to its planning page', async () => {
+  vi.mocked(getRepresentativeRelayPool).mockResolvedValue(pool)
+  vi.mocked(getRepresentativeRelayPlan).mockResolvedValue({
+    ...pool, planned_members: [{ user_id: 12, username: 'fixture-planned-member' }], rename_available: true,
+  })
+  const view = mountView()
+  try {
+    await flushPromises()
+    expect(getRepresentativeRelayPool).toHaveBeenCalledExactlyOnceWith(group)
+    await view.setProps({ planning: true })
+    await flushPromises()
+    expect(getRepresentativeRelayPlan).toHaveBeenCalledExactlyOnceWith(group)
+    expect(view.text()).toContain('fixture-planned-member')
+    expect(view.text()).toContain('Rename this group')
+    await view.setProps({ planning: false })
+    await flushPromises()
+    expect(getRepresentativeRelayPool).toHaveBeenCalledTimes(2)
+    expect(view.text()).not.toContain('fixture-planned-member')
+  } finally {
+    view.unmount()
+  }
+})
+
+it('keeps the pending group options when changing pages before selection', async () => {
+  let resolveGroups!: (groups: Array<typeof group>) => void
+  vi.mocked(listRepresentativeRelayGroups).mockReturnValueOnce(new Promise((resolve) => { resolveGroups = resolve }))
+  vi.mocked(getRepresentativeRelayPlan).mockResolvedValue({ ...pool, planned_members: [], rename_available: true })
+  const view = mountView()
+  try {
+    await view.setProps({ planning: true })
+    resolveGroups([group])
+    await flushPromises()
+    expect(listRepresentativeRelayGroups).toHaveBeenCalledTimes(1)
+    expect(getRepresentativeRelayPool).not.toHaveBeenCalled()
+    expect(getRepresentativeRelayPlan).toHaveBeenCalledExactlyOnceWith(group)
+    expect(view.text()).toContain('Rename this group')
+  } finally {
+    view.unmount()
+  }
+})
+
 beforeEach(() => {
   vi.resetAllMocks()
   vi.mocked(listRepresentativeRelayGroups).mockResolvedValue([group])
