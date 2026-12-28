@@ -71,6 +71,10 @@ USER_ROUTE_CASES = (
         "state_selectors": ("[data-testid='quota-reset-row-1']",),
         "exercise": "quota-user",
     },
+    {
+        "path": "/relay-accounts",
+        "selector": "main .el-empty:has-text('You do not have any assigned Relay groups')",
+    },
     {"path": "/work-items", "selector": "main h1:has-text('Work Items')"},
     {
         "path": "/user",
@@ -334,6 +338,9 @@ def admin_user():
 def mock_matrix_api(route, role):
     global unmocked_matrix_requests
     path = urlparse(route.request.url).path
+    if path == "/api/v1/user/relay-accounts/options":
+        fulfill_json(route, [])
+        return
     if path == "/api/v1/user/providers/2/groups/group-alpha/credential" and route.request.method == "POST":
         fulfill_json(route, {
             "api_key_id": 17,

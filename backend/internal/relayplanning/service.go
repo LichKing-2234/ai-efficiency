@@ -80,6 +80,8 @@ type Service struct {
 	groupsFlights       readcache.FlightGroup[[]relay.Group]
 	relationshipFlights readcache.FlightGroup[[]relay.UserRelationship]
 	accountFlights      readcache.FlightGroup[[]relay.Account]
+
+	representativeAccountWriters *relay.ScopedAccountWriters
 }
 
 type providerRelationshipSnapshot struct {
