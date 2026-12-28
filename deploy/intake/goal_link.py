@@ -187,12 +187,13 @@ def _received_at(config, delivered):
     return handoff.timestamp(delivered) // 1_000_000
 
 
-class Watch:
-    def __init__(self, trust, subject, *, expected, route=None, paths=(), until=None):
+class Link:
+    """The original mandate and its custody link. This alone grants no live observation."""
+    def __init__(self, trust, subject, *, expected, paths=(), until=None):
         self.trust, self.link = trust, digest(expected)
         self.view = None
         self.read_until = until
-        source = self.source()
+        self.initial = source = self.source()
         request = fields(source["request"], "handoff run generation sender")
         handoff.selectors(request)
         self.key = fingerprint(["ae-orca-owner-handoff-v1", request["handoff"]])
@@ -203,9 +204,37 @@ class Watch:
         c = self.watch.config
         self.stage = source["stage"]
         require(digest(source["subject"]) == subject and self.stage in c["stages"]
-                and digest(source["target"]) == c["target"] and c["coordinator"] == policy.own_session()
+                and digest(source["target"]) == c["target"]
                 and request["run"] == c["run"] and request["generation"] == c["generation"], WRONG)
         self.step = self.stage + "/" + c["stages"][self.stage]["next"]
+
+    def source(self):
+        source = fields(sources.fact(self.trust, "goal", WRONG), "root anchor request envelope subject stage target",
+                        "holder")
+        require(fingerprint(source) == self.link, WRONG)
+        return source
+
+    def receipt(self, order, *, opening=None):
+        receipt = fields(sources.fact(self.trust, "goal-admission", MISSING), "key link ready expected")
+        require(receipt["key"] == self.key and receipt["link"] == self.link and digest(receipt["ready"]), WRONG)
+        raw = sources.original(self.trust, "goal-admitted", MISSING)
+        row = fields(frame(raw), "goal by at proof kind order")
+        c = self.watch.config
+        require(sha256(raw) == digest(receipt["expected"]) and digest(row["proof"]) and row["kind"] == "admitted"
+                and row["by"] == c["owner"] and row["goal"] == c["goal"] and row["order"] == digest(order), WRONG)
+        if opening is not None:
+            require(opening["order"] == order and receipt["ready"] == opening["ready"]
+                    and type(opening["opened_at"]) is int and opening["opened_at"] <= row["at"], WRONG)
+        goal.verify_proof(self.watch, row)
+        return receipt["expected"], raw
+
+
+class Watch(Link):
+    def __init__(self, trust, subject, *, expected, route=None, paths=(), until=None):
+        super().__init__(trust, subject, expected=expected, paths=paths, until=until)
+        c, source = self.watch.config, self.initial
+        request = source["request"]
+        require(c["coordinator"] == policy.own_session(), WRONG)
         if route is not None:
             require(route["session"] == c["coordinator"] and route["orca"] == c["binaries"]["orca"]
                     and all(route["request"].get(k) == v for k, v in request.items()), WRONG)
@@ -223,12 +252,6 @@ class Watch:
                         and handoff.bound(self.watch, invoke, here) == run
                         and origin.identify(self.watch, here["session"], chat=True) == instance, WRONG)
             handoff.checkpoint()
-
-    def source(self):
-        source = fields(sources.fact(self.trust, "goal", WRONG), "root anchor request envelope subject stage target",
-                        "holder")
-        require(fingerprint(source) == self.link, WRONG)
-        return source
 
     def legacy(self):
         require("holder" not in self.source(), "goal-handover-required")
@@ -253,20 +276,6 @@ class Watch:
             self.original(state["order"])
         current(state)
         return state
-
-    def receipt(self, order, *, opening=None):
-        receipt = fields(sources.fact(self.trust, "goal-admission", MISSING), "key link ready expected")
-        require(receipt["key"] == self.key and receipt["link"] == self.link and digest(receipt["ready"]), WRONG)
-        raw = sources.original(self.trust, "goal-admitted", MISSING)
-        row = fields(frame(raw), "goal by at proof kind order")
-        c = self.watch.config
-        require(sha256(raw) == digest(receipt["expected"]) and digest(row["proof"]) and row["kind"] == "admitted"
-                and row["by"] == c["owner"] and row["goal"] == c["goal"] and row["order"] == digest(order), WRONG)
-        if opening is not None:
-            require(opening["order"] == order and receipt["ready"] == opening["ready"]
-                    and type(opening["opened_at"]) is int and opening["opened_at"] <= row["at"], WRONG)
-        goal.verify_proof(self.watch, row)
-        return receipt["expected"], raw
 
     def original(self, order, *, opening=None):
         self.legacy()

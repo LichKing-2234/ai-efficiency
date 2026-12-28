@@ -235,8 +235,18 @@ class Reading(ExitStack):
 
 def inbox(ctx, invoke, request, *, timeline=None, reading=None):
     """Each new window is a fresh observation, never a page to splice onto another."""
-    run = selectors(request)["run"]
-    targets = [request["handoff"], *request.get("updates", [])]
+    selectors(request)
+    return _inbox(ctx, invoke, request, [request["handoff"], *request.get("updates", [])], timeline, reading)
+
+
+def last_update(ctx, invoke, request, reading):
+    """Read the transfer in its own Run. Do not query the original Run or treat an update as a first."""
+    require(selectors(request).get("updates"), MISSING)
+    return _inbox(ctx, invoke, request, [request["updates"][-1]], None, reading)
+
+
+def _inbox(ctx, invoke, request, targets, timeline, reading):
+    run = request["run"]
     started = goal.now_ms()
     seen = {}
     def window(limit, *address):
@@ -250,7 +260,7 @@ def inbox(ctx, invoke, request, *, timeline=None, reading=None):
             if key in rows:
                 full = canonical(rows[key])
                 require(key not in seen or seen[key][0] == full, TRUNCATED)
-                event, payload = original(rows[key], request, initial=key == targets[0])
+                event, payload = original(rows[key], request, initial=key == request["handoff"])
                 observations[key] = event, payload
                 seen[key] = full, event
         events = [seen[key][1] for key in targets if key in seen]
@@ -292,13 +302,18 @@ def text(value):
 
 
 def linked(route, rows, envelope):
+    item_link(route, rows)
+    require(envelope["delivered"] <= rows[0]["at"] * 1_000_000, UNLINKED)
+
+
+def item_link(route, rows):
+    """The made event and question identify the original chat even after reassignment."""
     made = [r for r in rows if r["kind"] == "made"]
     require(len(made) == 1 and made[0] is rows[0], UNLINKED)
     start = made[0]
     actor, data = start["actor"], start["data"]
     require(actor.get("kind") == "bot" and identifier(actor.get("botId"))
-            and actor.get("chatId") == session(route["session"])
-            and envelope["delivered"] <= start["at"] * 1_000_000, UNLINKED)
+            and actor.get("chatId") == session(route["session"]), UNLINKED)
     # The native description contains an entire message token, not a link in data.links.
     # Reject substring matches, multiple IDs, duplicate tokens and conflicting structured pointers.
     description = data.get("description")

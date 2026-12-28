@@ -90,6 +90,10 @@ def inspect(source, read):
     return projection(source, pages(read, source["item"]))
 
 
+def principal(row):
+    return {k: v for k, v in row["actor"].items() if k != "device"}
+
+
 def projection(source, rows):
     key = delegation(source)
     ask, reply = source["question"], source["answer"]
@@ -116,8 +120,6 @@ def projection(source, rows):
                 # Device metadata was added after some owner events. The original
                 # authenticated chat, made event, item and exact answer are already
                 # bound. Never discard a differing actor id or any decision bytes.
-                def principal(row):
-                    return {k: v for k, v in row["actor"].items() if k != "device"}
                 require(fingerprint(event["actor"]) == source["actor"] or (
                     source["delegation"]["kind"] == "owner-handoff"
                     and canonical(principal(event)) == canonical(principal(answer))), "not-original-owner")
@@ -138,7 +140,7 @@ def decision_event(row):
                                "reassigned", "edited", "deleted", "amended"))
 
 
-def native_rows(source, cwd, *, snapshot=None):
+def native_rows(source, cwd, *, snapshot=None, assignment=None):
     """Only in the independently authenticated originating bot context, never via coordinator --from."""
     require(session(os.environ.get("ORCA_AGENT_SESSION_ID")) == session(source["session"]),
             "origin-context-required")
@@ -161,8 +163,16 @@ def native_rows(source, cwd, *, snapshot=None):
         if chat is not None:
             owner = item.get("chat")
             require(type(owner) is dict and owner.get("id") == chat, "wrong-native-item")
-            bot_ids.update(identifier(row["botId"]) for row in (owner, item, item.get("assignee") or {})
-                           if "botId" in row)
+            assignee = item.get("assignee") or {}
+            current = {identifier(row["botId"]) for row in (owner, item, assignee) if "botId" in row}
+            bot_ids.update(current)
+            if assignment is not None:
+                # A transfer must retain the same current assignment across every page and both reads.
+                present = {k: item[k] for k in ("version", "assignee", "botId") if k in item}
+                present["chat"] = owner["id"]
+                require(current and type(assignee) is dict and assignee.get("kind") != "owner"
+                        and (not assignment or canonical(assignment) == canonical(present)), "wrong-native-item")
+                assignment.update(present)
         require(item.get("status") not in ("cancelled", "closed", "revoked", "withdrawn", "done")
                 and not any(item.get(k) for k in ("closedAt", "cancelledAt", "revokedAt", "deletedAt")),
                 "revoked-or-changed-delegation")
