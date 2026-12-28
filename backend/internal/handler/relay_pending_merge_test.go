@@ -160,6 +160,9 @@ func TestPendingMergeSubscriptionFacts(t *testing.T) {
 			p.keys = map[int64][]relay.APIKey{44: {{ID: 64, UserID: 44, GroupID: from, Status: "active"}}}
 			old := f.mapping.Update().SetAccountManagementInitialized(true).SetSourceGroupID(20).SetMemberAssignments(saved).SetGroupIds([]int64{101, 102}).SaveX(ctx)
 			dest := f.client.RelayGroupMapping.Create().SetProviderID(old.ProviderID).SetDepartmentExternalID("child").SetDepartmentName("Child").SetPlatform("openai").SetTemplateGroupID(10).SetSourceGroupID(20).SetGroupIds([]int64{999}).SetAccountManagementInitialized(true).SetMemberAssignments(map[string]int64{"3": 999}).SaveX(ctx)
+			// Capture PostgreSQL's persisted timestamps before comparing later reads.
+			old = f.client.RelayGroupMapping.GetX(ctx, old.ID)
+			dest = f.client.RelayGroupMapping.GetX(ctx, dest.ID)
 			svc := relayplanning.NewService(f.client, relayPlanningResolverFunc(func(context.Context, int) (relay.Provider, error) { return p, nil }), nil)
 			request := relayplanning.PreviewRequest{DepartmentID: "child", SelectedUserIDs: []int{1, 4, 2}, MemberSources: map[string]int64{"4": 0}, Assignments: []relayplanning.Assignment{
 				{Index: 0, TargetGroupID: 101, UserIDs: []int{1, 4}, DesiredAccounts: []relayplanning.AccountIntent{{AccountID: 71, Priority: 1}}},

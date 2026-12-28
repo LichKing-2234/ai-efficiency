@@ -110,6 +110,9 @@ func TestMergeRemovedMembership(t *testing.T) {
 			p.keys = map[int64][]relay.APIKey{uid: {{ID: 64, UserID: uid, GroupID: 102, Status: "active"}, {ID: 65, UserID: uid, GroupID: 901, Status: "active"}}}
 			old := f.mapping.Update().SetAccountManagementInitialized(true).SetSourceGroupID(11).SetMemberAssignments(oldMembers).SetMemberSources(map[string]int64{key: returnID}).SetGroupIds([]int64{101, 102}).SaveX(ctx)
 			dest := f.client.RelayGroupMapping.Create().SetProviderID(old.ProviderID).SetDepartmentExternalID("child").SetDepartmentName("Child").SetPlatform("openai").SetTemplateGroupID(10).SetSourceGroupID(11).SetGroupIds([]int64{201}).SetAccountManagementInitialized(true).SetMemberAssignments(kept).SaveX(ctx)
+			// Compare the persisted baseline at PostgreSQL's timestamp precision.
+			old = f.client.RelayGroupMapping.GetX(ctx, old.ID)
+			dest = f.client.RelayGroupMapping.GetX(ctx, dest.ID)
 			svc := relayplanning.NewService(f.client, relayPlanningResolverFunc(func(context.Context, int) (relay.Provider, error) { return p, nil }), nil)
 			request := relayplanning.PreviewRequest{DepartmentID: "child", SelectedUserIDs: append(left, right...), MemberSources: map[string]int64{key: returnID}, RemovedUserIDs: []int{id}, Assignments: []relayplanning.Assignment{
 				{Index: 0, TargetGroupID: 101, UserIDs: left, DesiredAccounts: []relayplanning.AccountIntent{{AccountID: 71, Priority: 1}}},

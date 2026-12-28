@@ -141,6 +141,9 @@ func TestMergeRetainedKeyBeforeDelete(t *testing.T) {
 			key := fmt.Sprint(u.ID)
 			old := f.mapping.Update().SetSourceGroupID(11).SetGroupIds([]int64{102}).SetMemberAssignments(map[string]int64{key: 102}).SetMemberSources(map[string]int64{key: 0}).SetAccountManagementInitialized(true).SaveX(ctx)
 			dest := f.client.RelayGroupMapping.Create().SetProviderID(old.ProviderID).SetDepartmentExternalID("child").SetDepartmentName("Child").SetPlatform("openai").SetTemplateGroupID(10).SetSourceGroupID(11).SetGroupIds([]int64{201}).SetAccountManagementInitialized(true).SaveX(ctx)
+			// Compare the persisted baseline at PostgreSQL's timestamp precision.
+			old = f.client.RelayGroupMapping.GetX(ctx, old.ID)
+			dest = f.client.RelayGroupMapping.GetX(ctx, dest.ID)
 			change := func() {
 				switch tc.change {
 				case "moved":
