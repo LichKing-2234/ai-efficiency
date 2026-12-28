@@ -83,6 +83,9 @@ func (s *Service) Recover(ctx context.Context, req RecoveryRequest) (*RecoveryRe
 	if err != nil {
 		return nil, err
 	}
+	if err := s.checkRepresentativeRenameRecoveryProvider(ctx, operation); err != nil {
+		return nil, err
+	}
 	attempt, err := s.startRecoveryAttempt(ctx, operation, req)
 	if err != nil {
 		return nil, err
@@ -91,6 +94,10 @@ func (s *Service) Recover(ctx context.Context, req RecoveryRequest) (*RecoveryRe
 	if err != nil {
 		_ = s.failRecoveryAttempt(ctx, operation.ID, attempt.ID, fmt.Errorf("resolve Relay provider: %w", err))
 		return nil, fmt.Errorf("resolve Relay provider: %w", err)
+	}
+	if err := s.checkRepresentativeRenameRecoveryProvider(ctx, operation); err != nil {
+		_ = s.failRecoveryAttempt(ctx, operation.ID, attempt.ID, err)
+		return nil, err
 	}
 	if step, blocker, err := preflightRecoveryResources(ctx, provider, operation.Platform, steps); err != nil {
 		_ = s.failRecoveryAttempt(ctx, operation.ID, attempt.ID, err)

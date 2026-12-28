@@ -1280,8 +1280,9 @@ Mapping revision, exact group, current name, and proposed name. AE rechecks
 the scope and the current group after acquiring Mapping operation ownership.
 Confirmation sends only a name update using the existing Relay connection
 and reads back the result. An interrupted confirmation holds its Mapping
-until administrator recovery. That recovery checks the reviewed group and
-names and leaves every account, assignment, subscription and API Key in place.
+until administrator recovery. That recovery checks the original Provider
+configuration, the reviewed group and both names. It leaves every account,
+assignment, subscription and API Key in place.
 
 The page also saves account pool drafts for administrator review. The current
 Relay account-binding interface updates the account's full group ordering,

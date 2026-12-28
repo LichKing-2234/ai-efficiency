@@ -355,6 +355,12 @@ func TestRepresentativeRelayAccountDraftScope(t *testing.T) {
 	pending := db.RelationshipOperation.Query().Where(relationshipoperation.LifecycleEQ(relationshipoperation.LifecycleInterrupted)).OnlyX(ctx)
 	recoveryPath := fmt.Sprintf("/admin/relay-planning/operations/%d/recovery/preview", pending.ID)
 	send("rep", http.MethodPost, recoveryPath, `{"direction":"resume"}`, 403)
+	db.RelayProvider.UpdateOneID(provider.ID).AddConfigurationVersion(1).SaveX(ctx)
+	var staleProvider *relayplanning.StaleRecoveryError
+	if _, err := service.PreviewRecovery(ctx, pending.ID, relayplanning.RecoveryResume); !errors.As(err, &staleProvider) {
+		t.Fatalf("recovery accepted changed provider configuration: %v", err)
+	}
+	db.RelayProvider.UpdateOneID(provider.ID).SetConfigurationVersion(provider.ConfigurationVersion).SaveX(ctx)
 	upstream.groups[0].Name = "Another Alpha"
 	blocked, err := service.PreviewRecovery(ctx, pending.ID, relayplanning.RecoveryResume)
 	if err != nil || blocked.ExternalBlocker == nil {

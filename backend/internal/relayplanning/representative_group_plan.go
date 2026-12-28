@@ -47,6 +47,32 @@ type RepresentativeGroupRenameResult struct {
 	Name        string `json:"name"`
 }
 
+type representativeRenameTarget struct {
+	RepresentativeGroupRenamePreview
+	ProviderVersion int64 `json:"provider_version"`
+}
+
+func (s *Service) checkRepresentativeRenameRecoveryProvider(ctx context.Context, operation *ent.RelationshipOperation) error {
+	raw, exists := operation.TargetSnapshot["representative_rename"]
+	if !exists {
+		return nil
+	}
+	fields, ok := raw.(map[string]any)
+	if !ok {
+		return ErrRepresentativeRenameChanged
+	}
+	var target representativeRenameTarget
+	if err := decodeJSONMap(fields, &target); err != nil || target.ProviderVersion <= 0 {
+		return ErrRepresentativeRenameChanged
+	}
+	provider, err := s.client.RelayProvider.Get(ctx, operation.ProviderID)
+	if ent.IsNotFound(err) || err == nil && (!provider.Enabled || provider.ServiceType != "sub2api" ||
+		provider.ConfigurationVersion != target.ProviderVersion) {
+		return &StaleRecoveryError{Reason: "provider_configuration"}
+	}
+	return err
+}
+
 func sameRepresentativeGroupPlan(ctx context.Context, client *ent.Client, req RepresentativeAccountPoolRequest, facts *representativePoolFacts) (*ent.RelayGroupMapping, error) {
 	scope, err := resolveRepresentativeGroups(ctx, client, req.ActorID, req.ProviderID)
 	if err != nil {
@@ -178,7 +204,10 @@ func (s *Service) ConfirmRepresentativeGroupRename(ctx context.Context, req Repr
 	}
 	plan := &Plan{MappingID: row.ID, ProviderID: row.ProviderID, Platform: row.Platform,
 		DepartmentID: row.DepartmentExternalID, DepartmentName: row.DepartmentName,
-		RelationshipFingerprint: fingerprint, RepresentativeRename: review}
+		RelationshipFingerprint: fingerprint, RepresentativeRename: &representativeRenameTarget{
+			RepresentativeGroupRenamePreview: *review,
+			ProviderVersion:                  facts.mappings.providerVersions[req.ProviderID],
+		}}
 	step := durableStepPlan{
 		Key: "representative:rename", Action: "rename", RelationshipType: "group",
 		Direction: relationshipoperationstep.DirectionTarget, TargetGroupID: req.GroupID,

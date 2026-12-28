@@ -187,6 +187,9 @@ func (s *Service) PreviewRecovery(ctx context.Context, operationID int, directio
 	if err != nil {
 		return nil, fmt.Errorf("resolve Relay provider: %w", err)
 	}
+	if err := s.checkRepresentativeRenameRecoveryProvider(ctx, operation); err != nil {
+		return nil, err
+	}
 	if _, blocker, err := preflightRecoveryResources(ctx, provider, operation.Platform, steps); err != nil {
 		return nil, err
 	} else if blocker != nil {
