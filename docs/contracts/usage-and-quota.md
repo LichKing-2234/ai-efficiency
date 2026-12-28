@@ -556,12 +556,17 @@ mislead):
   "Group 用量与配额" section header rather than inside a single pool's tooltip.
 - `concurrency` on each pooled account — read from `/admin/ops/concurrency`. A
   shared pool account counts every member's in-flight requests, so it is a
-  different quantity from the caller's own limit.
+  different quantity from the caller's own limit. `concurrency_unavailable`
+  marks accounts whose read failed or returned an unreadable row. An account
+  omitted by a successful read is shown as having no concurrency activity.
 
 Each figure carries `current_in_use`, `max_capacity`, `load_percentage`, and
-`waiting_in_queue`. The two live reads each have a three-second budget. The caller
-read overlaps directory and account enrichment, and each response owns its
-enriched rows. An absent or pending response is distinct from an idle user.
+`waiting_in_queue` when provided. Missing counts or limits display as a dash
+and explicit zeroes display as zero. The two live reads each have a three-second
+budget. Failure or disabled monitoring on one read leaves the other figure and
+the pool metrics usable. The caller read overlaps directory and account
+enrichment, and each response owns its enriched rows. An absent or pending
+response is distinct from an idle user.
 For a cold pool read, at most four groups fetch active OAuth accounts at
 once before the deduplicated batch usage read.
 

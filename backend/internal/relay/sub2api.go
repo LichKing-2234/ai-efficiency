@@ -3088,10 +3088,14 @@ func (s *sub2apiRelay) readPoolGroupOps(ctx context.Context, groupIDs []int64) m
 // adapter inventing a projection.
 func (s *sub2apiRelay) ReadUserConcurrency(ctx context.Context) (json.RawMessage, error) {
 	var payload struct {
-		User json.RawMessage `json:"user"`
+		Enabled *bool           `json:"enabled"`
+		User    json.RawMessage `json:"user"`
 	}
 	if err := s.getAdminEnvelopeJSON(ctx, "/api/v1/admin/ops/user-concurrency", nil, &payload); err != nil {
 		return nil, fmt.Errorf("relay: read user concurrency: %w", err)
+	}
+	if payload.Enabled != nil && !*payload.Enabled {
+		return nil, fmt.Errorf("relay: user concurrency monitoring disabled")
 	}
 	return payload.User, nil
 }
@@ -3099,10 +3103,14 @@ func (s *sub2apiRelay) ReadUserConcurrency(ctx context.Context) (json.RawMessage
 // ReadAccountConcurrency returns Sub2API's live per-account concurrency map.
 func (s *sub2apiRelay) ReadAccountConcurrency(ctx context.Context) (json.RawMessage, error) {
 	var payload struct {
+		Enabled *bool           `json:"enabled"`
 		Account json.RawMessage `json:"account"`
 	}
 	if err := s.getAdminEnvelopeJSON(ctx, "/api/v1/admin/ops/concurrency", nil, &payload); err != nil {
 		return nil, fmt.Errorf("relay: read account concurrency: %w", err)
+	}
+	if payload.Enabled != nil && !*payload.Enabled {
+		return nil, fmt.Errorf("relay: account concurrency monitoring disabled")
 	}
 	return payload.Account, nil
 }

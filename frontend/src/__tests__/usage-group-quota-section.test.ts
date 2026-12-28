@@ -100,4 +100,21 @@ describe('UsageGroupQuotaSection range usage and quota window', () => {
     })
     expect(idle.get('[data-testid="usage-user-concurrency"]').text()).toContain('当前无并发活动')
   })
+
+  it('distinguishes missing counts and limits from explicit zeroes', async () => {
+    await setLocale('zh-CN')
+    const poolUsage: UserUsageGroupPoolUsageState = { status: 'ok', groups: [] }
+    const wrapper = mount(UsageGroupQuotaSection, { props: {
+      quotas: quotaState(), poolUsage: { ...poolUsage, user_concurrency: { max_capacity: 10 } },
+    } })
+    const chip = wrapper.get('[data-testid="usage-user-concurrency"]')
+    expect(chip.text()).toContain('— / 10')
+    expect(chip.text()).not.toContain('0%')
+
+    await wrapper.setProps({ poolUsage: { ...poolUsage, user_concurrency: { current_in_use: 0 } } })
+    expect(chip.text()).toContain('0 / —')
+    await wrapper.setProps({ poolUsage: { ...poolUsage, user_concurrency: { current_in_use: 0, max_capacity: 0 } } })
+    expect(chip.text()).toContain('0 / 0')
+    wrapper.unmount()
+  })
 })

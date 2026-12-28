@@ -240,10 +240,6 @@ func (s *Service) attachPoolContext(ctx context.Context, subject *resolvedSubjec
 // from the directory cache, because concurrency is a live figure: caching it
 // behind the five-minute directory TTL would show a stale load.
 func (s *Service) attachPoolAccountConcurrency(ctx context.Context, subject *resolvedSubject, groups []relay.UserUsageGroupPoolUsageGroupItem) {
-	reader, ok := subject.provider.(relay.RealtimeConcurrencyReader)
-	if !ok {
-		return
-	}
 	accountIDs := make([]int64, 0, len(groups))
 	seen := make(map[int64]struct{}, len(groups))
 	for _, group := range groups {
@@ -261,23 +257,25 @@ func (s *Service) attachPoolAccountConcurrency(ctx context.Context, subject *res
 	if len(accountIDs) == 0 {
 		return
 	}
-	readCtx, cancel := context.WithTimeout(ctx, poolConcurrencyTimeout)
-	defer cancel()
-	payload, err := reader.ReadAccountConcurrency(readCtx)
-	if err != nil {
+	var rows map[int64]*relay.AccountConcurrency
+	if reader, ok := subject.provider.(relay.RealtimeConcurrencyReader); ok {
+		readCtx, cancel := context.WithTimeout(ctx, poolConcurrencyTimeout)
+		defer cancel()
+		if payload, err := reader.ReadAccountConcurrency(readCtx); err == nil {
+			rows, _ = relay.ParseAccountConcurrencies(payload, accountIDs)
+		}
+	}
+	if rows != nil && len(rows) == 0 {
 		return
 	}
-	rows := relay.ParseAccountConcurrencies(payload, accountIDs)
-	if len(rows) == 0 {
-		return
-	}
+	// Keep live flags and counts off the shared directory, even on failure.
 	for index := range groups {
-		accounts := append([]relay.UserUsageGroupPoolUsageAccount(nil), groups[index].Accounts...)
+		accounts := slices.Clone(groups[index].Accounts)
 		for accountIndex := range accounts {
-			if row, found := rows[accounts[accountIndex].ID]; found {
-				row := row
-				accounts[accountIndex].Concurrency = &row
-			}
+			account := &accounts[accountIndex]
+			row, found := rows[account.ID]
+			account.Concurrency = row
+			account.ConcurrencyUnavailable = rows == nil || (found && row == nil)
 		}
 		groups[index].Accounts = accounts
 	}
@@ -325,8 +323,6 @@ func (s *Service) attachUserConcurrency(ctx context.Context, subject *resolvedSu
 		state.UserConcurrencyUnavailable = true
 		return
 	}
-	if row, found := relay.ParseUserConcurrency(payload, subject.relayUserID); found {
-		state.UserConcurrency = row
-	}
-	// Sub2API omits idle users, so a missing row is "no activity", not an error.
+	state.UserConcurrency, err = relay.ParseUserConcurrency(payload, subject.relayUserID)
+	state.UserConcurrencyUnavailable = err != nil
 }
