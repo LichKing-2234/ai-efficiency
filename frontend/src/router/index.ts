@@ -89,6 +89,11 @@ const router = createRouter({
       meta: { requireAdmin: true },
     },
     {
+      path: '/relay-accounts',
+      name: 'RepresentativeRelayAccounts',
+      component: () => import('@/views/RepresentativeRelayAccountsView.vue'),
+    },
+    {
       path: '/admin/relay-accounts',
       name: 'AdminRelayAccounts',
       component: () => import('@/router/relayAccountsRoute').then(({ loadRelayAccountsView }) => loadRelayAccountsView()),
