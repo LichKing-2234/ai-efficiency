@@ -23,7 +23,7 @@ var (
 	ErrRepresentativePoolMembers    = errors.New("a group would lose its last account while it has members")
 	ErrRepresentativePoolStale      = errors.New("the Relay account pool review expired or changed")
 	ErrRepresentativePoolDelegation = errors.New("Relay account pool changes require administrator review")
-	ErrRepresentativePoolPending    = errors.New("this Relay account pool review already has a pending result")
+	ErrRepresentativePoolPending    = errors.New("this Relay account pool review was already admitted; check its result")
 	ErrRepresentativePoolSession    = errors.New("the authenticated session is no longer valid for this request")
 )
 
@@ -201,7 +201,7 @@ func (s *Service) planRepresentativePoolChange(ctx context.Context, req Represen
 	}
 	plan := &representativePoolChangePlan{
 		writer:          writer,
-		batch:           relay.ScopedAccountPoolBatch{OperationKey: key, Platform: facts.row.Platform, AuthorityID: authorityID},
+		batch:           relay.ScopedAccountPoolBatch{OperationKey: key, Platform: facts.row.Platform, AuthorityID: authorityID, DurableReceipt: authorityID != ""},
 		revisions:       make(map[int64]representativePoolRevision),
 		providerVersion: facts.mappings.providerVersions[req.ProviderID],
 	}

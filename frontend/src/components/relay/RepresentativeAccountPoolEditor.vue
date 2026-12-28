@@ -18,7 +18,7 @@ const props = defineProps<{
   groups: RepresentativeRelayGroup[]
   initialPool: RepresentativeRelayPool
 }>()
-const emit = defineEmits<{ close: []; applied: [] }>()
+const emit = defineEmits<{ close: []; applied: []; pending: [] }>()
 const { locale } = useI18n()
 const copy = computed(() => locale.value === 'zh-CN' ? {
   title: '预览 Relay 账号池变更', group: '编辑分组', account: '账号', attached: '绑定', priority: '分组内优先级',
@@ -26,6 +26,7 @@ const copy = computed(() => locale.value === 'zh-CN' ? {
   administratorReview: '请通过账号池草稿交由管理员审阅。',
   confirm: '确认并应用', check: '核对结果', pending: 'Relay 尚未确认结果。可以查询状态，勿重复提交。',
   rejected: 'Relay 拒绝了此变更，请刷新后重新预览。',
+  notCommitted: 'Relay 已确认未提交变更。请刷新后重新预览。',
   missing: (ids: string[]) => `缺少这些分组的代表权限：${ids.join('、')}。`,
   scope: '当前代表权限无法覆盖此账号池变更。',
   session: '登录会话已经失效，请重新登录后再预览。',
@@ -42,6 +43,7 @@ const copy = computed(() => locale.value === 'zh-CN' ? {
   administratorReview: 'Save an account pool draft for administrator review.',
   confirm: 'Confirm and apply', check: 'Check result', pending: 'The Relay result is pending verification. Check its status before making another change.',
   rejected: 'Relay rejected the change. Refresh and preview again.',
+  notCommitted: 'Relay confirmed that the change was not submitted. Refresh and preview again.',
   missing: (ids: string[]) => `You need representative access to these groups: ${ids.join(', ')}.`,
   scope: 'Your current representative grants do not cover this account pool change.',
   session: 'Your session is no longer valid. Sign in again and preview the change.',
@@ -121,6 +123,7 @@ function changeError(cause: unknown) {
     case 'session_revoked': return copy.value.session
     case 'impact': return copy.value.impact
     case 'authority': return copy.value.authority
+    case 'not_committed': return copy.value.notCommitted
     case 'last_account': return copy.value.last
     case 'stale': return copy.value.stale
     case 'unavailable': return copy.value.unavailable
@@ -159,8 +162,10 @@ async function confirm() {
     const response = isAxiosError(cause) ? cause.response : undefined
     const reason = response?.data?.details?.reason
     if (!response || reason === 'pending' || reason === 'unverified' ||
-        response.status >= 500 && reason !== 'unavailable' && reason !== 'authority' && reason !== 'administrator_review_required') {
+        response.status >= 500 && reason !== 'unavailable' && reason !== 'authority' &&
+        reason !== 'administrator_review_required' && reason !== 'not_committed') {
       pending.value = review.operation_key
+      emit('pending')
     } else {
       preview.value = null
       error.value = reason === 'administrator_review_required' ? copy.value.administratorReview : changeError(cause)
@@ -175,7 +180,7 @@ async function check() {
   busy.value = true
   error.value = ''
   try {
-    const result = await getRepresentativePoolOperation(props.anchor, pending.value)
+    const result = await getRepresentativePoolOperation(pending.value)
     if (!active) return
     if (result === 'committed') emit('applied')
     if (result === 'rejected') {

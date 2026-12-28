@@ -26,13 +26,15 @@ type RelationshipOperationStepSummary struct {
 }
 
 type RelationshipOperationSummary struct {
-	ID                  int                                `json:"id"`
-	Lifecycle           string                             `json:"lifecycle"`
-	SupportedDirections []string                           `json:"supported_directions"`
-	AffectedMappingIDs  []int                              `json:"affected_mapping_ids"`
-	AttemptCount        int                                `json:"attempt_count"`
-	Steps               []RelationshipOperationStepSummary `json:"steps"`
-	ExternalBlocker     map[string]any                     `json:"external_blocker,omitempty"`
+	ID                         int                                `json:"id"`
+	Lifecycle                  string                             `json:"lifecycle"`
+	SupportedDirections        []string                           `json:"supported_directions"`
+	AffectedMappingIDs         []int                              `json:"affected_mapping_ids"`
+	AttemptCount               int                                `json:"attempt_count"`
+	Steps                      []RelationshipOperationStepSummary `json:"steps"`
+	ExternalBlocker            map[string]any                     `json:"external_blocker,omitempty"`
+	PoolReceiptRecovery        bool                               `json:"pool_receipt_recovery,omitempty"`
+	PoolReceiptEvidenceMissing bool                               `json:"pool_receipt_evidence_missing,omitempty"`
 }
 
 type RecoveryPreview struct {
@@ -128,6 +130,13 @@ func (s *Service) relationshipOperationSummary(ctx context.Context, operationID 
 		return nil, err
 	}
 	summary := &RelationshipOperationSummary{ID: operation.ID, Lifecycle: string(operation.Lifecycle), SupportedDirections: append([]string(nil), operation.SupportedDirections...), AttemptCount: attemptCount, ExternalBlocker: operation.ExternalBlocker, AffectedMappingIDs: []int{}, Steps: []RelationshipOperationStepSummary{}}
+	if representativePoolTerminalStatus(operation) == "" && operation.TargetSnapshot["representative_pool"] != nil {
+		var plan Plan
+		if decodeJSONMap(operation.TargetSnapshot, &plan) == nil && plan.RepresentativePool != nil {
+			summary.PoolReceiptRecovery = plan.RepresentativePool.hasDurableReceipt()
+		}
+		summary.PoolReceiptEvidenceMissing = !summary.PoolReceiptRecovery
+	}
 	for _, owner := range owners {
 		summary.AffectedMappingIDs = append(summary.AffectedMappingIDs, owner.MappingID)
 	}

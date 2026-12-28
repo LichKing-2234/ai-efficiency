@@ -2,8 +2,10 @@ package handler
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -14,9 +16,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ai-efficiency/backend/ent"
 	"github.com/ai-efficiency/backend/ent/directorydepartment"
 	"github.com/ai-efficiency/backend/ent/relationshipoperationmapping"
 	"github.com/ai-efficiency/backend/internal/auth"
+	"github.com/ai-efficiency/backend/internal/directorysync"
 	"github.com/ai-efficiency/backend/internal/relay"
 	"github.com/ai-efficiency/backend/internal/relayplanning"
 	"github.com/ai-efficiency/backend/internal/testdb"
@@ -93,10 +97,13 @@ func TestRepresentativeAccountPoolReviewRequiresAdministrator(t *testing.T) {
 			t.Fatal(err)
 		}
 		method := http.MethodPost
-		if action == "" || strings.HasPrefix(action, "/pool/operations/") {
+		if action == "" || strings.HasPrefix(action, "/pool/operations/") || strings.HasPrefix(action, "/user/") {
 			method = http.MethodGet
 		}
 		url := fmt.Sprintf("/user/relay-accounts/groups/%d%s?provider_id=%d", group, action, provider.ID)
+		if strings.HasPrefix(action, "/user/") || strings.HasPrefix(action, "/admin/") {
+			url = action
+		}
 		request := httptest.NewRequest(method, url, strings.NewReader(string(encoded)))
 		request.Header.Set("X-Fixture-Actor", actor)
 		if token := tokens[actor]; token != "" {
@@ -236,7 +243,7 @@ func TestRepresentativeAccountPoolReviewRequiresAdministrator(t *testing.T) {
 	t.Run("opted-in admission has one source and one durable dispatch", func(t *testing.T) {
 		reset(t)
 		facts.admission = true
-		facts.receipts = map[string]bool{}
+		facts.receipts = map[string]relay.AccountPoolReceipt{}
 		config, err := json.Marshal([]any{map[string]any{
 			"provider_id": provider.ID, "origin": server.URL, "platform": "openai", "group_ids": []int64{11, 12},
 			"pool_key": fixturePoolKey, "pool_submit_enabled": true,
@@ -251,9 +258,9 @@ func TestRepresentativeAccountPoolReviewRequiresAdministrator(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		realAdapter := relay.NewSub2apiProvider(server.Client(), server.URL, "fixture-general-key", "", zap.NewNop())
+		currentAdminKey := "fixture-general-key"
 		service := relayplanning.NewService(db, relayPlanningResolverFunc(func(context.Context, int) (relay.Provider, error) {
-			return realAdapter, nil
+			return relay.NewSub2apiProvider(server.Client(), server.URL, currentAdminKey, "", zap.NewNop()), nil
 		}), nil).WithRepresentativeAccountWriters(writers)
 		newRouter := gin.New()
 		sessionAuth := auth.NewService(db, "synthetic-account-pool-session-key-1234", 3600, 7200, zap.NewNop())
@@ -264,6 +271,12 @@ func TestRepresentativeAccountPoolReviewRequiresAdministrator(t *testing.T) {
 			}
 			tokens[name] = pair.AccessToken
 		}
+		admin := db.User.Create().SetUsername("operator").SetEmail("operator@example.com").SetRole("admin").SetAuthSource("ldap").SaveX(ctx)
+		adminPair, err := sessionAuth.GenerateTokenPairForUser(&auth.UserInfo{ID: admin.ID, Username: "operator", Role: "admin"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		tokens["admin"] = adminPair.AccessToken
 		newRouter.Use(auth.RequireAuth(sessionAuth))
 		revokeBeforeAdmission := false
 		newRouter.Use(func(c *gin.Context) {
@@ -276,6 +289,7 @@ func TestRepresentativeAccountPoolReviewRequiresAdministrator(t *testing.T) {
 			}
 		})
 		registerRepresentativeAccountRoutes(newRouter.Group("/user/relay-accounts"), service, zap.NewNop())
+		newRouter.POST("/admin/relay-planning/operations/:operation_id/recovery/pool-receipt", auth.RequireAdmin(), NewRelayPlanningHandler(service).RecoverPoolReceipt)
 		router = newRouter
 
 		localReview := preview("alpha", 11, local)
@@ -285,7 +299,9 @@ func TestRepresentativeAccountPoolReviewRequiresAdministrator(t *testing.T) {
 		}
 		defer directoryWrite.Rollback()
 		directoryWrite.DirectorySource.UpdateOneID(source.ID).SetName("Fixture publication").SaveX(ctx)
+		start := time.Now()
 		confirm("alpha", 11, local, localReview, http.StatusConflict)
+		t.Logf("busy Directory publication was bounded after %s", time.Since(start))
 		if facts.received != 0 {
 			t.Fatal("busy Directory authority dispatched")
 		}
@@ -297,15 +313,16 @@ func TestRepresentativeAccountPoolReviewRequiresAdministrator(t *testing.T) {
 			t.Fatalf("local edit changed other groups: %v", got)
 		}
 
+		publish := poolDirectoryPublisher(t, db, source.ID)
 		crossReview := preview("both", 11, move)
-		setGrant(beta.ID, "member-beta")
-		confirm("both", 11, move, crossReview, http.StatusForbidden)
-		if facts.received != 1 {
-			t.Fatal("revoked review dispatched")
-		}
-		setGrant(beta.ID, "member-both", "member-beta")
-		revokeBeforeAdmission = true
+		publish([]string{"member-both", "member-alpha"}, []string{"member-beta"})
 		raw := confirm("both", 11, move, crossReview, http.StatusForbidden)
+		if facts.received != 1 || !strings.Contains(string(raw), `"group_ids":["12"]`) {
+			t.Fatalf("published revocation did not stop the batch safely: %s", raw)
+		}
+		publish([]string{"member-both", "member-alpha"}, []string{"member-both", "member-beta"})
+		revokeBeforeAdmission = true
+		raw = confirm("both", 11, move, crossReview, http.StatusForbidden)
 		if !strings.Contains(string(raw), `"reason":"session_revoked"`) || facts.received != 1 {
 			t.Fatalf("revoked session reached dispatch or lacks denial reason: %s", raw)
 		}
@@ -320,39 +337,111 @@ func TestRepresentativeAccountPoolReviewRequiresAdministrator(t *testing.T) {
 		}
 		facts.dropHeader = false
 
+		facts.proveRollback = true
 		crossReview = preview("both", 11, move)
+		raw = confirm("both", 11, move, crossReview, http.StatusServiceUnavailable)
+		if facts.received != 2 || !strings.Contains(string(raw), `"reason":"not_committed"`) ||
+			db.RelationshipOperationMapping.Query().Where(relationshipoperationmapping.ActiveEQ(true)).CountX(ctx) != 0 {
+			t.Fatalf("known rollback did not release ownership: %s", raw)
+		}
+		if got := relations()[21]; !reflect.DeepEqual(got, []relay.AccountGroupRelationship{{GroupID: 11, Priority: 1}}) {
+			t.Fatalf("rollback fixture changed the account: %v", got)
+		}
+		confirm("both", 11, move, crossReview, http.StatusConflict)
+		if facts.received != 2 {
+			t.Fatal("the original rolled-back operation dispatched again")
+		}
+
+		crossReview = preview("both", 11, move)
+		facts.proveRollback = false
 		facts.unknownResponse = true
 		confirm("both", 11, move, crossReview, http.StatusBadGateway)
-		if facts.received != 2 {
-			t.Fatalf("expected exactly one admitted cross-group write: %d", facts.received)
+		if facts.received != 3 {
+			t.Fatalf("expected one admitted cross-group write after the rejected attempt: %d", facts.received)
 		}
-		active := db.RelationshipOperationMapping.Query().Where(relationshipoperationmapping.ActiveEQ(true)).CountX(ctx)
-		if active != 2 {
-			t.Fatalf("unknown receipt released affected Mappings: %d", active)
+		if db.RelationshipOperationMapping.Query().Where(relationshipoperationmapping.ActiveEQ(true)).CountX(ctx) != 2 {
+			t.Fatal("unknown receipt released affected Mappings")
 		}
-		page := send("both", 11, "", nil, http.StatusOK)
-		if !strings.Contains(string(page), fmt.Sprintf(`"pending_pool_operation":%q`, crossReview.OperationKey)) {
-			t.Fatalf("scope did not expose its own verification action: %s", page)
+
+		// Directory publication is independent of the Relay receipt. The already
+		// admitted operation remains discoverable with its own opaque key.
+		publish([]string{"member-alpha"}, []string{"member-beta"})
+		options := send("both", 0, "/user/relay-accounts/options", nil, http.StatusOK)
+		if !strings.Contains(string(options), `"data":[]`) {
+			t.Fatalf("revoked account still sees groups: %s", options)
 		}
-		statusPath := "/pool/operations/" + crossReview.OperationKey
-		raw = send("both", 11, statusPath, nil, http.StatusOK)
+		page := send("both", 0, "/user/relay-accounts/pool/operations", nil, http.StatusOK)
+		if !strings.Contains(string(page), fmt.Sprintf(`"data":[{"operation_key":%q}]`, crossReview.OperationKey)) {
+			t.Fatalf("pending status must contain only the user's own key: %s", page)
+		}
+		statusPath := "/user/relay-accounts/pool/operations/" + crossReview.OperationKey
+		send("alpha", 0, statusPath, nil, http.StatusForbidden)
+		raw = send("both", 0, statusPath, nil, http.StatusOK)
 		if !strings.Contains(string(raw), `"status":"unknown"`) {
 			t.Fatalf("missing unknown status: %s", raw)
 		}
-		confirm("both", 11, move, crossReview, http.StatusConflict)
+
+		// The provider administration credential rotates and Relay no longer
+		// serves receipts through the old scope key.
+		currentAdminKey = "fixture-rotated-general-key"
+		db.RelayProvider.UpdateOneID(provider.ID).SetAdminAPIKey(currentAdminKey).AddConfigurationVersion(1).SaveX(ctx)
+		facts.adminKey = currentAdminKey
+		raw = send("both", 0, statusPath, nil, http.StatusOK)
+		if !strings.Contains(string(raw), `"status":"unknown"`) {
+			t.Fatalf("rotation guessed status: %s", raw)
+		}
+		owners := db.RelationshipOperationMapping.Query().Where(relationshipoperationmapping.ActiveEQ(true)).AllX(ctx)
+		if len(owners) != 2 {
+			t.Fatalf("rotation released ownership: %d", len(owners))
+		}
+		recover := fmt.Sprintf("/admin/relay-planning/operations/%d/recovery/pool-receipt", owners[0].OperationID)
+		send("both", 0, recover, nil, http.StatusForbidden)
+		raw = send("admin", 0, recover, nil, http.StatusOK)
+		if !strings.Contains(string(raw), `"status":"unknown"`) {
+			t.Fatalf("missing admin receipt was guessed: %s", raw)
+		}
 		facts.showReceipts = true
-		raw = send("both", 11, statusPath, nil, http.StatusOK)
+		facts.wrongDigest = true
+		raw = send("admin", 0, recover, nil, http.StatusOK)
+		if !strings.Contains(string(raw), `"status":"unknown"`) {
+			t.Fatalf("different receipt was accepted: %s", raw)
+		}
+		facts.wrongDigest = false
+		raw = send("admin", 0, recover, nil, http.StatusOK)
 		if !strings.Contains(string(raw), `"status":"committed"`) ||
 			db.RelationshipOperationMapping.Query().Where(relationshipoperationmapping.ActiveEQ(true)).CountX(ctx) != 0 {
-			t.Fatalf("exact committed receipt did not settle both Mappings: %s", raw)
+			t.Fatalf("exact administrator receipt did not settle both Mappings: %s", raw)
 		}
-		if got := relations()[21]; !reflect.DeepEqual(got, []relay.AccountGroupRelationship{{GroupID: 12, Priority: 3}}) || facts.received != 2 {
+		raw = send("both", 0, statusPath, nil, http.StatusOK)
+		if !strings.Contains(string(raw), `"status":"committed"`) {
+			t.Fatalf("owner could not see its resolved receipt: %s", raw)
+		}
+		if got := relations()[21]; !reflect.DeepEqual(got, []relay.AccountGroupRelationship{{GroupID: 12, Priority: 3}}) || facts.received != 3 {
 			t.Fatalf("the status check replayed or lost the move: %v, requests=%d", got, facts.received)
 		}
+		const legacyKey = "ba57bc54-32d5-4fb5-b8f6-055b2ac5d74c"
+		legacy := db.RelationshipOperation.Create().SetOperationKey("representative-account-pool:" + legacyKey).
+			SetProviderID(provider.ID).SetPlatform("openai").SetLifecycle("interrupted").
+			SetBaselineSnapshot(map[string]any{}).SetSupportedDirections([]string{}).
+			SetBaselineFingerprint("fixture-baseline").SetTargetFingerprint("fixture-target").SetInitiatedByUserID(both.ID).
+			SetTargetSnapshot(map[string]any{"representative_pool": map[string]any{"batch": map[string]any{
+				"authority_id": "synthetic-pool-authority", "operation_key": legacyKey,
+			}}}).SaveX(ctx)
+		db.RelationshipOperationMapping.Create().SetOperationID(legacy.ID).SetMappingID(owners[0].MappingID).
+			SetRole("primary").SetBaselineRevision(1).SetBaselineSnapshot(map[string]any{}).SaveX(ctx)
+		reads := facts.adminReads
+		legacyPath := fmt.Sprintf("/admin/relay-planning/operations/%d/recovery/pool-receipt", legacy.ID)
+		raw = send("admin", 0, legacyPath, nil, http.StatusOK)
+		if !strings.Contains(string(raw), `"status":"unknown"`) || facts.adminReads != reads ||
+			db.RelationshipOperationMapping.Query().Where(relationshipoperationmapping.OperationIDEQ(legacy.ID), relationshipoperationmapping.ActiveEQ(true)).CountX(ctx) != 1 {
+			t.Fatalf("legacy operation with no original digest tried to synthesize proof: %s", raw)
+		}
+
 	})
 
 }
 
+const fixturePoolKeyID = "abcdef0123456789abcdef01"
 const fixturePoolKey = "adm_sc_abcdef0123456789abcdef01_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 
 type scopedPoolRelayFixture struct {
@@ -362,7 +451,11 @@ type scopedPoolRelayFixture struct {
 	dropHeader      bool
 	unknownResponse bool
 	showReceipts    bool
-	receipts        map[string]bool
+	receipts        map[string]relay.AccountPoolReceipt
+	proveRollback   bool
+	wrongDigest     bool
+	adminKey        string
+	adminReads      int
 }
 
 func (f *scopedPoolRelayFixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -375,7 +468,7 @@ func (f *scopedPoolRelayFixture) ServeHTTP(w http.ResponseWriter, r *http.Reques
 	}
 	const poolPrefix = "/api/v1/admin/accounts/group-relationships"
 	if r.Method == http.MethodGet && r.URL.Path == poolPrefix+"/capability" && !f.unavailable && r.Header.Get("X-API-Key") == fixturePoolKey {
-		data(map[string]any{"version": 1, "local_subscription_guard": true, "authority_id": authority})
+		data(map[string]any{"version": 1, "local_subscription_guard": true, "authority_id": authority, "durable_pool_receipts": true, "relay_key_id": fixturePoolKeyID})
 		return
 	}
 	if !f.admission {
@@ -408,9 +501,21 @@ func (f *scopedPoolRelayFixture) ServeHTTP(w http.ResponseWriter, r *http.Reques
 	case r.Method == http.MethodPost && r.URL.Path == poolPrefix+"/batch" && r.Header.Get("X-API-Key") == fixturePoolKey:
 		f.received++
 		var batch relay.ScopedAccountPoolBatch
-		if json.NewDecoder(r.Body).Decode(&batch) != nil || batch.AuthorityID != authority {
+		body, err := io.ReadAll(r.Body)
+		if err != nil || json.Unmarshal(body, &batch) != nil || batch.AuthorityID != authority || !batch.DurableReceipt {
 			w.WriteHeader(http.StatusUnprocessableEntity)
 			fmt.Fprint(w, `{"code":422,"reason":"ACCOUNT_POOL_INVALID"}`)
+			return
+		}
+		receipt := relay.AccountPoolReceipt{AccountPoolReceiptIdentity: relay.AccountPoolReceiptIdentity{
+			AuthorityID: authority, OperationKey: batch.OperationKey, RelayKeyID: fixturePoolKeyID,
+			RequestSHA256: fmt.Sprintf("%x", sha256.Sum256(body)),
+		}, Status: "committed"}
+		if f.proveRollback {
+			receipt.Status = "not_committed"
+			f.receipts[batch.OperationKey] = receipt
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 503, "reason": "ACCOUNT_POOL_NOT_COMMITTED", "metadata": receipt})
 			return
 		}
 		for _, change := range batch.Accounts {
@@ -426,17 +531,31 @@ func (f *scopedPoolRelayFixture) ServeHTTP(w http.ResponseWriter, r *http.Reques
 			slices.SortFunc(account.GroupRelationships, func(a, b relay.AccountGroupRelationship) int { return int(a.GroupID - b.GroupID) })
 			f.accounts[account.ID] = account
 		}
-		f.receipts[batch.OperationKey] = true
+		f.receipts[batch.OperationKey] = receipt
 		if f.unknownResponse {
-			w.WriteHeader(http.StatusBadGateway)
-			fmt.Fprint(w, `{"code":502}`)
+			w.WriteHeader(http.StatusServiceUnavailable)
+			fmt.Fprint(w, `{"code":503,"reason":"ACCOUNT_POOL_UNAVAILABLE"}`)
 			return
 		}
-		data(map[string]any{"operation_key": batch.OperationKey, "authority_id": authority})
+		data(receipt)
 	case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, poolPrefix+"/operations/") && r.Header.Get("X-API-Key") == fixturePoolKey:
 		key := strings.TrimPrefix(r.URL.Path, poolPrefix+"/operations/")
-		if f.showReceipts && f.receipts[key] {
-			data(map[string]any{"status": "committed", "operation_key": key, "authority_id": authority})
+		if receipt, ok := f.receipts[key]; f.showReceipts && ok {
+			data(receipt)
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+		fmt.Fprint(w, `{"code":404,"reason":"ACCOUNT_POOL_RECEIPT_UNKNOWN"}`)
+	case r.Method == http.MethodGet && r.URL.Path == poolPrefix+"/recovery" && r.Header.Get("X-API-Key") == f.adminKey:
+		f.adminReads++
+		query := r.URL.Query()
+		key := query.Get("operation_key")
+		if receipt, ok := f.receipts[key]; f.showReceipts && ok && query.Get("relay_key_id") == receipt.RelayKeyID &&
+			query.Get("request_sha256") == receipt.RequestSHA256 {
+			if f.wrongDigest {
+				receipt.RequestSHA256 = strings.Repeat("0", 64)
+			}
+			data(receipt)
 			return
 		}
 		w.WriteHeader(http.StatusNotFound)
@@ -444,5 +563,91 @@ func (f *scopedPoolRelayFixture) ServeHTTP(w http.ResponseWriter, r *http.Reques
 	default:
 		w.WriteHeader(http.StatusNotFound)
 		fmt.Fprint(w, `{"code":404}`)
+	}
+}
+
+type poolTestDirectoryCredential struct{}
+
+func (poolTestDirectoryCredential) ResolveCredential(context.Context, string) (string, bool, error) {
+	return "synthetic-fixture-directory-key", true, nil
+}
+
+func poolDirectoryPublisher(t *testing.T, client *ent.Client, sourceID int) func([]string, []string) {
+	t.Helper()
+	var departmentGrants [2][]string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/departments":
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{"id": "dept-alpha", "name": "Department Alpha", "leaders": departmentGrants[0]},
+				{"id": "dept-beta", "name": "Department Beta", "leaders": departmentGrants[1]},
+			})
+		case "/members":
+			_ = json.NewEncoder(w).Encode([]map[string]string{
+				{"id": "member-alpha", "email": "alpha@example.com", "department": "dept-alpha"},
+				{"id": "member-beta", "email": "beta@example.com", "department": "dept-beta"},
+				{"id": "member-both", "email": "both@example.com", "department": "dept-alpha"},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(server.Close)
+	service := directorysync.NewService(client, directorysync.ServiceOptions{
+		Executor:    directorysync.NewExecutor(directorysync.ExecutorOptions{AllowHTTP: true, HTTPClient: server.Client()}),
+		Credentials: poolTestDirectoryCredential{},
+	})
+	dsl := fmt.Sprintf(`version: 1
+scope: full_company
+auth:
+  type: header
+  header: X-Directory-API-Key
+  credential_ref: directory_api_key
+limits:
+  timeout_seconds: 5
+  max_response_bytes: 1048576
+  max_items: 100
+steps:
+  - id: departments
+    request:
+      method: GET
+      url: %s/departments
+    extract:
+      items: $
+    map:
+      department:
+        external_id: $.id
+        name: $.name
+        metadata:
+          representative_external_ids: $.leaders
+  - id: members
+    request:
+      method: GET
+      url: %s/members
+    extract:
+      items: $
+    map:
+      member:
+        external_id: $.id
+        email: $.email
+        department_external_id: $.department
+`, server.URL, server.URL)
+	ctx := context.Background()
+	if _, err := service.UpdateSource(ctx, sourceID, directorysync.SourceInput{
+		Name: "Fixture Directory", Scope: "full_company", Enabled: true, DSL: dsl,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return func(alpha, beta []string) {
+		t.Helper()
+		departmentGrants = [2][]string{alpha, beta}
+		run, err := service.RunSource(ctx, sourceID, "apply", "manual")
+		if err != nil {
+			t.Fatal(err)
+		}
+		result, err := service.ExecuteRun(ctx, run.ID)
+		if err != nil || result == nil || (result.Status != "completed" && result.Status != "completed_with_warnings") {
+			t.Fatalf("synthetic Directory publication did not complete: %v %v", result, err)
+		}
 	}
 }

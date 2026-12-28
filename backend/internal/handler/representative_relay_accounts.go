@@ -231,19 +231,36 @@ func registerRepresentativeAccountRoutes(routes *gin.RouterGroup, service *relay
 		c.Header("Cache-Control", "no-store")
 		c.Status(http.StatusNoContent)
 	})
-	routes.GET("/groups/:group_id/pool/operations/:operation_key", func(c *gin.Context) {
-		req, ok := representativeAccountPoolRequest(c)
-		if !ok {
+	routes.GET("/pool/operations", func(c *gin.Context) {
+		actor := auth.GetUserContext(c)
+		if actor == nil {
+			pkg.Error(c, http.StatusUnauthorized, "authentication required")
 			return
 		}
-		status, err := service.RepresentativePoolOperationStatus(c.Request.Context(), req, c.Param("operation_key"))
+		operations, err := service.ListPendingRepresentativePoolOperations(c.Request.Context(), actor.UserID)
+		if err != nil {
+			writeRepresentativePoolError(c, err)
+			return
+		}
+		c.Header("Cache-Control", "no-store")
+		pkg.Success(c, operations)
+	})
+	poolOperationStatus := func(c *gin.Context) {
+		actor := auth.GetUserContext(c)
+		if actor == nil {
+			pkg.Error(c, http.StatusUnauthorized, "authentication required")
+			return
+		}
+		status, err := service.RepresentativePoolOperationStatus(c.Request.Context(), actor.UserID, c.Param("operation_key"))
 		if err != nil {
 			writeRepresentativePoolError(c, err)
 			return
 		}
 		c.Header("Cache-Control", "no-store")
 		pkg.Success(c, gin.H{"status": status})
-	})
+	}
+	routes.GET("/pool/operations/:operation_key", poolOperationStatus)
+	routes.GET("/groups/:group_id/pool/operations/:operation_key", poolOperationStatus)
 }
 
 func writeRepresentativePoolError(c *gin.Context, err error) {
@@ -273,6 +290,8 @@ func writeRepresentativePoolError(c *gin.Context, err error) {
 		pkg.ErrorWithDetails(c, http.StatusServiceUnavailable, relay.ErrScopedAccountPoolUnavailable.Error(), gin.H{"reason": "unavailable"})
 	case errors.Is(err, relayplanning.ErrRepresentativePoolPending):
 		pkg.ErrorWithDetails(c, http.StatusConflict, err.Error(), gin.H{"reason": "pending"})
+	case errors.Is(err, relay.ErrScopedPoolNotCommitted):
+		pkg.ErrorWithDetails(c, http.StatusServiceUnavailable, err.Error(), gin.H{"reason": "not_committed"})
 	case errors.Is(err, relay.ErrUpstreamOutcomeUnknown):
 		pkg.ErrorWithDetails(c, http.StatusBadGateway, "Relay account pool result is unverified", gin.H{"reason": "unverified"})
 	default:

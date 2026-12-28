@@ -118,10 +118,18 @@ export function confirmRepresentativeAccountPool(group: RepresentativeRelayGroup
   }, { params: { provider_id: group.provider_id }, skipAuthReplay: true })
 }
 
-export async function getRepresentativePoolOperation(group: RepresentativeRelayGroup, operationKey: string) {
+export interface PendingRepresentativePoolOperation {
+  operation_key: string
+}
+
+export async function listPendingRepresentativePoolOperations() {
+  const response = await client.get<ApiResponse<PendingRepresentativePoolOperation[]>>(`${path}/pool/operations`)
+  return response.data.data ?? []
+}
+
+export async function getRepresentativePoolOperation(operationKey: string) {
   const response = await client.get<ApiResponse<{ status: 'committed' | 'rejected' | 'unknown' }>>(
-    `${path}/groups/${group.group_id}/pool/operations/${encodeURIComponent(operationKey)}`,
-    { params: { provider_id: group.provider_id } },
+    `${path}/pool/operations/${encodeURIComponent(operationKey)}`,
   )
   return response.data.data?.status ?? 'unknown'
 }

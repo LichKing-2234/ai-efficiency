@@ -1353,11 +1353,21 @@ the edited relationships with the pinned Relay authority and operation key.
 Relay checks the authority and the actual edited relationships, account counts
 and active subscriptions in its write transaction.
 
-A committed Relay receipt settles the AE operation and releases its affected
-Mapping ownership. While the outcome is unknown, the same actor can query
-the original operation key. This performs a receipt read through the original
-Provider configuration and scoped enrollment. AE neither resubmits the
-operation nor releases ownership on an absent or unverified receipt.
+A committed Relay receipt or authoritative evidence of non-commit settles
+the AE operation and releases its affected Mapping ownership. Relay binds
+durable evidence to the original data source, operation key, scoped key ID
+and exact request digest. A generic timeout or error alone leaves the
+outcome unknown.
+
+The requesting actor can find pending operation keys after refresh even
+when their grants no longer include the edited groups. This status list
+exposes no old group or account facts. A check uses the original Provider
+configuration and scoped enrollment. An administrator can check durable
+evidence through the current Provider configuration after credential
+rotation, with the source and operation identity pinned to the accepted
+request. The recovery calls only a read endpoint in Relay. Missing evidence
+leaves the original operation and Mapping ownership open, including for
+legacy operations whose admission lacks the durable receipt fields.
 
 Operators register a separate `pool_key` in the same server-only writer file
 used for representative account operations. The Relay capability check

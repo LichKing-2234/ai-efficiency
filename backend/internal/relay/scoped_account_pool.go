@@ -6,12 +6,14 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
 	"net/url"
 	"slices"
+	"strings"
 )
 
 var (
@@ -20,6 +22,7 @@ var (
 	ErrScopedPoolSubscriptions      = errors.New("Relay group has active subscriptions")
 	ErrScopedPoolRejected           = errors.New("Relay rejected the account pool change")
 	ErrScopedPoolStale              = errors.New("the reviewed Relay account pool changed")
+	ErrScopedPoolNotCommitted       = errors.New("Relay confirmed the account pool change was not committed")
 )
 
 const scopedAccountPoolPath = "/api/v1/admin/accounts/group-relationships"
@@ -35,16 +38,15 @@ type AccountPoolCapability struct {
 	Version                int    `json:"version"`
 	AuthorityID            string `json:"authority_id"`
 	LocalSubscriptionGuard bool   `json:"local_subscription_guard"`
+	DurablePoolReceipts    bool   `json:"durable_pool_receipts"`
+	RelayKeyID             string `json:"relay_key_id"`
 }
 
 type accountPoolResponse struct {
-	Code   *int   `json:"code"`
-	Reason string `json:"reason"`
-	Data   struct {
-		AccountPoolCapability
-		OperationKey string `json:"operation_key"`
-		Status       string `json:"status"`
-	} `json:"data"`
+	Code     *int               `json:"code"`
+	Reason   string             `json:"reason"`
+	Data     json.RawMessage    `json:"data"`
+	Metadata AccountPoolReceipt `json:"metadata"`
 }
 
 type ScopedAccountPoolBatch struct {
@@ -53,6 +55,32 @@ type ScopedAccountPoolBatch struct {
 	Platform           string                    `json:"platform"`
 	Accounts           []ScopedAccountPoolChange `json:"accounts"`
 	ExpectedPoolCounts []ScopedAccountPoolCount  `json:"expected_pool_counts,omitempty"`
+	DurableReceipt     bool                      `json:"durable_receipt,omitempty"`
+}
+
+type AccountPoolReceiptIdentity struct {
+	AuthorityID   string `json:"authority_id"`
+	OperationKey  string `json:"operation_key"`
+	RelayKeyID    string `json:"relay_key_id"`
+	RequestSHA256 string `json:"request_sha256"`
+}
+
+func (id AccountPoolReceiptIdentity) Complete() bool {
+	digest, err := hex.DecodeString(id.RequestSHA256)
+	key, keyErr := hex.DecodeString(id.RelayKeyID)
+	return id.AuthorityID != "" && id.OperationKey != "" &&
+		err == nil && len(digest) == sha256.Size && hex.EncodeToString(digest) == id.RequestSHA256 &&
+		keyErr == nil && len(key) == 12 && hex.EncodeToString(key) == id.RelayKeyID
+}
+
+type AccountPoolReceipt struct {
+	AccountPoolReceiptIdentity
+	Status string `json:"status"`
+}
+
+type AccountPoolSubmission struct {
+	Identity AccountPoolReceiptIdentity
+	body     []byte
 }
 
 type ScopedAccountPoolCount struct {
@@ -102,7 +130,8 @@ func (w *ScopedAccountWriter) AccountPoolSubmitAuthority(ctx context.Context) (s
 		return "", ErrScopedAccountPoolUnavailable
 	}
 	capability := w.accountPoolCapability(ctx)
-	if capability.Version != 1 || !capability.LocalSubscriptionGuard || capability.AuthorityID == "" {
+	if capability.Version != 1 || !capability.LocalSubscriptionGuard || !capability.DurablePoolReceipts ||
+		capability.AuthorityID == "" || capability.RelayKeyID != w.accountPoolKeyID() {
 		return "", ErrAccountPoolAuthority
 	}
 	return capability.AuthorityID, nil
@@ -116,7 +145,16 @@ func (w *ScopedAccountWriter) accountPoolCapability(ctx context.Context) Account
 	if err != nil || status != http.StatusOK || result.Code == nil || *result.Code != 0 {
 		return AccountPoolCapability{}
 	}
-	return result.Data.AccountPoolCapability
+	var capability AccountPoolCapability
+	if json.Unmarshal(result.Data, &capability) != nil {
+		return AccountPoolCapability{}
+	}
+	return capability
+}
+
+func (w *ScopedAccountWriter) accountPoolKeyID() string {
+	key, _, _ := strings.Cut(strings.TrimPrefix(w.config.PoolKey, "adm_sc_"), "_")
+	return key
 }
 
 func (w *ScopedAccountWriter) AccountPoolReviewBinding(facts []byte) string {
@@ -126,22 +164,42 @@ func (w *ScopedAccountWriter) AccountPoolReviewBinding(facts []byte) string {
 	return base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
 }
 
-func (w *ScopedAccountWriter) SubmitAccountPool(ctx context.Context, batch ScopedAccountPoolBatch) error {
-	if !w.AccountPoolSubmitConfigured() || batch.AuthorityID == "" || batch.Platform != w.config.Platform {
-		return ErrAccountPoolAuthority
+func (w *ScopedAccountWriter) PrepareAccountPoolSubmission(batch ScopedAccountPoolBatch) (AccountPoolSubmission, error) {
+	if !w.AccountPoolSubmitConfigured() || batch.AuthorityID == "" || batch.Platform != w.config.Platform || !batch.DurableReceipt {
+		return AccountPoolSubmission{}, ErrAccountPoolAuthority
 	}
 	data, err := json.Marshal(batch)
 	if err != nil {
-		return ErrScopedPoolRejected
+		return AccountPoolSubmission{}, ErrScopedPoolRejected
 	}
-	status, result, err := w.poolRequest(ctx, http.MethodPost, "/batch", batch.AuthorityID, data)
+	digest := sha256.Sum256(data)
+	id := AccountPoolReceiptIdentity{AuthorityID: batch.AuthorityID, OperationKey: batch.OperationKey,
+		RelayKeyID: w.accountPoolKeyID(), RequestSHA256: hex.EncodeToString(digest[:])}
+	if !id.Complete() {
+		return AccountPoolSubmission{}, ErrAccountPoolAuthority
+	}
+	return AccountPoolSubmission{Identity: id, body: data}, nil
+}
+
+func (w *ScopedAccountWriter) SubmitAccountPool(ctx context.Context, submission AccountPoolSubmission) error {
+	id := submission.Identity
+	status, result, err := w.poolRequest(ctx, http.MethodPost, "/batch", id.AuthorityID, submission.body)
 	if err != nil {
 		return ErrUpstreamOutcomeUnknown
 	}
+	if status == http.StatusOK {
+		if receipt, ok := result.receipt(id); ok && receipt.Status == "committed" {
+			return nil
+		}
+		return ErrUpstreamOutcomeUnknown
+	}
+	if result.Code == nil || *result.Code != status ||
+		result.Metadata.AccountPoolReceiptIdentity != id || result.Metadata.Status != "not_committed" {
+		return ErrUpstreamOutcomeUnknown
+	}
 	switch {
-	case status == http.StatusOK && result.Code != nil && *result.Code == 0 &&
-		result.Data.OperationKey == batch.OperationKey && result.Data.AuthorityID == batch.AuthorityID:
-		return nil
+	case status == http.StatusServiceUnavailable && result.Reason == "ACCOUNT_POOL_NOT_COMMITTED":
+		return ErrScopedPoolNotCommitted
 	case status == http.StatusConflict && result.Reason == "ACCOUNT_POOL_ACTIVE_SUBSCRIPTIONS":
 		return ErrScopedPoolSubscriptions
 	case status == http.StatusConflict && result.Reason == "ACCOUNT_POOL_AUTHORITY_MISMATCH":
@@ -151,18 +209,56 @@ func (w *ScopedAccountWriter) SubmitAccountPool(ctx context.Context, batch Scope
 	case status == http.StatusForbidden && result.Reason == "ACCOUNT_POOL_SCOPE_DENIED",
 		status == http.StatusUnprocessableEntity && result.Reason == "ACCOUNT_POOL_INVALID":
 		return ErrScopedPoolRejected
-	default:
-		return ErrUpstreamOutcomeUnknown
 	}
+	return ErrUpstreamOutcomeUnknown
 }
 
+func (response accountPoolResponse) receipt(id AccountPoolReceiptIdentity) (AccountPoolReceipt, bool) {
+	var receipt AccountPoolReceipt
+	if !id.Complete() || response.Code == nil || *response.Code != 0 || json.Unmarshal(response.Data, &receipt) != nil ||
+		receipt.AccountPoolReceiptIdentity != id || receipt.Status != "committed" && receipt.Status != "not_committed" {
+		return AccountPoolReceipt{}, false
+	}
+	return receipt, true
+}
+
+// AccountPoolCommitted uses Relay's scoped receipt. Relay checks the
+// submitting key ID and version against this receipt. Callers must still
+// require the original Provider and enrollment.
 func (w *ScopedAccountWriter) AccountPoolCommitted(ctx context.Context, authorityID, operationKey string) bool {
 	if !w.AccountPoolSubmitConfigured() || authorityID == "" {
 		return false
 	}
 	status, result, err := w.poolRequest(ctx, http.MethodGet, "/operations/"+url.PathEscape(operationKey), authorityID, nil)
+	var receipt AccountPoolReceipt
 	return err == nil && status == http.StatusOK && result.Code != nil && *result.Code == 0 &&
-		result.Data.OperationKey == operationKey && result.Data.AuthorityID == authorityID && result.Data.Status == "committed"
+		json.Unmarshal(result.Data, &receipt) == nil && receipt.OperationKey == operationKey &&
+		receipt.AuthorityID == authorityID && receipt.Status == "committed"
+}
+
+// AccountPoolRecoveryReader only reads terminal evidence. It uses the
+// Provider's current administrator credential, independently of the old
+// machine credential that submitted the operation.
+type AccountPoolRecoveryReader interface {
+	RecoverAccountPoolReceipt(ctx context.Context, id AccountPoolReceiptIdentity) (AccountPoolReceipt, bool)
+}
+
+func (s *sub2apiRelay) RecoverAccountPoolReceipt(ctx context.Context, id AccountPoolReceiptIdentity) (AccountPoolReceipt, bool) {
+	if !id.Complete() {
+		return AccountPoolReceipt{}, false
+	}
+	query := url.Values{"relay_key_id": {id.RelayKeyID}, "operation_key": {id.OperationKey}, "request_sha256": {id.RequestSHA256}}
+	ctx = WithAccountPoolAuthority(ctx, id.AuthorityID)
+	resp, err := s.doAdminRequest(ctx, http.MethodGet, scopedAccountPoolPath+"/recovery?"+query.Encode(), nil)
+	if err != nil {
+		return AccountPoolReceipt{}, false
+	}
+	defer resp.Body.Close()
+	var result accountPoolResponse
+	if json.NewDecoder(io.LimitReader(resp.Body, 16<<10)).Decode(&result) != nil {
+		return AccountPoolReceipt{}, false
+	}
+	return result.receipt(id)
 }
 
 func (w *ScopedAccountWriter) poolRequest(ctx context.Context, method, endpoint, authorityID string, body []byte) (int, accountPoolResponse, error) {
@@ -183,6 +279,9 @@ func (w *ScopedAccountWriter) poolRequest(ctx context.Context, method, endpoint,
 		return 0, result, err
 	}
 	defer response.Body.Close()
+	if authorityID != "" && response.StatusCode == http.StatusOK && response.Header.Get(accountPoolAuthorityHeader) != authorityID {
+		return response.StatusCode, result, ErrAccountPoolAuthority
+	}
 	err = json.NewDecoder(io.LimitReader(response.Body, 16<<10)).Decode(&result)
 	return response.StatusCode, result, err
 }

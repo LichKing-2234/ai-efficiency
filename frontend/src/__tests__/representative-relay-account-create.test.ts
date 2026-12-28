@@ -8,6 +8,7 @@ import {
   getRepresentativeRelayPlan,
   getRepresentativeRelayPool,
   getRepresentativePoolOperation,
+  listPendingRepresentativePoolOperations,
   listRepresentativeRelayGroups,
   previewRepresentativeAccountPool,
   previewRepresentativeRelayRename,
@@ -23,6 +24,7 @@ vi.mock('@/api/representativeRelayAccounts', () => ({
   getRepresentativeRelayPlan: vi.fn(),
   getRepresentativeRelayPool: vi.fn(),
   getRepresentativePoolOperation: vi.fn(),
+  listPendingRepresentativePoolOperations: vi.fn(),
   getRepresentativeRelayAccountDetail: vi.fn(),
   listRepresentativeRelayGroups: vi.fn(),
   previewRepresentativeAccountPool: vi.fn(),
@@ -123,6 +125,7 @@ it('keeps the pending group options when changing pages before selection', async
 beforeEach(() => {
   vi.resetAllMocks()
   vi.mocked(listRepresentativeRelayGroups).mockResolvedValue([group])
+  vi.mocked(listPendingRepresentativePoolOperations).mockResolvedValue([])
 })
 
 it('does not offer creation when the current group lacks the capability', async () => {
@@ -190,8 +193,34 @@ it('checks the same operation instead of submitting again after an unknown recei
     await view.findAll('button').find((button) => button.text() === 'Check result')!.trigger('click')
     await flushPromises()
     expect(confirmRepresentativeAccountPool).toHaveBeenCalledTimes(1)
-    expect(getRepresentativePoolOperation).toHaveBeenCalledExactlyOnceWith(group, review.operation_key)
+    expect(getRepresentativePoolOperation).toHaveBeenCalledExactlyOnceWith(review.operation_key)
     expect(getRepresentativeRelayPool).toHaveBeenCalledTimes(2)
+  } finally {
+    view.unmount()
+  }
+})
+
+it('lets the actor check a pending receipt after refresh without a represented group', async () => {
+  const operation = { operation_key: 'pending-fixture-operation' }
+  vi.mocked(listRepresentativeRelayGroups).mockResolvedValue([])
+  vi.mocked(listPendingRepresentativePoolOperations).mockResolvedValue([operation])
+  vi.mocked(getRepresentativePoolOperation).mockResolvedValueOnce('unknown').mockResolvedValueOnce('committed')
+  const view = mountView()
+  try {
+    await flushPromises()
+    expect(view.text()).toContain('You do not have any assigned Relay groups.')
+    expect(view.text()).not.toContain('Group Alpha')
+    const receiptButton = () => view.findAll('button').find((button) => button.text().includes('Check account pool result'))!
+    await receiptButton().trigger('click')
+    await flushPromises()
+    expect(receiptButton()).toBeDefined()
+    await receiptButton().trigger('click')
+    await flushPromises()
+    expect(getRepresentativePoolOperation).toHaveBeenCalledTimes(2)
+    expect(getRepresentativePoolOperation).toHaveBeenLastCalledWith(operation.operation_key)
+    expect(view.text()).not.toContain('Check account pool result')
+    expect(getRepresentativeRelayPool).not.toHaveBeenCalled()
+    expect(confirmRepresentativeAccountPool).not.toHaveBeenCalled()
   } finally {
     view.unmount()
   }

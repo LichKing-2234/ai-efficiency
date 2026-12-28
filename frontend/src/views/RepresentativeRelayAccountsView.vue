@@ -11,6 +11,8 @@ import {
   getRepresentativeRelayPlan,
   getRepresentativeRelayPool,
   getRepresentativeRelayAccountDetail,
+  getRepresentativePoolOperation,
+  listPendingRepresentativePoolOperations,
   listRepresentativeRelayGroups,
   previewRepresentativeRelayRename,
   saveRepresentativeRelayDraft,
@@ -20,6 +22,7 @@ import {
   type RepresentativeRelayPool,
   type RepresentativeRelayPlan,
   type RepresentativeRenamePreview,
+  type PendingRepresentativePoolOperation,
 } from '@/api/representativeRelayAccounts'
 import { useI18n } from '@/i18n'
 
@@ -43,6 +46,10 @@ const copy = computed(() => locale.value === 'zh-CN' ? {
   account: '账号',
   editPool: '预览账号池变更',
   checkPool: '核对账号池结果',
+  pendingPools: '待核对的账号池变更',
+  poolUnknown: '暂未核实 Relay 结果。管理员可用原回执核对。',
+  poolRejected: 'Relay 已核实这笔变更未提交。',
+  pendingPoolsUnavailable: '无法读取待核对的账号池变更。',
   details: '账号配置',
   create: '新建 API Key 账号',
   addAccount: '再添加一个账号',
@@ -92,6 +99,10 @@ const copy = computed(() => locale.value === 'zh-CN' ? {
   account: 'Account',
   editPool: 'Preview account pool changes',
   checkPool: 'Check account pool result',
+  pendingPools: 'Account pool changes awaiting verification',
+  poolUnknown: 'The Relay result is still unverified. An administrator can check the original receipt.',
+  poolRejected: 'Relay verified that this change did not commit.',
+  pendingPoolsUnavailable: 'Could not load the account pool changes awaiting verification.',
   details: 'Account configuration',
   create: 'Create API key account',
   addAccount: 'Add another account',
@@ -130,6 +141,9 @@ const groups = ref<RepresentativeRelayGroup[]>([])
 const groupKey = ref('')
 const pool = ref<RepresentativeRelayPool | null>(null)
 const poolEditorOpen = ref(false)
+const pendingPools = ref<PendingRepresentativePoolOperation[]>([])
+const pendingPoolsUnavailable = ref(false)
+const checkingPool = ref('')
 const plannedMembers = ref<RepresentativeRelayPlan['planned_members']>([])
 const renameAvailable = ref(false)
 const renameOpen = ref(false)
@@ -259,8 +273,43 @@ async function refreshAfterWrite(captured: number, target: RepresentativeRelayGr
 }
 
 async function finishPoolEdit() {
+  void loadPendingPools()
   const target = group.value
   if (target && await refreshAfterWrite(request, target) && pool.value) ElMessage.success(copy.value.applied)
+}
+
+async function loadPendingPools() {
+  if (!ownsPage()) return
+  try {
+    const operations = await listPendingRepresentativePoolOperations()
+    if (ownsPage()) {
+      pendingPools.value = operations
+      pendingPoolsUnavailable.value = false
+    }
+  } catch {
+    if (ownsPage()) pendingPoolsUnavailable.value = true
+  }
+}
+
+async function checkPendingPool(key: string) {
+  if (checkingPool.value || !ownsPage()) return
+  checkingPool.value = key
+  try {
+    const result = await getRepresentativePoolOperation(key)
+    if (!ownsPage()) return
+    if (result === 'unknown') {
+      ElMessage.info(copy.value.poolUnknown)
+      return
+    }
+    pendingPools.value = pendingPools.value.filter((item) => item.operation_key !== key)
+    if (result === 'committed') ElMessage.success(copy.value.applied)
+    else ElMessage.info(copy.value.poolRejected)
+    if (group.value) await loadPool()
+  } catch {
+    if (ownsPage()) ElMessage.info(copy.value.poolUnknown)
+  } finally {
+    if (ownsPage()) checkingPool.value = ''
+  }
 }
 
 function openRename() {
@@ -370,7 +419,10 @@ async function loadGroups() {
     if (ownsRequest(captured) && !groupKey.value) loading.value = false
   }
 }
-onMounted(loadGroups)
+onMounted(() => {
+  void loadGroups()
+  void loadPendingPools()
+})
 onUnmounted(() => {
   request++
   detailRequest++
@@ -382,6 +434,18 @@ onUnmounted(() => {
     <section class="mx-auto max-w-5xl space-y-5" v-loading="loading">
       <h1 class="text-2xl font-semibold text-slate-900">{{ t(planning ? 'nav.relayPlanning' : 'nav.relayAccounts') }}</h1>
       <el-alert v-if="error" :title="error" type="error" :closable="false" />
+      <el-alert v-if="pendingPoolsUnavailable" :title="copy.pendingPoolsUnavailable" type="warning" :closable="false">
+        <el-button text @click="loadPendingPools">{{ copy.refresh }}</el-button>
+      </el-alert>
+      <section v-if="pendingPools.length" class="space-y-2 rounded-lg border border-slate-200 px-4 py-3">
+        <h2 class="font-medium text-slate-900">{{ copy.pendingPools }}</h2>
+        <ul class="flex flex-wrap gap-2">
+          <li v-for="item in pendingPools" :key="item.operation_key">
+            <el-button :loading="checkingPool === item.operation_key" :disabled="!!checkingPool"
+              @click="checkPendingPool(item.operation_key)">{{ copy.checkPool }} · {{ item.operation_key.slice(0, 8) }}</el-button>
+          </li>
+        </ul>
+      </section>
       <el-button v-if="error && !groups.length" :disabled="loading" @click="loadGroups">{{ copy.refresh }}</el-button>
       <el-empty v-if="!loading && !error && !groups.length" :description="copy.noGroups" />
       <div v-if="groups.length" class="flex flex-wrap items-end gap-3">
@@ -399,7 +463,6 @@ onUnmounted(() => {
         <el-button v-if="pool?.preview_account_pool" :disabled="saving || directSaving || renameBusy" @click="poolEditorOpen = true">
           {{ copy.editPool }}
         </el-button>
-        <el-button v-if="pool?.pending_pool_operation" @click="poolEditorOpen = true">{{ copy.checkPool }}</el-button>
         <el-button v-if="!planning && pool?.create_api_key_account" type="primary" @click="openDirect">{{ copy.create }}</el-button>
       </div>
       <template v-if="pool">
@@ -444,7 +507,7 @@ onUnmounted(() => {
       </template>
       <RepresentativeAccountPoolEditor
         v-if="poolEditorOpen && group && pool" :anchor="group" :groups="groups" :initial-pool="pool"
-        @close="poolEditorOpen = false" @applied="finishPoolEdit"
+        @close="poolEditorOpen = false" @applied="finishPoolEdit" @pending="loadPendingPools"
       />
       <section v-if="batchResults.length" class="space-y-2" aria-live="polite">
         <h2 class="text-lg font-medium">{{ copy.batchResult }}</h2>
