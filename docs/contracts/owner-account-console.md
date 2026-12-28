@@ -63,6 +63,11 @@ and cannot satisfy the mutation gates below.
 
 ## Routes
 
+The optional private Tibo integration derives the same owner account IDs after
+verifying the active AE user and directory email. It reads the current primary
+provider directory and does not use the console listing or its operation sweep.
+Only those owner IDs are used to read stored Probe history.
+
 All routes use the standard `/api/v1` envelope and session auth.
 
 | Method | Path | Purpose |

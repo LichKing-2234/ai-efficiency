@@ -26,6 +26,20 @@ Admin Relay credentials are not user credentials. They may resolve and manage
 Relay identities, but a user-scoped operation that requires an upstream user
 JWT uses a stored or generated Relay user password.
 
+## Private Tibo identity lookup
+
+The optional Tibo listener accepts a dedicated service bearer and a pinned TLS
+client leaf. It verifies a fresh signed WeCom callback, consumes its replay
+reference, and resolves the active local AE account from the trusted directory.
+The request cannot supply its own AE user or upstream account IDs. The public
+web router does not expose the listener.
+
+The optional Probe read uses the same verified callback. AE derives the user's
+current owner accounts, checks that the primary provider's account-list endpoint
+matches the Probe source, and reads stored history through a separate credential.
+Ordinary identity or usage lookups do not return Probe data. The listener does
+not issue user JWTs or run a Probe.
+
 ## Admin-Managed Login Configuration
 
 Administrators can edit browser OIDC and LDAP settings at runtime through the

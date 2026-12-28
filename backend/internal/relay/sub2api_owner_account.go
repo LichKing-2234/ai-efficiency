@@ -79,6 +79,37 @@ type sub2apiOwnerAccountExtra struct {
 	AutoResetCreditEnabled json.RawMessage `json:"auto_reset_credit_enabled"`
 }
 
+const sub2apiOwnerAccountsPath = "/api/v1/admin/accounts"
+
+// OwnerAccountDirectoryMatchesProbe compares the actual administrative
+// account-list destinations, with their distinct base URL conventions.
+func OwnerAccountDirectoryMatchesProbe(providerBaseURL, probeBaseURL string) bool {
+	provider := ownerAccountsBase(normalizeAdminBaseURL(providerBaseURL))
+	probe := ownerAccountsBase(strings.TrimRight(strings.TrimSpace(probeBaseURL), "/"))
+	if provider == nil || probe == nil {
+		return false
+	}
+	return strings.EqualFold(provider.Hostname(), probe.Hostname()) &&
+		httpsPort(provider) == httpsPort(probe) &&
+		provider.Path+sub2apiOwnerAccountsPath == probe.Path+"/admin/accounts"
+}
+
+func ownerAccountsBase(raw string) *url.URL {
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil ||
+		u.RawPath != "" || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+		return nil
+	}
+	return u
+}
+
+func httpsPort(u *url.URL) string {
+	if port := u.Port(); port != "" {
+		return port
+	}
+	return "443"
+}
+
 // ListOwnerAccounts reads every account on one platform through the owner-safe
 // projection. Accounts are ordered by ID so a cached directory is stable.
 func (s *sub2apiRelay) ListOwnerAccounts(ctx context.Context, platform string) ([]OwnerAccount, error) {
@@ -96,7 +127,7 @@ func (s *sub2apiRelay) ListOwnerAccounts(ctx context.Context, platform string) (
 		// would degrade to numeric IDs. Always ask for the full account shape.
 		query.Set("lite", "false")
 		operation := fmt.Sprintf("relay: list owner accounts for platform %s", platform)
-		resp, err := s.doAdminRequest(ctx, http.MethodGet, "/api/v1/admin/accounts?"+query.Encode(), nil)
+		resp, err := s.doAdminRequest(ctx, http.MethodGet, sub2apiOwnerAccountsPath+"?"+query.Encode(), nil)
 		if err != nil {
 			return nil, fmt.Errorf("%s: %w", operation, err)
 		}

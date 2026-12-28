@@ -26,6 +26,27 @@ type Config struct {
 	Guides       GuidesConfig         `mapstructure:"guides"`
 	Directory    DirectoryConfig      `mapstructure:"directory"`
 	AutoWonder   AutoWonderTaskConfig `mapstructure:"autowonder"`
+	TiboIdentity TiboIdentityConfig   `mapstructure:"tibo_identity"`
+}
+
+type TiboIdentityConfig struct {
+	Enabled               bool   `mapstructure:"enabled"`
+	ListenAddress         string `mapstructure:"listen_address"`
+	TLSCertFile           string `mapstructure:"tls_cert_file"`
+	TLSKeyFile            string `mapstructure:"tls_key_file"`
+	ClientCertFile        string `mapstructure:"client_cert_file"`
+	Tenant                string `mapstructure:"tenant"`
+	BotID                 string `mapstructure:"bot_id"`
+	Issuer                string `mapstructure:"issuer"`
+	BearerFile            string `mapstructure:"bearer_file"`
+	JWKSFile              string `mapstructure:"jwks_file"`
+	JWKSValidUntil        string `mapstructure:"jwks_valid_until"`
+	DirectorySourceID     int    `mapstructure:"directory_source_id"`
+	SnapshotMaxAgeSeconds int    `mapstructure:"snapshot_max_age_seconds"`
+	UsageTimezone         string `mapstructure:"usage_timezone"`
+	ProbeOrigin           string `mapstructure:"probe_origin"`
+	ProbeBearerFile       string `mapstructure:"probe_bearer_file"`
+	ProbeRelayBaseURL     string `mapstructure:"probe_relay_base_url"`
 }
 
 // AutoWonderTaskConfig binds one reviewed Relay billing policy to a trusted
@@ -284,6 +305,23 @@ func Load(path string) (*Config, error) {
 		"server.readiness_timeout_seconds",
 		"server.request_timeout_seconds",
 		"metrics.listen_address",
+		"tibo_identity.enabled",
+		"tibo_identity.listen_address",
+		"tibo_identity.tls_cert_file",
+		"tibo_identity.tls_key_file",
+		"tibo_identity.client_cert_file",
+		"tibo_identity.tenant",
+		"tibo_identity.bot_id",
+		"tibo_identity.issuer",
+		"tibo_identity.bearer_file",
+		"tibo_identity.jwks_file",
+		"tibo_identity.jwks_valid_until",
+		"tibo_identity.directory_source_id",
+		"tibo_identity.snapshot_max_age_seconds",
+		"tibo_identity.usage_timezone",
+		"tibo_identity.probe_origin",
+		"tibo_identity.probe_bearer_file",
+		"tibo_identity.probe_relay_base_url",
 		"http_client.connect_timeout_seconds",
 		"http_client.tls_handshake_timeout_seconds",
 		"http_client.response_header_timeout_seconds",
