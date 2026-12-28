@@ -95,7 +95,8 @@ jobs:
           cache-dependency-path: backend/go.sum
       - name: Test backend
         working-directory: backend
-        run: go test ./...
+        # Keep the same PostgreSQL test scheduling as pull-request CI.
+        run: go test -p 1 ./...
 
   frontend-test:
     name: verify / frontend

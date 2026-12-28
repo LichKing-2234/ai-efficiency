@@ -66,7 +66,8 @@ jobs:
           cache-dependency-path: backend/go.sum
       - name: Test backend
         working-directory: backend
-        run: go test ./...
+        # Integration test packages create schemas on the same PostgreSQL instance.
+        run: go test -p 1 ./...
       - name: Race test Relay Planning delivery safety
         working-directory: backend
         run: go test -race ./internal/relayplanning -run '^TestPhase2' -count=1
