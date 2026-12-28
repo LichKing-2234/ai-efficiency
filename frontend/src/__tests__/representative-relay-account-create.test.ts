@@ -16,9 +16,21 @@ import {
 } from '@/api/representativeRelayAccounts'
 import { clearBrowserSession, replaceBrowserSession } from '@/auth/browserSession'
 import RepresentativeRelayAccountsView from '@/views/RepresentativeRelayAccountsView.vue'
-import { createPinia } from 'pinia'
+import { createPinia, disposePinia } from 'pinia'
 import { createMemoryHistory, createRouter } from 'vue-router'
 import AppSidebar from '@/components/AppSidebar.vue'
+import App from '@/App.vue'
+import { getMe } from '@/api/auth'
+import { installAuthNavigationGuards } from '@/router/authGuard'
+import { AxiosHeaders, type AxiosResponse } from 'axios'
+import type { ApiResponse, User } from '@/types'
+
+vi.mock('@/api/auth', () => ({
+  getMe: vi.fn(),
+  login: vi.fn(),
+  devLogin: vi.fn(),
+  completeOIDC: vi.fn(),
+}))
 import { useAuthStore } from '@/stores/auth'
 
 vi.mock('@/api/representativeRelayAccounts', () => ({
@@ -49,18 +61,244 @@ const pool = {
   group_name: 'Group Alpha', revision: '2026-12-23T00:00:00Z', editable: true,
   create_api_key_account: true, accounts: [],
 }
-const mountView = (planning = false) => mount(RepresentativeRelayAccountsView, {
-  props: { planning },
-  global: {
-    plugins: [createPinia()],
-    stubs: {
-      AppLayout: { template: '<main><slot /></main>' },
-      ElSelect: true,
-      ElOption: true,
-      teleport: true,
+const receiptActor: User = { id: 2, username: 'alice', email: 'alice@example.com', role: 'user', auth_source: 'ldap' }
+const secondReceiptActor: User = { id: 3, username: 'bob', email: 'bob@example.org', role: 'user', auth_source: 'ldap' }
+
+function mountView(planning = false) {
+  const pinia = createPinia()
+  useAuthStore(pinia).user = receiptActor
+  return mount(RepresentativeRelayAccountsView, {
+    props: { planning },
+    global: {
+      plugins: [pinia],
+      stubs: {
+        AppLayout: { template: '<main><slot /></main>' },
+        ElSelect: true,
+        ElOption: true,
+        teleport: true,
+      },
     },
-  },
+  })
+}
+
+function deferProfile() {
+  let resolve!: (user: User) => void
+  let reject!: (cause: unknown) => void
+  const promise = new Promise<AxiosResponse<ApiResponse<User>>>((finish, fail) => {
+    reject = fail
+    resolve = (user) => finish({
+      status: 200, statusText: 'OK', config: { headers: new AxiosHeaders() },
+      headers: {}, data: { code: 200, data: user },
+    })
+  })
+  vi.mocked(getMe).mockReturnValueOnce(promise)
+  return { resolve, reject }
+}
+
+function mountReceiptRoute() {
+  const pinia = createPinia()
+  useAuthStore(pinia)
+  const router = createRouter({
+    history: createMemoryHistory(),
+    routes: [
+      { path: '/', component: { template: '<div />' }, meta: { public: true } },
+      { path: '/relay-accounts', name: 'RepresentativeRelayAccounts', component: RepresentativeRelayAccountsView },
+      ...['/usage', '/user', '/work-items', '/login'].map((path) => ({
+        path, component: { template: '<div>Other route</div>' }, meta: { public: path === '/login' },
+      })),
+    ],
+  })
+  const disposeGuards = installAuthNavigationGuards(router)
+  const view = mount(App, { global: { plugins: [pinia, router] } })
+  return {
+    router,
+    view,
+    dispose() {
+      view.unmount()
+      disposeGuards()
+      disposePinia(pinia)
+      clearBrowserSession()
+    },
+  }
+}
+
+it('shares receipt navigation when a directly opened route hydrates after mount', async () => {
+  replaceBrowserSession({ accessToken: 'receipt-cold-start', refreshToken: null })
+  const profile = deferProfile()
+  const operation = { operation_key: 'pending-fixture-operation' }
+  const other = { operation_key: 'another-fixture-operation' }
+  vi.mocked(listRepresentativeRelayGroups).mockResolvedValue([])
+  vi.mocked(listPendingRepresentativePoolOperations)
+    .mockResolvedValueOnce([operation, other])
+    .mockResolvedValueOnce([other])
+    .mockResolvedValue([])
+  vi.mocked(getRepresentativeRelayNavigation).mockResolvedValue({ has_groups: false, has_pending_operations: true })
+  vi.mocked(getRepresentativePoolOperation).mockResolvedValue('committed')
+  const { router, view, dispose } = mountReceiptRoute()
+  try {
+    await router.push('/relay-accounts')
+    await flushPromises()
+    expect(view.text()).toContain('Relay Accounts')
+    expect(getMe).toHaveBeenCalledTimes(1)
+    expect(listRepresentativeRelayGroups).not.toHaveBeenCalled()
+    expect(listPendingRepresentativePoolOperations).not.toHaveBeenCalled()
+    expect(getRepresentativeRelayNavigation).not.toHaveBeenCalled()
+
+    profile.resolve(receiptActor)
+    await flushPromises()
+    expect(view.get('aside a[href="/relay-accounts"]').text()).toContain('Check account pool results')
+    expect(getRepresentativeRelayNavigation).not.toHaveBeenCalled()
+    await view.findAll('main button').find((button) => button.text().includes('Check account pool result'))!.trigger('click')
+    await flushPromises()
+    expect(view.get('aside a[href="/relay-accounts"]').text()).toContain('Check account pool results')
+    expect(view.get('main').text()).not.toContain('pending-')
+    await view.findAll('main button').find((button) => button.text().includes('another-'))!.trigger('click')
+    await flushPromises()
+    expect(view.find('aside a[href="/relay-accounts"]').exists()).toBe(false)
+    expect(getRepresentativePoolOperation).toHaveBeenNthCalledWith(1, operation.operation_key)
+    expect(getRepresentativePoolOperation).toHaveBeenNthCalledWith(2, other.operation_key)
+    expect(getRepresentativeRelayNavigation).not.toHaveBeenCalled()
+    expect(confirmRepresentativeAccountPool).not.toHaveBeenCalled()
+  } finally {
+    dispose()
+  }
 })
+
+it('retries failed profile hydration before requesting representative data', async () => {
+  replaceBrowserSession({ accessToken: 'receipt-profile-retry', refreshToken: null })
+  const failed = deferProfile()
+  const recovered = deferProfile()
+  vi.mocked(listRepresentativeRelayGroups).mockResolvedValue([])
+  vi.mocked(listPendingRepresentativePoolOperations).mockResolvedValue([{ operation_key: 'recovered-fixture' }])
+  const { router, view, dispose } = mountReceiptRoute()
+  try {
+    await router.push('/relay-accounts')
+    failed.reject({ response: { status: 503 } })
+    await flushPromises()
+    expect(view.get('main').text()).toContain('Could not load your profile.')
+    expect(listRepresentativeRelayGroups).not.toHaveBeenCalled()
+    expect(listPendingRepresentativePoolOperations).not.toHaveBeenCalled()
+    expect(getRepresentativeRelayNavigation).not.toHaveBeenCalled()
+
+    await view.findAll('main button').find(button => button.text() === 'Retry')!.trigger('click')
+    await flushPromises()
+    expect(getMe).toHaveBeenCalledTimes(2)
+    expect(listPendingRepresentativePoolOperations).not.toHaveBeenCalled()
+    recovered.resolve(receiptActor)
+    await flushPromises()
+    expect(view.get('aside a[href="/relay-accounts"]').text()).toContain('Check account pool results')
+    expect(view.get('main').text()).toContain('recovere')
+    expect(listRepresentativeRelayGroups).toHaveBeenCalledTimes(1)
+    expect(listPendingRepresentativePoolOperations).toHaveBeenCalledTimes(1)
+    expect(getRepresentativeRelayNavigation).not.toHaveBeenCalled()
+  } finally {
+    dispose()
+  }
+})
+
+it.each([
+  ['logout', null],
+  ['account replacement', secondReceiptActor],
+  ['same-account sign-in', receiptActor],
+] as const)('retains only the current receipt list after %s', async (transition, nextActor) => {
+  replaceBrowserSession({ accessToken: 'receipt-first-token', refreshToken: null })
+  const first = deferProfile()
+  const second = nextActor ? deferProfile() : null
+  const oldList = deferredList()
+  vi.mocked(listRepresentativeRelayGroups).mockResolvedValue([])
+  vi.mocked(listPendingRepresentativePoolOperations)
+    .mockReturnValueOnce(oldList.promise)
+    .mockResolvedValue([{ operation_key: 'current-fixture-operation' }])
+  const { router, view, dispose } = mountReceiptRoute()
+  try {
+    await router.push('/relay-accounts')
+    first.resolve(receiptActor)
+    await flushPromises()
+    expect(listPendingRepresentativePoolOperations).toHaveBeenCalledTimes(1)
+
+    if (nextActor) {
+      replaceBrowserSession({ accessToken: transition === 'same-account sign-in' ? 'receipt-first-token' : 'receipt-other-token', refreshToken: null })
+      await flushPromises()
+      expect(listPendingRepresentativePoolOperations).toHaveBeenCalledTimes(1)
+      second!.resolve(nextActor)
+      await flushPromises()
+    } else {
+      clearBrowserSession()
+      await flushPromises()
+    }
+    oldList.resolve([{ operation_key: 'previous-fixture-operation' }])
+    await flushPromises()
+    expect(view.text()).not.toContain('previous')
+    if (nextActor) {
+      expect(view.get('main').text()).toContain('current-')
+      expect(view.get('aside a[href="/relay-accounts"]').text()).toContain('Check account pool results')
+      expect(listPendingRepresentativePoolOperations).toHaveBeenCalledTimes(2)
+    } else {
+      expect(view.find('aside a[href="/relay-accounts"]').exists()).toBe(false)
+      expect(listPendingRepresentativePoolOperations).toHaveBeenCalledTimes(1)
+    }
+    expect(getRepresentativeRelayNavigation).not.toHaveBeenCalled()
+    expect(confirmRepresentativeAccountPool).not.toHaveBeenCalled()
+  } finally {
+    dispose()
+  }
+})
+
+it('starts a new receipt list on return to the route and discards the list from the page left behind', async () => {
+  replaceBrowserSession({ accessToken: 'receipt-route-change', refreshToken: null })
+  const profile = deferProfile()
+  const oldList = deferredList()
+  vi.mocked(listRepresentativeRelayGroups).mockResolvedValue([])
+  vi.mocked(listPendingRepresentativePoolOperations).mockReturnValueOnce(oldList.promise).mockResolvedValue([])
+  const { router, view, dispose } = mountReceiptRoute()
+  try {
+    await router.push('/relay-accounts')
+    profile.resolve(receiptActor)
+    await flushPromises()
+    await router.push('/usage')
+    await router.push('/relay-accounts')
+    await flushPromises()
+    oldList.resolve([{ operation_key: 'previous-fixture-operation' }])
+    await flushPromises()
+    expect(getMe).toHaveBeenCalledTimes(1)
+    expect(listPendingRepresentativePoolOperations).toHaveBeenCalledTimes(2)
+    expect(view.get('main').text()).not.toContain('previous')
+    expect(view.find('aside a[href="/relay-accounts"]').exists()).toBe(false)
+    expect(getRepresentativeRelayNavigation).not.toHaveBeenCalled()
+  } finally {
+    dispose()
+  }
+})
+
+it('starts no receipt reads if the route was left before profile hydration', async () => {
+  replaceBrowserSession({ accessToken: 'receipt-leave-before-profile', refreshToken: null })
+  const profile = deferProfile()
+  vi.mocked(listRepresentativeRelayGroups).mockResolvedValue([])
+  const { router, view, dispose } = mountReceiptRoute()
+  try {
+    await router.push('/relay-accounts')
+    expect(view.get('main').text()).toContain('Relay Accounts')
+    await router.push('/usage')
+    profile.resolve(receiptActor)
+    await flushPromises()
+    expect(listRepresentativeRelayGroups).not.toHaveBeenCalled()
+    expect(listPendingRepresentativePoolOperations).not.toHaveBeenCalled()
+    await router.push('/relay-accounts')
+    await flushPromises()
+    expect(getMe).toHaveBeenCalledTimes(1)
+    expect(listRepresentativeRelayGroups).toHaveBeenCalledTimes(1)
+    expect(listPendingRepresentativePoolOperations).toHaveBeenCalledTimes(1)
+    expect(getRepresentativeRelayNavigation).not.toHaveBeenCalled()
+  } finally {
+    dispose()
+  }
+})
+
+function deferredList() {
+  let resolve!: (operations: Array<{ operation_key: string }>) => void
+  const promise = new Promise<Array<{ operation_key: string }>>((finish) => { resolve = finish })
+  return { promise, resolve }
+}
 
 it('reviews a rename before confirming it for the selected group', async () => {
   const renamed = 'Reviewed Group Alpha'

@@ -1367,7 +1367,9 @@ groups. Resolving the last pending operation removes that link. Navigation
 checks use the authenticated actor and do not read Relay. The application
 layout shares its one lookup between desktop and mobile navigation. The
 representative pages use their own group and pending-operation reads for
-navigation. They refresh the pending list after a terminal receipt and
+navigation. They declare this source as soon as their route mounts and start
+both reads after the current session's profile has been verified. A failed
+profile can be retried in place. They refresh the pending list after a terminal receipt and
 discard earlier list results. A check uses the original Provider
 configuration and scoped enrollment. An administrator can check durable
 evidence through the current Provider configuration after credential

@@ -12,7 +12,7 @@ import { getRepresentativeRelayNavigation, type RepresentativeRelayNavigation } 
 import { useAuthStore } from '@/stores/auth'
 
 const props = defineProps<{
-  representativeRelayNavigation?: Partial<RepresentativeRelayNavigation> & { actorId: number }
+  representativeRelayNavigation?: Partial<RepresentativeRelayNavigation> & { actorId?: number }
 }>()
 
 const auth = useAuthStore()
@@ -21,17 +21,21 @@ const mobileNavOpen = ref(false)
 const desktopLayout = useDesktopLayout()
 const { languageToggleLabel, t, toggleLocale } = useI18n()
 const fetchedNavigation = ref<RepresentativeRelayNavigation & { actorId: number }>()
-const pageNavigation = computed(() => props.representativeRelayNavigation?.actorId === auth.user?.id
-  ? props.representativeRelayNavigation
-  : undefined)
-const relayNavigation = computed(() => pageNavigation.value ?? fetchedNavigation.value)
+const pageOwnsNavigation = computed(() => props.representativeRelayNavigation !== undefined)
+const relayNavigation = computed(() => {
+  if (!pageOwnsNavigation.value) return fetchedNavigation.value
+  const facts = props.representativeRelayNavigation
+  const actorId = facts?.actorId
+  if (actorId === undefined || actorId !== auth.user?.id || !ownsPage()) return undefined
+  return { ...facts, actorId }
+})
 
-watch([() => auth.user?.id, () => auth.user?.role, () => pageNavigation.value?.actorId], async ([actorId, , pageActorId], _previous, onCleanup) => {
+watch([() => auth.user?.id, () => auth.user?.role, pageOwnsNavigation], async ([actorId, , ownedByPage], _previous, onCleanup) => {
   let current = true
   onCleanup(() => { current = false })
   fetchedNavigation.value = undefined
-  // Receipt pages provide navigation from their own group and receipt reads.
-  if (actorId === undefined || pageActorId !== undefined || !ownsPage()) return
+  // Receipt pages own this source even while their profile is still loading.
+  if (actorId === undefined || ownedByPage || !ownsPage()) return
   try {
     const navigation = await getRepresentativeRelayNavigation()
     if (current && ownsPage()) fetchedNavigation.value = { ...navigation, actorId }

@@ -30,7 +30,10 @@ import { useI18n } from '@/i18n'
 const props = defineProps<{ planning?: boolean }>()
 const { t, locale } = useI18n()
 const ownsPage = usePageOwner()
-const actorId = useAuthStore().user?.id
+const auth = useAuthStore()
+const verifiedActorId = ref<number>()
+const profileFailed = ref(false)
+let profileLoading = false
 const copy = computed(() => locale.value === 'zh-CN' ? {
   group: 'Relay 分组',
   plannedMembers: '已保存的规划成员',
@@ -52,6 +55,7 @@ const copy = computed(() => locale.value === 'zh-CN' ? {
   poolUnknown: '暂未核实 Relay 结果。管理员可用原回执核对。',
   poolRejected: 'Relay 已核实这笔变更未提交。',
   pendingPoolsUnavailable: '无法读取待核对的账号池变更。',
+  profileUnavailable: '无法读取当前登录资料。',
   details: '账号配置',
   create: '新建 API Key 账号',
   addAccount: '再添加一个账号',
@@ -105,6 +109,7 @@ const copy = computed(() => locale.value === 'zh-CN' ? {
   poolUnknown: 'The Relay result is still unverified. An administrator can check the original receipt.',
   poolRejected: 'Relay verified that this change did not commit.',
   pendingPoolsUnavailable: 'Could not load the account pool changes awaiting verification.',
+  profileUnavailable: 'Could not load your profile.',
   details: 'Account configuration',
   create: 'Create API key account',
   addAccount: 'Add another account',
@@ -177,8 +182,12 @@ let disposed = false
 
 const keyFor = (group: RepresentativeRelayGroup) => `${group.provider_id}/${group.group_id}`
 const group = computed(() => groups.value.find((item) => keyFor(item) === groupKey.value))
-const relayNavigation = computed(() => actorId === undefined ? undefined : {
-  actorId,
+const actorId = computed(() => {
+  const verified = verifiedActorId.value
+  return verified !== undefined && verified === auth.user?.id && ownsPage() ? verified : undefined
+})
+const relayNavigation = computed(() => actorId.value === undefined ? {} : {
+  actorId: actorId.value,
   has_groups: groupsLoaded.value ? groups.value.length > 0 : undefined,
   has_pending_operations: pendingPoolsLoaded.value ? pendingPools.value.length > 0 : undefined,
 })
@@ -188,12 +197,16 @@ const filtered = computed(() => {
 })
 const dirty = computed(() => pool.value?.accounts.some((item) => selected.value.includes(item.id) !== item.desired))
 
+function ownsRepresentativeData() {
+  return !disposed && actorId.value !== undefined && ownsPage()
+}
+
 function ownsRequest(captured: number) {
-  return captured === request && ownsPage()
+  return captured === request && ownsRepresentativeData()
 }
 
 async function loadPool() {
-  if (!ownsPage()) return
+  if (!ownsRepresentativeData()) return
   const captured = ++request
   const target = group.value
   detailOpen.value = false
@@ -239,7 +252,7 @@ watch([groupKey, () => props.planning], ([nextGroup], [previousGroup]) => {
 
 async function showDetails(accountID: number) {
   const target = group.value
-  if (!target || !ownsPage()) return
+  if (!target || !ownsRepresentativeData()) return
   const captured = ++detailRequest
   detail.value = null
   detailError.value = false
@@ -247,11 +260,11 @@ async function showDetails(accountID: number) {
   detailOpen.value = true
   try {
     const next = await getRepresentativeRelayAccountDetail(target, accountID)
-    if (captured === detailRequest && ownsPage()) detail.value = next
+    if (captured === detailRequest && ownsRepresentativeData()) detail.value = next
   } catch {
-    if (captured === detailRequest && ownsPage()) detailError.value = true
+    if (captured === detailRequest && ownsRepresentativeData()) detailError.value = true
   } finally {
-    if (captured === detailRequest && ownsPage()) detailLoading.value = false
+    if (captured === detailRequest && ownsRepresentativeData()) detailLoading.value = false
   }
 }
 
@@ -284,29 +297,29 @@ async function refreshAfterWrite(captured: number, target: RepresentativeRelayGr
 }
 
 async function finishPoolEdit(key: string) {
-  if (!ownsPage()) return
+  if (!ownsRepresentativeData()) return
   settlePendingPool(key)
   await loadGroups()
-  if (ownsPage()) ElMessage.success(copy.value.applied)
+  if (ownsRepresentativeData()) ElMessage.success(copy.value.applied)
 }
 
 async function loadPendingPools() {
-  if (disposed || !ownsPage()) return
+  if (!ownsRepresentativeData()) return
   const captured = ++pendingPoolsRequest
   try {
     const operations = await listPendingRepresentativePoolOperations()
-    if (captured === pendingPoolsRequest && ownsPage()) {
+    if (captured === pendingPoolsRequest && ownsRepresentativeData()) {
       pendingPools.value = operations
       pendingPoolsLoaded.value = true
       pendingPoolsUnavailable.value = false
     }
   } catch {
-    if (captured === pendingPoolsRequest && ownsPage()) pendingPoolsUnavailable.value = true
+    if (captured === pendingPoolsRequest && ownsRepresentativeData()) pendingPoolsUnavailable.value = true
   }
 }
 
 function settlePendingPool(key: string) {
-  if (disposed || !ownsPage()) return
+  if (!ownsRepresentativeData()) return
   pendingPools.value = pendingPools.value.filter((item) => item.operation_key !== key)
   // The receipt settles this operation before any older list response can
   // publish again. Refresh the list to pick up other outstanding work.
@@ -314,11 +327,11 @@ function settlePendingPool(key: string) {
 }
 
 async function checkPendingPool(key: string) {
-  if (checkingPool.value || disposed || !ownsPage()) return
+  if (checkingPool.value || !ownsRepresentativeData()) return
   checkingPool.value = key
   try {
     const result = await getRepresentativePoolOperation(key)
-    if (disposed || !ownsPage()) return
+    if (!ownsRepresentativeData()) return
     if (result === 'unknown') {
       ElMessage.info(copy.value.poolUnknown)
       return
@@ -328,14 +341,14 @@ async function checkPendingPool(key: string) {
     else ElMessage.info(copy.value.poolRejected)
     if (group.value) await loadGroups()
   } catch {
-    if (!disposed && ownsPage()) ElMessage.info(copy.value.poolUnknown)
+    if (ownsRepresentativeData()) ElMessage.info(copy.value.poolUnknown)
   } finally {
-    if (ownsPage()) checkingPool.value = ''
+    if (ownsRepresentativeData()) checkingPool.value = ''
   }
 }
 
 function openRename() {
-  if (!renameAvailable.value || !pool.value || !ownsPage()) return
+  if (!renameAvailable.value || !pool.value || !ownsRepresentativeData()) return
   renameName.value = pool.value.group_name
   renameReview.value = null
   renameError.value = ''
@@ -346,7 +359,7 @@ watch(renameName, () => { renameReview.value = null })
 
 async function reviewRename() {
   const target = group.value
-  if (!target || renameBusy.value || !renameName.value.trim() || !ownsPage()) return
+  if (!target || renameBusy.value || !renameName.value.trim() || !ownsRepresentativeData()) return
   const captured = request
   renameBusy.value = true
   renameError.value = ''
@@ -367,7 +380,7 @@ async function confirmRename() {
   const target = group.value
   const review = renameReview.value
   if (!target || !review || review.group_id !== target.group_id ||
-      review.new_name !== renameName.value.trim() || renameBusy.value || !ownsPage()) return
+      review.new_name !== renameName.value.trim() || renameBusy.value || !ownsRepresentativeData()) return
   const captured = request
   renameBusy.value = true
   renameReview.value = null
@@ -383,7 +396,7 @@ async function confirmRename() {
 
 async function applyDirect() {
   const target = group.value
-  if (!target || !pool.value?.create_api_key_account || !directValid.value || directSaving.value || !ownsPage()) return
+  if (!target || !pool.value?.create_api_key_account || !directValid.value || directSaving.value || !ownsRepresentativeData()) return
   const captured = request
   directSaving.value = true
   batchResults.value = []
@@ -411,7 +424,7 @@ async function applyDirect() {
 
 async function save() {
   const target = group.value
-  if (!target || !pool.value?.editable || !dirty.value || saving.value || !ownsPage()) return
+  if (!target || !pool.value?.editable || !dirty.value || saving.value || !ownsRepresentativeData()) return
   const captured = request
   saving.value = true
   try {
@@ -425,7 +438,7 @@ async function save() {
 }
 
 async function loadGroups() {
-  if (!ownsPage()) return
+  if (!ownsRepresentativeData()) return
   const captured = ++request
   loading.value = true
   error.value = ''
@@ -446,10 +459,26 @@ async function loadGroups() {
     if (ownsRequest(captured) && !groupKey.value) loading.value = false
   }
 }
-onMounted(() => {
-  void loadGroups()
-  void loadPendingPools()
-})
+async function loadProfile(retry = false) {
+  if (disposed || profileLoading || !ownsPage()) return
+  profileLoading = true
+  profileFailed.value = false
+  try {
+    const user = auth.user ?? await (retry ? auth.ensureUser() : auth.waitForProfile())
+    if (disposed || !ownsPage()) return
+    if (!user || auth.user?.id !== user.id) {
+      profileFailed.value = true
+      return
+    }
+    verifiedActorId.value = user.id
+    void loadGroups()
+    void loadPendingPools()
+  } finally {
+    profileLoading = false
+  }
+}
+
+onMounted(loadProfile)
 onUnmounted(() => {
   disposed = true
   request++
@@ -460,7 +489,14 @@ onUnmounted(() => {
 
 <template>
   <AppLayout :representative-relay-navigation="relayNavigation">
-    <section class="mx-auto max-w-5xl space-y-5" v-loading="loading">
+    <section v-if="actorId === undefined" class="mx-auto max-w-5xl space-y-5">
+      <h1 class="text-2xl font-semibold text-slate-900">{{ t(planning ? 'nav.relayPlanning' : 'nav.relayAccounts') }}</h1>
+      <el-alert v-if="profileFailed" :title="copy.profileUnavailable" type="error" :closable="false">
+        <el-button text @click="loadProfile(true)">{{ t('pagination.retry') }}</el-button>
+      </el-alert>
+      <p v-else role="status">{{ t('settings.loading') }}</p>
+    </section>
+    <section v-else class="mx-auto max-w-5xl space-y-5" v-loading="loading">
       <h1 class="text-2xl font-semibold text-slate-900">{{ t(planning ? 'nav.relayPlanning' : 'nav.relayAccounts') }}</h1>
       <el-alert v-if="error" :title="error" type="error" :closable="false" />
       <el-alert v-if="pendingPoolsUnavailable" :title="copy.pendingPoolsUnavailable" type="warning" :closable="false">
