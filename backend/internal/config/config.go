@@ -46,7 +46,7 @@ type TiboIdentityConfig struct {
 	UsageTimezone         string `mapstructure:"usage_timezone"`
 	ProbeOrigin           string `mapstructure:"probe_origin"`
 	ProbeBearerFile       string `mapstructure:"probe_bearer_file"`
-	ProbeProviderID       int    `mapstructure:"probe_provider_id"`
+	ProbeRelayBaseURL     string `mapstructure:"probe_relay_base_url"`
 }
 
 // AutoWonderTaskConfig binds one reviewed Relay billing policy to a trusted
@@ -321,7 +321,7 @@ func Load(path string) (*Config, error) {
 		"tibo_identity.usage_timezone",
 		"tibo_identity.probe_origin",
 		"tibo_identity.probe_bearer_file",
-		"tibo_identity.probe_provider_id",
+		"tibo_identity.probe_relay_base_url",
 		"http_client.connect_timeout_seconds",
 		"http_client.tls_handshake_timeout_seconds",
 		"http_client.response_header_timeout_seconds",

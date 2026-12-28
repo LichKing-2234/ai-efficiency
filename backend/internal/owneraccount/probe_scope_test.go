@@ -56,20 +56,25 @@ func TestProbeAccountIDsUsesCurrentOwnerScope(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ids, err := service.ProbeAccountIDs(ctx, actor.ID, actor.Email, provider.ID)
+	const probeSource = "https://relay.example.test/api/v1"
+	ids, err := service.ProbeAccountIDs(ctx, actor.ID, actor.Email, probeSource)
 	if err != nil || !slices.Equal(ids, []int64{13}) {
 		t.Fatalf("unexpected owner scope: %v, %v", ids, err)
 	}
-	if _, err := service.ProbeAccountIDs(ctx, actor.ID, "bob@example.org", provider.ID); err == nil {
+	if _, err := service.ProbeAccountIDs(ctx, actor.ID, "bob@example.org", probeSource); err == nil {
 		t.Fatal("accepted different actor email")
 	}
-	if _, err := service.ProbeAccountIDs(ctx, actor.ID, actor.Email, provider.ID+1); err == nil {
-		t.Fatal("accepted a different Probe provider")
+	if _, err := service.ProbeAccountIDs(ctx, actor.ID, actor.Email, "https://other.example.test/api/v1"); err == nil {
+		t.Fatal("accepted a different Probe account directory")
 	}
 	directory.accounts[0].Email = "bob@example.org"
-	ids, err = service.ProbeAccountIDs(ctx, actor.ID, actor.Email, provider.ID)
+	ids, err = service.ProbeAccountIDs(ctx, actor.ID, actor.Email, probeSource)
 	if err != nil || len(ids) != 0 {
 		t.Fatalf("served outdated account ownership: %v, %v", ids, err)
+	}
+	client.RelayProvider.UpdateOneID(provider.ID).SetBaseURL("https://other.example.test").SaveX(ctx)
+	if _, err := service.ProbeAccountIDs(ctx, actor.ID, actor.Email, probeSource); err == nil {
+		t.Fatal("accepted the same provider ID after its account directory changed")
 	}
 	if !slices.Equal(directory.platforms, []string{"openai", "openai"}) {
 		t.Fatalf("unexpected account directory actions: %v", directory.platforms)

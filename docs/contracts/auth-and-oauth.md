@@ -35,8 +35,8 @@ The request cannot supply its own AE user or upstream account IDs. The public
 web router does not expose the listener.
 
 The optional Probe read uses the same verified callback. AE derives the user's
-current owner accounts, checks that the primary provider matches the configured
-Probe source, and reads stored history through a separate service credential.
+current owner accounts, checks that the primary provider's account-list endpoint
+matches the Probe source, and reads stored history through a separate credential.
 Ordinary identity or usage lookups do not return Probe data. The listener does
 not issue user JWTs or run a Probe.
 

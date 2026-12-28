@@ -13,7 +13,7 @@ import (
 
 // ProbeAccountIDs projects only IDs for the verified owner and the primary
 // provider that the Probe installation is configured to read.
-func (s *Service) ProbeAccountIDs(ctx context.Context, actorID int, email string, providerID int) ([]int64, error) {
+func (s *Service) ProbeAccountIDs(ctx context.Context, actorID int, email string, probeRelayBaseURL string) ([]int64, error) {
 	actor, err := s.loadActor(ctx, actorID)
 	if err != nil {
 		return nil, err
@@ -25,7 +25,7 @@ func (s *Service) ProbeAccountIDs(ctx context.Context, actorID int, email string
 	if err != nil {
 		return nil, err
 	}
-	if provider == nil || provider.ID != providerID {
+	if provider == nil || !relay.OwnerAccountDirectoryMatchesProbe(provider.BaseURL, probeRelayBaseURL) {
 		return nil, fmt.Errorf("Probe and AE primary provider do not match")
 	}
 	upstream, err := s.runtime.Resolve(ctx, provider.ID)
@@ -44,7 +44,8 @@ func (s *Service) ProbeAccountIDs(ctx context.Context, actorID int, email string
 	if err != nil {
 		return nil, err
 	}
-	if current == nil || current.ID != provider.ID || current.ConfigurationVersion != provider.ConfigurationVersion {
+	if current == nil || current.ID != provider.ID || current.ConfigurationVersion != provider.ConfigurationVersion ||
+		!relay.OwnerAccountDirectoryMatchesProbe(current.BaseURL, probeRelayBaseURL) {
 		return nil, fmt.Errorf("AE primary provider changed during Probe lookup")
 	}
 	owned := ownedAccounts(accounts, actor.Email)

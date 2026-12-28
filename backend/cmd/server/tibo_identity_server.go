@@ -62,8 +62,8 @@ func newTiboIdentityServer(cfg *config.Config, client *ent.Client, replay *auths
 	mux := http.NewServeMux()
 	var probe *tiboidentity.ProbeReader
 	var probeAccountIDs func(context.Context, int, string) ([]int64, error)
-	if tibo.ProbeOrigin != "" || tibo.ProbeBearerFile != "" || tibo.ProbeProviderID != 0 {
-		if owners == nil || tibo.ProbeProviderID <= 0 {
+	if tibo.ProbeOrigin != "" || tibo.ProbeBearerFile != "" || tibo.ProbeRelayBaseURL != "" {
+		if owners == nil || tibo.ProbeRelayBaseURL == "" {
 			return nil, errors.New("Probe owner scope is not configured")
 		}
 		probe, err = tiboidentity.NewProbeReader(tibo.ProbeOrigin, tibo.ProbeBearerFile)
@@ -71,7 +71,7 @@ func newTiboIdentityServer(cfg *config.Config, client *ent.Client, replay *auths
 			return nil, err
 		}
 		probeAccountIDs = func(ctx context.Context, actor int, email string) ([]int64, error) {
-			return owners.ProbeAccountIDs(ctx, actor, email, tibo.ProbeProviderID)
+			return owners.ProbeAccountIDs(ctx, actor, email, tibo.ProbeRelayBaseURL)
 		}
 	}
 	if err := tiboidentity.Register(mux, tiboidentity.Config{
