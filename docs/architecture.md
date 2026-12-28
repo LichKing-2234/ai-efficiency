@@ -199,6 +199,11 @@ readiness or failure never changes Backend readiness.
 - In-app deployment status, update, rollback, and restart APIs are no longer part of the runtime surface. Operators upgrade Docker deployments by refreshing the image and recreating the service, and upgrade systemd deployments through install/release tooling.
 - Prometheus metrics use a second listener configured by `metrics.listen_address` / `AE_METRICS_LISTEN_ADDRESS`. It defaults to `127.0.0.1:9090`; Docker binds `:9090` only inside its un-published private network. The public application listener never serves the scrape payload.
 
+The optional Tibo identity listener is a private TLS boundary. The owner-account
+service supplies the verified caller's account IDs for the optional Probe read.
+The public AE router and the existing owner-account mutation controls are
+independent of this listener.
+
 ## Work Items Read Model
 
 PostgreSQL owns the authoritative facts used by `/api/v1/work-items/counts`. The

@@ -11,6 +11,50 @@ import (
 	"go.uber.org/zap"
 )
 
+// ProbeAccountIDs projects only IDs for the verified owner and the primary
+// provider that the Probe installation is configured to read.
+func (s *Service) ProbeAccountIDs(ctx context.Context, actorID int, email string, providerID int) ([]int64, error) {
+	actor, err := s.loadActor(ctx, actorID)
+	if err != nil {
+		return nil, err
+	}
+	if actor.Email != normalizeEmail(email) {
+		return nil, errOwnerInactive()
+	}
+	provider, err := s.primaryProvider(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if provider == nil || provider.ID != providerID {
+		return nil, fmt.Errorf("Probe and AE primary provider do not match")
+	}
+	upstream, err := s.runtime.Resolve(ctx, provider.ID)
+	if err != nil {
+		return nil, classifyUpstream(err)
+	}
+	directory, ok := upstream.(relay.OwnerAccountDirectoryReader)
+	if !ok {
+		return nil, fmt.Errorf("primary provider cannot read owner accounts")
+	}
+	accounts, err := directory.ListOwnerAccounts(ctx, platformOpenAI)
+	if err != nil {
+		return nil, classifyUpstream(err)
+	}
+	current, err := s.primaryProvider(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if current == nil || current.ID != provider.ID || current.ConfigurationVersion != provider.ConfigurationVersion {
+		return nil, fmt.Errorf("AE primary provider changed during Probe lookup")
+	}
+	owned := ownedAccounts(accounts, actor.Email)
+	ids := make([]int64, 0, len(owned))
+	for _, account := range owned {
+		ids = append(ids, account.ID)
+	}
+	return ids, nil
+}
+
 // Scope reports the owner-account count and the global mutation switch. A user
 // with no matching account gets an empty count, which hides the console tab.
 func (s *Service) Scope(ctx context.Context, actorUserID int) (*ScopeResponse, error) {
