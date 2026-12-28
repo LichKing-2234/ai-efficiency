@@ -563,3 +563,34 @@ func TestUserUsageRecentStatsUnconfigured(t *testing.T) {
 		t.Fatalf("unconfigured recent read %+v", got)
 	}
 }
+
+func TestPersonalUsagePagePreparesHistoryForTheCurrentUser(t *testing.T) {
+	f := newUserUsageHTTPFixture(t, true)
+	const page = "/api/v1/user/usage/recent-stats?prepare_history=true&user_id=9"
+	for range 2 {
+		recent := decodeUserUsageData[personalusage.RecentStatsResponse](t, f.get(page))
+		if !recent.Available || recent.Pending || recent.Stats == nil || recent.Stats.Requests != 5 || recent.Stats.Rpm != 1 {
+			t.Fatalf("unexpected recent stats %+v", recent)
+		}
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		f.stub.mu.Lock()
+		started := f.stub.allReads > 0
+		f.stub.mu.Unlock()
+		if started {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("page did not start history preparation")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	history := decodeUserUsageData[personalusage.StatsResponse](t, f.get("/api/v1/user/usage/stats"))
+	f.stub.mu.Lock()
+	defer f.stub.mu.Unlock()
+	if !history.Available || history.Stats == nil || history.Stats.TotalRequests != 90 || history.Stats.AverageDurationMs != 800 ||
+		f.stub.allReads != 1 || f.stub.recentReads != 1 {
+		t.Fatalf("invalid history %+v, reads = %d, recent = %d", history, f.stub.allReads, f.stub.recentReads)
+	}
+}

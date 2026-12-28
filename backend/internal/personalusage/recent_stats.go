@@ -19,9 +19,9 @@ type recentSample struct {
 	Stats relay.UserRecentStats `json:"stats"`
 }
 
-// RecentStats reads only the current actor's five-minute window. It has no
-// pending jobs, historical fallback or dependency on the selected chart dates.
-func (s *Service) RecentStats(ctx context.Context, actorID int) (*RecentStatsResponse, error) {
+// RecentStats always returns the current actor's five-minute window. A page
+// view can also request best-effort preparation of the separate history card.
+func (s *Service) RecentStats(ctx context.Context, actorID int, prepareHistory bool) (*RecentStatsResponse, error) {
 	subject, err := s.resolveSubjectWithOptions(ctx, actorID, false)
 	if err != nil {
 		return nil, err
@@ -66,6 +66,9 @@ func (s *Service) RecentStats(ctx context.Context, actorID int) (*RecentStatsRes
 			return &RecentStatsResponse{Error: "incomplete"}, nil
 		}
 		return &RecentStatsResponse{Error: statsFailureCode(err)}, nil
+	}
+	if prepareHistory && ctx.Err() == nil {
+		s.prepareStats(subject)
 	}
 	return &RecentStatsResponse{Available: true, Stats: &result.Value.Stats, AsOf: &result.Value.AsOf, CacheStatus: result.CacheStatus}, nil
 }

@@ -3,6 +3,7 @@ package personalusage
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -16,10 +17,11 @@ const (
 // browser, owns the bounded cache refresh once a pending response is sent.
 // Polls resolve the current binding again before looking up this key.
 type statsRefreshes struct {
-	mu    sync.Mutex
-	jobs  map[poolCacheDimensions]*statsJob
-	wait  time.Duration
-	slots chan struct{}
+	mu        sync.Mutex
+	jobs      map[poolCacheDimensions]*statsJob
+	wait      time.Duration
+	slots     chan struct{}
+	preparing atomic.Bool
 }
 
 type statsJob struct {
@@ -33,12 +35,17 @@ type statsJob struct {
 	err          error
 }
 
-func (g *statsRefreshes) read(ctx context.Context, key poolCacheDimensions, preferPrevious bool, load func(context.Context, func(PreviousAverage)) (*StatsResponse, error)) (*StatsResponse, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
+type statsLoader func(context.Context, func(PreviousAverage)) (*StatsResponse, error)
+
+// A page preparation counts as a waiter until completion. It never joins
+// an existing foreground job, which might itself be waiting for its lease.
+func (g *statsRefreshes) start(ctx context.Context, key poolCacheDimensions, preparing bool, load statsLoader) *statsJob {
 	g.mu.Lock()
+	defer g.mu.Unlock()
 	job := g.jobs[key]
+	if preparing && job != nil {
+		return nil
+	}
 	if job == nil {
 		if g.jobs == nil {
 			g.jobs = make(map[poolCacheDimensions]*statsJob)
@@ -80,7 +87,14 @@ func (g *statsRefreshes) read(ctx context.Context, key poolCacheDimensions, pref
 		}()
 	}
 	job.waiters++
-	g.mu.Unlock()
+	return job
+}
+
+func (g *statsRefreshes) read(ctx context.Context, key poolCacheDimensions, preferPrevious bool, load statsLoader) (*StatsResponse, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	job := g.start(ctx, key, false, load)
 
 	// Only the initial browser request opts into an early reply. Follow-up
 	// checks still wait for completion so a preview cannot exhaust the poll budget.
