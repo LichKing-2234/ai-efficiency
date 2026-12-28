@@ -226,6 +226,41 @@ it('lets the actor check a pending receipt after refresh without a represented g
   }
 })
 
+it('shows a confirmed rollback and the scoped permission reason without offering a repeat submit', async () => {
+  const shared = { id: 25, name: 'Shared account', type: 'oauth', status: 'active', attached: true, desired: true, group_priority: 2 }
+  vi.mocked(getRepresentativeRelayPool).mockResolvedValue({ ...pool, preview_account_pool: true, accounts: [shared] })
+  vi.mocked(previewRepresentativeAccountPool).mockResolvedValueOnce({
+    operation_key: 'fixture-operation', binding: 'fixture-binding', expires_at: '2026-12-28T10:00:00Z', can_confirm: true,
+    changes: [{ account_id: 25, account_name: shared.name, group_id: group.group_id, group_name: group.department_name, before: 2, after: null }],
+  }).mockRejectedValueOnce({
+    isAxiosError: true, response: { status: 403, data: { details: { reason: 'group_scope', group_ids: ['7'] } } },
+  })
+  vi.mocked(confirmRepresentativeAccountPool).mockRejectedValue({
+    isAxiosError: true, response: { status: 503, data: { details: { reason: 'not_committed' } } },
+  })
+  const view = mountView()
+  try {
+    await flushPromises()
+    const click = (label: string) => view.findAll('button').find((button) => button.text() === label)!.trigger('click')
+    await click('Preview account pool changes')
+    await flushPromises()
+    await view.get('[role="dialog"][aria-label="Preview Relay account pool changes"] input[type="checkbox"]').setValue(false)
+    await click('Preview changes')
+    await flushPromises()
+    await click('Confirm and apply')
+    await flushPromises()
+    expect(view.text()).toContain('Relay confirmed that the change was not submitted.')
+    expect(view.text()).not.toContain('Confirm and apply')
+    expect(view.text()).not.toContain('Check result')
+    await click('Preview changes')
+    await flushPromises()
+    expect(view.text()).toContain('You need representative access to these groups: #7.')
+    expect(confirmRepresentativeAccountPool).toHaveBeenCalledTimes(1)
+  } finally {
+    view.unmount()
+  }
+})
+
 it('creates within the selected group and refreshes the scoped pool', async () => {
   vi.mocked(getRepresentativeRelayPool)
     .mockResolvedValueOnce(pool)
