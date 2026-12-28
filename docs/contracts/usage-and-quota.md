@@ -245,10 +245,13 @@ peer endpoints has been removed.
   and actual charges in USD. Complete empty results count as zero.
   No Relay identity, email, key, quota or request details are returned.
   The primary source is Relay `/admin/dashboard/user-breakdown` filtered
-  by group. At the 200-row upstream limit, a separate pool series supplies
-  the full denominator and at most three workers fill missing authorized
-  rows from per-user series. A failed completion cannot yield a partial
-  ranking with invented zeros.
+  by group. AE can read two disjoint halves of a 16–30 day ranking in
+  parallel when the cut preserves the exact interval. Shorter rankings
+  and all trends start with a single window. A direct request for either
+  half can reuse its measurement. At the 200-row upstream limit, a
+  separate pool series supplies the full denominator and at most three
+  workers fill missing authorized rows from per-user series. A failed
+  completion cannot yield a partial ranking with invented zeros.
 - `GET /user/pool-usage/trend` requires `group_id`. Omitting `user_id`
   gives the pool series. A positive AE user ID must resolve inside the
   current pool. Relay `/admin/dashboard/trend` receives the group and,
@@ -258,11 +261,16 @@ peer endpoints has been removed.
   compare up to five members and toggle the pool total. The chart requests
   the total when selected, when the ranking fails without a scope rejection,
   or when no members are selected after ranking. The ranking can still
-  require a pool total to complete a full breakdown page.
-- After a measurement timeout, AE can read two disjoint parts of the same
-  window. The split must preserve the exact interval under the final-day
-  rule above. A single day or an unsafe boundary keeps the original window.
-  Each part applies the 200-row completion and identity checks separately.
+  require a pool total to complete a full breakdown page. For long
+  ranges that support a split, AE staggers cold ranking and full-pool
+  trend reads for the same pool as described in
+  [platform loading](platform-loading.md).
+- When a whole measurement times out, AE can read two disjoint parts of
+  the same window. A timed-out ranking half retries just that half once.
+  Every split must preserve the exact interval under the final-day rule
+  above. A single day or an unsafe boundary keeps the original window.
+  Each part applies the 200-row completion and identity checks separately
+  before AE adds its pool totals and corresponding member amounts.
   Matching database-day labels across the boundary add their Token and USD
   amounts. A failed part invalidates the result for the entire window.
 - The ranking shows each member's Token and cost shares for the selected
@@ -472,9 +480,16 @@ its own request, cache and section state.
   timestamps only guide the choice of page size. The result requires full
   coverage of the fixed window and never combines overlapping reads.
   Incomplete coverage returns `available: false` with `error: "incomplete"`.
-  There is no implicit historical query. The selected date range has no
-  effect on the rolling window.
+  The selected date range has no effect on the rolling window.
+- The personal page adds `prepare_history=true` to the recent request.
+  After a successful read AE can start a limited background aggregation
+  for the authenticated user. The recent response never waits for it.
+  Requests without this hint and unsuccessful recent reads start no
+  preparation. The default card continues to show the last five minutes.
 - Selecting all time uses `GET /user/usage/stats` for Relay's all-time average.
+  This read can reuse a prepared result, join a refresh in progress or
+  start one immediately if preparation was skipped. The [background limits](platform-loading.md#personal-usage-side-reads)
+  apply only to preparation.
   Its RPM and TPM still cover five minutes. Successful reads are fresh for
   five minutes from completion and eligible for fallback for another hour.
   AE always uses Relay's complete personal average. It never estimates the
@@ -483,7 +498,9 @@ its own request, cache and section state.
   Relay confirms the current identity, the server can immediately return
   `pending: true`, `available: false`, `stats: null` and an optional `previous`
   containing only `average_duration_ms` and the original `as_of`. Pending
-  checks can repeat that preview. The card identifies it as a previous
+  checks can repeat that preview. A different AE replica can show the
+  same preview after confirming that the active refresh verified this
+  binding. The card identifies it as a previous
   result, shows its time and omits RPM and TPM until the current read
   completes. The final reply replaces the preview. Errors, access loss and
   switching scopes clear it. There is no preview on a first-ever read.

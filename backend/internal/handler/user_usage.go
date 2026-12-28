@@ -65,7 +65,7 @@ func (h *UserUsageHandler) RecentStats(c *gin.Context) {
 		pkg.Error(c, http.StatusUnprocessableEntity, "personal usage service is unavailable")
 		return
 	}
-	response, err := h.service.RecentStats(c.Request.Context(), userContext.UserID)
+	response, err := h.service.RecentStats(c.Request.Context(), userContext.UserID, c.Query("prepare_history") == "true")
 	if err != nil {
 		writeUserUsageError(c, "get recent usage stats", err)
 		return

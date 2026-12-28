@@ -19,9 +19,9 @@ func (a PreviousAverage) usable(now time.Time) bool {
 	return a.AverageDurationMs >= 0 && !a.AsOf.IsZero() && !a.AsOf.After(now) && now.Before(a.AsOf.Add(previousAverageTTL))
 }
 
-func (s *Service) rememberAverage(ctx context.Context, key poolCacheDimensions, a PreviousAverage) {
+func (s *Service) rememberAverage(ctx context.Context, key poolCacheDimensions, a PreviousAverage, set auxSet) {
 	c := s.statsCache
-	if c == nil || c.store == nil || !a.usable(c.now()) {
+	if c == nil || set == nil || !a.usable(c.now()) {
 		return
 	}
 	base, err := c.cacheKey(key)
@@ -34,7 +34,7 @@ func (s *Service) rememberAverage(ctx context.Context, key poolCacheDimensions, 
 	}
 	cmd, cancel := context.WithTimeout(ctx, c.command)
 	defer cancel()
-	_ = c.store.Set(cmd, base+":average", raw, a.AsOf.Add(previousAverageTTL).Sub(c.now()))
+	_ = set(cmd, base+":average", raw, a.AsOf.Add(previousAverageTTL).Sub(c.now()))
 }
 
 // Called only after Relay authenticates the current binding. Prefer the
@@ -50,7 +50,7 @@ func (s *Service) previousAverage(ctx context.Context, key poolCacheDimensions) 
 	}
 	cmd, cancel := context.WithTimeout(ctx, c.command)
 	defer cancel()
-	if full, ok := c.read(cmd, base); ok && c.usable(full, c.now()) {
+	if full := c.read(cmd, base); c.usable(full, c.now()) {
 		a := PreviousAverage{AverageDurationMs: full.Value.AverageDurationMs, AsOf: full.GeneratedAt}
 		return a, a.usable(c.now())
 	}
