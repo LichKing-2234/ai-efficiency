@@ -10,7 +10,7 @@
     "intake/custody.py": "sha256:bdf9a812a9e093ac561e98235f07d054a0174e767cddfc3cb4c55d95c9dc1765",
     "intake/entry.py": "sha256:d1a96bc5a0d61a889ff1148b5a874b40bb6293dd865c937696f62e807bce262f",
     "intake/goal_link.py": "sha256:840c9b0afb59b4d21adb2a722a27b35c6b6434b448801c524efea30f3a825d78",
-    "intake/handoff.py": "sha256:a8bae4eb6d18d99971fc4e314c7dad4ea4cee0bf914e1aa9f7d6f858415384e3",
+    "intake/handoff.py": "sha256:1d326d45f832304d263cefc8b5223be4d63995eea4fb2f2ae04e6f9b4df5231b",
     "intake/investigation.py": "sha256:6b78088ed778c4e483db469f8f2b6815b2a28767aaa4e9aeef6c3bf25ca37725",
     "intake/issuer.py": "sha256:7d7576bf8b9347288c0d363040983144faa22ac05ec1a4ccef50e1481bce846b",
     "intake/keeper.py": "sha256:e997cc7ae054c39ad074bf9d2fce0b365866dc9e54910d6b4a5f535c979f97a6",
@@ -64,7 +64,7 @@
     "intake/tests/test_seed.py": "sha256:d0f986bde7a3d8d10ad5fb9947135fe78c76b75377ae1dcad5fcc3a7cb997fd5",
     "intake/tests/test_site_link.py": "sha256:4b5c3c50bac4c39fdcd0ad21d99f8c5f6f4af8fb916532b6efc8a203bc1f87b0",
     "intake/tests/test_supervised.py": "sha256:dd219eb81ccd1c53fa800d2419d08c627eb981c20f5df6e56c37f1c9824fb25e",
-    "intake/tests/test_transfer.py": "sha256:ba03c0024b2c918b8495d8117e1e0da6ef0e23bbd6349541f55d25eb6aff4310"
+    "intake/tests/test_transfer.py": "sha256:e8876d29ddf1764e11c90e474f85f453bce970baeed057df2b1aab64b18076b7"
   },
   "version": 1
 }

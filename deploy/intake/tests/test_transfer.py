@@ -16,13 +16,13 @@ from delivery.common import Blocked, canonical, fingerprint as h, sha256
 from delivery.flow import frame, wire
 from delivery.goal_native import notify
 from delivery.journal import locked
-from intake import batch, handoff, issuer, sources
+from intake import batch, handoff, issuer, origin, sources
 from intake.sources import Sources
 
 READER = "orca_session_id:30000000-0000-4000-8000-000000000000"
 
 
-def transfer(case, *, same_run=False):
+def transfer(case, *, same_run=False, direct=False):
     t, index = case.t, case.batch
     mail = t.mail
     actor = READER.split(":")[1]
@@ -38,10 +38,45 @@ def transfer(case, *, same_run=False):
     row = dict(mail.row, id="msg_transfer", run_id=run, to_handle="run:" + run,
                created_at=stamp, delivered_at=stamp, payload=canonical(payload).decode())
     check = dict(mail.recent, id=row["id"], payload=payload)
-    mail.mail, mail.check = ([mail.row, row], [mail.recent, check]) if same_run else ([row], [check])
-    envelope = handoff.envelope(row, check, mail.request, initial=False)
-    index["series"].append(dict(id=row["id"], envelope=envelope["envelope"]))
-    mail.rows.append(dict(id="e105", kind="reassigned", actor=dict(mail.bot, chatId=actor), at=t.now-1, data={}))
+    if direct:
+        # The sender delivered to the chat before the recipient created its work Run.
+        stamp = test_batch.fixture.iso(t.now-30000)
+        row.update(to_handle=READER, run_id="run_upstream", thread_id=None, created_at=stamp, delivered_at=stamp)
+        mail.run["updated_at"] = mail.run["created_at"] = test_batch.fixture.iso(t.now-5000)[:19].replace("T", " ")
+        mail.mail, mail.check = [], []
+        mail.rows[-1].update(actor=dict(mail.bot, chatId=actor), at=t.now-20000, data=dict(text="Progress"))
+        side = dict(kind="bot", botId=mail.bot["botId"], name="Example Bot")
+        data = {"from": dict(side), "to": dict(side), "note": "Progress"}
+        address = {k: row[k] for k in ("id", "type", "run_id", "to_handle", "from_handle",
+                                       "created_at", "delivered_at")}
+        envelope = h([address, sha256(row["payload"].encode()), row["subject"], row["body"]])
+        case.direct_mail = dict(count=1, messages=[row])
+        case.direct_check = dict(messages=[check])
+
+        def local(ctx, name, args):
+            if args[2:4] != ["--terminal", READER]:
+                return mail.invoke(ctx, name, args)
+            mail.calls.append(args)
+            case.assertEqual((name, args[0]), ("orca", "orchestration"))
+            case.assertEqual(args[-3:], ["--environment", "local", "--json"])
+            if args[1] == "inbox":
+                case.assertEqual(args[4:-3], ["--limit", "1000", "--full"])
+                result = case.direct_mail
+            else:
+                case.assertEqual((args[1], args[4:-3]), ("check", ["--all", "--types", "handoff"]))
+                result = case.direct_check
+            return SimpleNamespace(returncode=0, stdout=wire(dict(ok=True, result=result)))
+
+        mock = patch.object(origin, "invoke", side_effect=local)
+        mock.start()
+        case.addCleanup(mock.stop)
+    else:
+        mail.mail, mail.check = ([mail.row, row], [mail.recent, check]) if same_run else ([row], [check])
+        envelope = handoff.envelope(row, check, mail.request, initial=False)["envelope"]
+        data = {}
+    index["series"].append(dict(id=row["id"], envelope=envelope))
+    mail.rows.append(dict(id="e105", kind="reassigned", actor=dict(mail.bot, chatId=actor),
+                          at=t.now-(10000 if direct else 1), data=data))
     mail.page_change = lambda start, page: page["item"].update(uid="example-item", version=105)
     binding = h([run, 7, READER, mail.run["legacy"], mail.run["created_at"]])
     index.update(at=t.now, through=t.now + 5000, decision=dict(route=mail.route, expected=issuer.mandate(
@@ -71,6 +106,38 @@ class Original(unittest.TestCase):
                               series=[dict(id=t.mail.row["id"], envelope=t.source["envelope"])],
                               attempts=list(map(sha256, attempts)), pending=[])
         t.now += 900001
+
+    def test_direct_handoff_before_work_run_is_read_only_and_keeps_the_original_sender(self):
+        transfer(self, direct=True)
+        before = (self.path / "events").read_bytes()
+        code, view = self.read(cli=True)
+        self.assertEqual(code, 0, view)
+        self.assertEqual((code, view), self.read(cli=True))
+        self.assertEqual((view["result"], view["received_at"], view["gap_since"]),
+                         ("original-history", self.start, self.start))
+        self.assertEqual(view["pending"], [dict(level="origin", due_at=self.start+1800000)])
+        self.assertFalse(view["admitted"] or view["can_return"] or view["imported"])
+        self.assertFalse(any("run_upstream" in args or "run_origin" in args for args in self.t.mail.calls))
+        self.assertEqual((self.path / "events").read_bytes(), before)
+        with self.assertRaisesRegex(Blocked, "wrong-intake-goal"):
+            self.t.watch()
+
+    def test_direct_address_alone_cannot_replace_a_scoped_receipt_or_approval(self):
+        transfer(self, direct=True)
+        row = self.direct_mail["messages"][0]
+        for target, changed in ((row, dict(from_handle=READER)), (row, dict(to_handle=self.t.caller)),
+                                (row, dict(run_id="run_other")), (row, dict(thread_id="thread_other")),
+                                (self.direct_mail, dict(hasMore=True)), (self.direct_check, dict(messages=[])),
+                                (self.direct_check["messages"][0], dict(to=self.t.caller)),
+                                (self.t.mail.metadata, dict(truncated=True)),
+                                (self.t.mail.run, dict(consumer_generation=8)),
+                                (self.batch["decision"], dict(expected=h("unapproved"))),
+                                (self.t.mail.rows[-1], dict(kind="commented"))):
+            with self.subTest(changed=changed), patch.dict(target, changed):
+                self.assertEqual(self.read(cli=True)[0], 1)
+        # A conflicting Run row cannot be discarded in favor of the approved chat receipt.
+        self.t.mail.mail.append(dict(row, run_id="run_reader"))
+        self.assertEqual(self.read(cli=True)[0], 1)
 
     def test_new_chat_reads_original_gap_without_becoming_a_writer(self):
         transfer(self)

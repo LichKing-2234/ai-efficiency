@@ -1,4 +1,4 @@
-"""Read a single enrolled handoff from the calling coordinator's original Run.
+"""Read an enrolled Run handoff or a direct transfer to the calling coordinator's chat.
 
 The original is the full inbox row. The independent non-consuming check has an object payload
 and no clocks. Keep it separate and compare only the common fields. No mail is ever executed.
@@ -76,7 +76,11 @@ def check_window(response, args):
     for part in orca.command_parts(response):
         require(goal_native.no_failure(part), MISSING)
         intact(part)
-        require(all(part.get(k, run) == run for k in ("run_id", "runId")), TRUNCATED)
+        if args[1] == "--terminal" and args[2].startswith("orca_session_id:"):
+            require(part.get("terminal", args[2]) == args[2]
+                    and all(part.get(k) is None for k in ("run_id", "runId")), TRUNCATED)
+        else:
+            require(all(part.get(k, run) == run for k in ("run_id", "runId")), TRUNCATED)
         if "status" in part:
             require(text(part["status"]) and orca.status_code(part["status"]) not in
                     ("partial", "incomplete", "truncated", "unknown", "timeout", "timed_out",
@@ -152,9 +156,13 @@ def selected(data, targets):
 
 def original(row, request, *, initial):
     run = request["run"]
+    require(row.get("run_id") == run and row.get("to_handle") == "run:" + run, INVALID)
+    return _content(row, request, initial=initial)
+
+
+def _content(row, request, *, initial):
     sender = row.get("from_handle")
-    require(row.get("run_id") == run and text(sender) and sender == request["sender"]
-            and row.get("to_handle") == "run:" + run and type(row.get("payload")) is str
+    require(text(sender) and sender == request["sender"] and type(row.get("payload")) is str
             and type(row.get("subject")) is str and type(row.get("body")) is str, INVALID)
     try:
         payload = decode(row["payload"].encode())
@@ -240,9 +248,31 @@ def inbox(ctx, invoke, request, *, timeline=None, reading=None):
 
 
 def last_update(ctx, invoke, request, reading):
-    """Read the transfer in its own Run. Do not query the original Run or treat an update as a first."""
+    """Read only the transfer to the current coordinator. Never select the original or sender Run."""
     require(selectors(request).get("updates"), MISSING)
     return _inbox(ctx, invoke, request, [request["updates"][-1]], None, reading)
+
+
+def _direct_update(ctx, invoke, request, here):
+    """A chat can receive the handoff before it has a Run. The sender's Run stays in the pinned envelope."""
+    from . import policy
+    require(here == policy.own_session(), INVALID)
+    key = request["updates"][-1]
+    address = ("--terminal", here)
+    ids, rows = selected(read(ctx, invoke, "inbox", *address, "--limit", str(MAILBOX_LIMIT), "--full"), [key])
+    require(len(ids) < MAILBOX_LIMIT, TRUNCATED)
+    require(key in rows, MISSING)
+    row = rows[key]
+    require(row.get("to_handle") == here and "thread_id" in row and row["thread_id"] in (None, "")
+            and re.fullmatch(r"run_[a-z0-9_-]+", identifier(row.get("run_id"))), INVALID)
+    event, payload = _content(row, request, initial=False)
+    _, recent = selected(read(ctx, invoke, "check", *address, "--all", "--types", "handoff"), [key])
+    compare(row, recent.get(key), payload)
+    require(all(recent[key].get(k, here) == here for k in ("to", "to_handle"))
+            and recent[key].get("run_id", row["run_id"]) == row["run_id"]
+            and recent[key].get("thread_id") in (None, ""), INVALID)
+    checkpoint()
+    return event
 
 
 def _inbox(ctx, invoke, request, targets, timeline, reading):
@@ -269,7 +299,8 @@ def _inbox(ctx, invoke, request, targets, timeline, reading):
         return ids, rows, observations
 
     ids, rows, observations = window(LIMIT, "--run", run)
-    if len(ids) == LIMIT:
+    run_full = len(ids) == LIMIT
+    if run_full:
         terminal = ("--terminal", "run:" + run)
         ids, rows, observations = window(MAILBOX_LIMIT, *terminal)
         if len(ids) == MAILBOX_LIMIT:
@@ -279,9 +310,11 @@ def _inbox(ctx, invoke, request, targets, timeline, reading):
             ids, rows, observations = window(EXTENDED_LIMIT, *terminal)
             require(len(ids) == len(set(ids)) == proof["count"] and previous <= set(ids)
                     and fingerprint(ids) == proof["ids"], TRUNCATED)
-        require(len(rows) == len(targets), TRUNCATED)
-    else:
-        require(len(rows) == len(targets), MISSING)
+    # Only last_update selects a sole update. Never move an initial request or a
+    # conflicting, partial or previously seen Run record to a different mailbox.
+    if not seen and request["handoff"] not in targets:
+        return _direct_update(ctx, invoke, request, reading.here)
+    require(len(rows) == len(targets), TRUNCATED if run_full else MISSING)
     _, recent = selected(read(ctx, invoke, "check", "--run", run, "--all", "--types", "handoff"), targets)
     for key in targets:
         compare(rows[key], recent.get(key), observations[key][1])
