@@ -3,6 +3,7 @@ package relay_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strconv"
 	"testing"
@@ -10,6 +11,49 @@ import (
 	"github.com/ai-efficiency/backend/internal/relay"
 	"github.com/google/go-cmp/cmp"
 )
+
+func TestPoolAuthorityIsRequiredOnEveryReadPage(t *testing.T) {
+	const authority = "fixture-relay-authority"
+	readers := map[string]func(context.Context, relay.Provider) error{
+		"groups": func(ctx context.Context, provider relay.Provider) error {
+			_, err := provider.(relay.PlatformGroupLister).ListPlatformGroups(ctx)
+			return err
+		},
+		"accounts": func(ctx context.Context, provider relay.Provider) error {
+			_, err := provider.(relay.AccountRelationshipReader).ListAccountsForPlatform(ctx, "openai")
+			return err
+		},
+		"users": func(ctx context.Context, provider relay.Provider) error {
+			_, err := provider.(relay.UserRelationshipSnapshotReader).ListUserRelationships(ctx)
+			return err
+		},
+	}
+	for resource, read := range readers {
+		t.Run(resource, func(t *testing.T) {
+			mux := http.NewServeMux()
+			mux.HandleFunc("/api/v1/admin/"+resource, func(w http.ResponseWriter, r *http.Request) {
+				if got := r.Header.Get("X-Relay-Authority-ID"); got != authority {
+					t.Errorf("authority on page %s = %q", r.URL.Query().Get("page"), got)
+				}
+				page, _ := strconv.Atoi(r.URL.Query().Get("page"))
+				if page == 1 {
+					w.Header().Set("X-Relay-Authority-ID", authority)
+				}
+				writeOriginEnvelope(w, map[string]any{
+					"items": []any{map[string]any{
+						"id": page, "name": "Fixture entry", "email": "alice@example.com", "platform": "openai",
+						"status": "active", "subscriptions": []any{},
+					}},
+					"page": page, "pages": 2, "total": 2, "page_size": 200,
+				})
+			})
+			ctx := relay.WithAccountPoolAuthority(context.Background(), authority)
+			if err := read(ctx, newTestProvider(t, mux)); !errors.Is(err, relay.ErrAccountPoolAuthority) {
+				t.Fatalf("missing authority on second page: %v", err)
+			}
+		})
+	}
+}
 
 func TestListAccountsForPlatformReadsEveryPageAndReturnsSafeRelationships(t *testing.T) {
 	mux := http.NewServeMux()
