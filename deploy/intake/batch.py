@@ -62,6 +62,18 @@ def authority(watch, source, batch):
     c = watch.watch.config
     request = source["request"]
     require(c["owner"] == c["coordinator"] != c["origin"] == request["sender"], HOLDER)
+    if "directive" in source:
+        from . import directive
+        from .issuer import mandate
+        decision = fields(batch["decision"], "route expected")
+        require(type(decision["route"]) is dict and "segment" not in batch and batch["pending"] == []
+                and batch["series"] == [dict(id=request["handoff"], envelope=source["envelope"])], DRIFT)
+        observed = directive.read(watch, decision["route"])
+        previous = watch.instruction
+        require(observed.proof == previous.proof and observed.instance == previous.instance
+                and observed.receipt == previous.receipt and mandate(observed.proof) == digest(decision["expected"])
+                and observed.proof["last"] <= batch["at"], DRIFT)
+        return observed, [observed.receipt]
     here = dict(request=request, session=c["coordinator"])
     with goal_link.commands(watch.read_until):
         run = handoff.bound(watch.watch, invoke, here)
@@ -854,10 +866,7 @@ def check_holder(watch, source, batch, records):
     c = watch.watch.config
     if "handover" in c:
         grant = c["supervision"]
-        seat = grant["seats"]["observer"]
-        # The full mandate anchor cannot be a part of its own holder commitment.
-        expected = dict(key=watch.key, at=grant["at"], until=grant["until"],
-                        **{k: seat[k] for k in ("session", "taskId", "dispatchId", "spec", "identity")})
+        expected = watch.holder()
         require(canonical(batch["holder"]) == canonical(expected)
                 and fingerprint(expected) == source["holder"] == c["handover"]["holder"]
                 and grant["at"] <= batch["at"] < batch["through"] <= grant["until"], HOLDER)
@@ -891,6 +900,8 @@ def read_index(watch, identity):
     require(batch["link"] == watch.link and type(batch["at"]) is type(batch["through"]) is int
             and batch["at"] <= start < batch["through"] <= batch["at"] + MAX_AGE * 1000, DRIFT)
     through = goal_link.earliest(batch["through"], identity["through"] * 1000, goal_link.command_limit())
+    if "directive" in watch.initial:
+        through = min(through, watch.instruction.live["through"])
     batch_clock.begin(start, through)
     return batch, start, through
 
@@ -913,6 +924,8 @@ def prepare(trust):
     # pre-spawn guard as the recheck between the two reads.
     with goal_link.commands(through):
         initial = authority(watch, source, batch)
+        if "directive" in source:
+            require(initial[0] == watch.instruction, DRIFT)
         goal_link.check_deadline(through)
     if delegated:
         from . import supervised
@@ -939,6 +952,8 @@ def prepare(trust):
         projections = [] if delegated else None
         current = work(ctx, records, batch["holder"], projections=projections, until=batch["through"],
                        prior_losses=losses)
+        if "directive" in source:
+            initial[0].recheck(watch, batch)
         goal_link.check_deadline(through)
     current = tuple(fixed_work(old, new) for old, new in zip(previous, current, strict=True))
     batch_clock.checkpoint()
@@ -963,6 +978,8 @@ def prepare(trust):
         if delegated:
             result = supervised.review(watch, batch, timeline, records, earlier, projections, attempts, now, through,
                                        current=current)
+            if "directive" in source:
+                initial[0].confirm(watch)
             require(now <= batch_clock.sample(goal.now_ms()) < result.through, DRIFT)
             return result
         current = compare_history(records, [row for _, row in earlier], current)

@@ -69,8 +69,14 @@ def runtime_locator():
     else:
         request = dict(message=required("REQUEST_MESSAGE"), limit=natural(int(required("MESSAGE_LIMIT"))))
         require(request["limit"] <= 100, "native-owner-original-unavailable")
+    if "AE_INTAKE_DIRECTIVE" in os.environ:
+        require(sources[0] == "HANDOFF" and "AE_INTAKE_QUESTION" not in os.environ
+                and "updates" not in request and "link" not in request, "ambiguous-native-decision")
+        decision = dict(directive=digest(required("DIRECTIVE")))
+    else:
+        decision = dict(question=origin.event_id(required("QUESTION")))
     return dict(session=policy.own_session(), tenant=required("TENANT"), item=natural(int(required("ITEM"))),
-                question=origin.event_id(required("QUESTION")), request=request, orca=digest(required("ORCA_DIGEST")))
+                request=request, orca=digest(required("ORCA_DIGEST")), **decision)
 
 
 def route(facts, identity=None):
@@ -151,12 +157,13 @@ class Peer:
                 with goal_link.association_reads(until):
                     source = route(self.facts, self.identity)
                     goal_link.check_read()
-                    record = origin.resolve(source, seed.CONTROL, trust=trust)
+                    record = origin.resolve(source, seed.CONTROL, trust=trust, subject=self.identity.get("subject"))
                     require(query["key"] == record["key"] and query["cursor"] == record["cursor"],
                             "revoked-or-changed-delegation")
                     return record
             fields(query, "" if action == "resolve" else "key cursor")
             record = origin.resolve(route(self.facts, self.identity), seed.CONTROL, trust=trust,
+                                    subject=self.identity.get("subject"),
                                     until=launch_limit(None, caller, self.identity))
             if action == "current":
                 require(query == dict(key=record["key"], cursor=record["cursor"]),
@@ -374,6 +381,7 @@ def run(args):
             outside(seed.CONTROL, args.trust)
             identity = Sources(args.trust, probe_source=True).identity(os.getpid(), "origin")
         proof = origin.resolve(route(args.facts, identity), seed.CONTROL, trust=args.trust or args.facts,
+                               subject=identity.get("subject") if identity else None,
                                until=identity["through"] * 1000 if identity else None)
         result = dict(result="verified-native-context", admitted=False, mandate=issuer.mandate(proof))
         if args.native:

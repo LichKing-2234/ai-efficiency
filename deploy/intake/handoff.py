@@ -161,6 +161,14 @@ def original(row, request, *, initial):
 
 
 def _content(row, request, *, initial):
+    event, payload = message(row, request)
+    display = payload["botRequest"]["for"]
+    require(display == "your owner" or (not initial and display == "someone Orca cannot name"), INVALID)
+    return event, payload
+
+
+def message(row, request):
+    """Check the native content and clocks. A display label alone never proves authority."""
     sender = row.get("from_handle")
     require(text(sender) and sender == request["sender"] and type(row.get("payload")) is str
             and type(row.get("subject")) is str and type(row.get("body")) is str, INVALID)
@@ -172,8 +180,7 @@ def _content(row, request, *, initial):
             ("dispatchId", "taskId", "reportPath", "outcome", "forwarded")), INVALID)
     owner = payload.get("botRequest")
     require(type(owner) is dict and {"answer", "answerAppears", "for", "from", "kind"} <= owner.keys()
-            and owner["from"] and (owner["for"] == "your owner" or
-                                    (not initial and owner["for"] == "someone Orca cannot name"))
+            and owner["from"]
             and owner["kind"] == "handoff: the job is yours now", INVALID)
     created, delivered = timestamp(row.get("created_at")), timestamp(row.get("delivered_at"))
     require(10**18 <= created <= delivered <= batch_clock.sample(time.time_ns(), unit=1), INVALID)
@@ -339,8 +346,7 @@ def linked(route, rows, envelope):
     require(envelope["delivered"] <= rows[0]["at"] * 1_000_000, UNLINKED)
 
 
-def item_link(route, rows):
-    """The made event and question identify the original chat even after reassignment."""
+def made_event(route, rows):
     made = [r for r in rows if r["kind"] == "made"]
     require(len(made) == 1 and made[0] is rows[0], UNLINKED)
     start = made[0]
@@ -354,6 +360,13 @@ def item_link(route, rows):
     require(text(description) and re.findall(r"(?<![A-Za-z0-9_-])msg_[A-Za-z0-9_-]+", description) == [expected]
             and all(data[k] == expected for k in ("messageId", "message_id", "handoffId", "sourceMessageId",
                                                  "fromMessageId") if k in data), UNLINKED)
+    return start
+
+
+def item_link(route, rows):
+    """The made event and question identify the original chat even after reassignment."""
+    start = made_event(route, rows)
+    actor = start["actor"]
     ask = next((r for r in rows if r["id"] == route["question"]), None)
     require(ask and ask["kind"] == "commented" and ask["actor"]["kind"] == "bot"
             and all(ask["actor"].get(k) == actor[k] for k in ("botId", "chatId"))

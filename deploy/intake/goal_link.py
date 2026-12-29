@@ -204,13 +204,27 @@ class Link:
         c = self.watch.config
         self.stage = source["stage"]
         require(digest(source["subject"]) == subject and self.stage in c["stages"]
-                and digest(source["target"]) == c["target"]
-                and request["run"] == c["run"] and request["generation"] == c["generation"], WRONG)
+                and digest(source["target"]) == c["target"], WRONG)
+        if "directive" in source:
+            require("handover" in c and request["run"] != c["run"] and request["sender"] == c["origin"]
+                    and fingerprint(self.holder()) == source.get("holder") == c["handover"]["holder"], WRONG)
+        else:
+            require(request["run"] == c["run"] and request["generation"] == c["generation"], WRONG)
         self.step = self.stage + "/" + c["stages"][self.stage]["next"]
+
+    def holder(self):
+        """Commit the original sources before computing the first mandate anchor, never the reverse."""
+        grant = self.watch.config["supervision"]
+        seat = grant["seats"]["observer"]
+        holder = dict(key=self.key, at=grant["at"], until=grant["until"],
+                      **{k: seat[k] for k in ("session", "taskId", "dispatchId", "spec", "identity")})
+        if "directive" in self.initial:
+            holder["directive"] = digest(self.initial["directive"])
+        return holder
 
     def source(self):
         source = fields(sources.fact(self.trust, "goal", WRONG), "root anchor request envelope subject stage target",
-                        "holder")
+                        "holder directive")
         require(fingerprint(source) == self.link, WRONG)
         return source
 
@@ -237,7 +251,12 @@ class Watch(Link):
         require(c["coordinator"] == policy.own_session(), WRONG)
         if route is not None:
             require(route["session"] == c["coordinator"] and route["orca"] == c["binaries"]["orca"]
+                    and ("directive" in route) == ("directive" in source)
                     and all(route["request"].get(k) == v for k, v in request.items()), WRONG)
+        if "directive" in source:
+            from . import directive
+            self.instruction = directive.read(self, route)
+            return
         # Available at delivery, before there is a made event, question, answer, policy or order.
         here = dict(request=request, session=c["coordinator"])
         with commands(until):
@@ -322,7 +341,7 @@ class Watch(Link):
 def respond(peer, route, query, caller, *, trust):
     comm = getattr(peer.ports, "commission", None)
     until = min(peer.identity["through"], caller["through"]) * 1000
-    source = origin.resolve(route, seed.CONTROL, trust=trust, until=until)
+    source = origin.resolve(route, seed.CONTROL, trust=trust, until=until, subject=peer.identity.get("subject"))
     require("handoff" in route["request"] and source["key"] == query["key"]
             and fingerprint(route) == peer.ports.scope, WRONG)
     if caller["role"] == sources.POLICY:

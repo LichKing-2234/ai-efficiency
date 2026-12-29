@@ -1,5 +1,6 @@
 """Only the original coordinator prepares. Only the original observer imports. Reads never tick."""
 import os
+from contextlib import nullcontext
 from dataclasses import replace
 from pathlib import Path
 
@@ -144,8 +145,14 @@ def review(watch, index, timeline, records, earlier, projections, attempts, now,
         m["segment"] = dict(start=index["segment"]["recovery"]["at"])
     clock = transfer.timeline(c, m, records)
     history = list(map(frame, attempts))
+    if "directive" in watch.initial:
+        watch.instruction.duties(records)
+        require(all(row["status"] != "unknown" for row in history), batch.UNKNOWN)
     readings = goal.check_attempts(ctx, m, records, sources_by_ref, history)
     state = initial_state(clock, records, readings, now)
+    if "directive" in watch.initial:
+        require(any(records[ref]["stage"] == watch.stage and "coverage" not in records[ref]
+                    and "authority" not in records[ref] for ref in state["active"]), "goal-not-available")
     # verify_attempts has already checked the exact segment at issue time,
     # including any later refinement. Never spend this key in another gap.
     missed = []
@@ -212,17 +219,23 @@ def observe_bound(trust, ref):
     require("handover" in ctx.config and identity["session"] == ctx.config["coordinator"]
             and index["link"] == watch.link, WRONG)
     batch.check_holder(watch, source, index, {})
-    batch.authority(watch, source, index)
+    authority, _ = batch.authority(watch, source, index)
     with ctx.owner_history() as log:
         require(ctx._handover["head"] == index["head"] and ctx._handover["proof"] == index["coverage"], WRONG)
+        if "directive" in source:
+            authority.imported(ctx._handover, index)
         records = {k: r for group in goal.history(log, "facts") for k, r in group.items()}
         facts.cross_check(ctx.config, records)
+        if "directive" in source:
+            authority.duties(records)
         claim = records.get(digest(ref))
         require(claim and claim["kind"] == "assigned" and "coverage" not in claim and "authority" not in claim,
                 "wrong-goal-authority")
         head = log.head
     at = goal.now_ms()
     through = min(identity["through"] * 1000, ctx.config["supervision"]["until"], at + MAX_AGE * 1000)
+    if "directive" in source:
+        through = min(through, authority.live["through"])
     with goal_link.commands(through):
         row, cleared = goal.native.lookup(ctx.config, batch.task_index(ctx, None), claim)
         require(batch.verify_task(ctx.config, row, claim) == cleared, batch.INVALID)
@@ -233,9 +246,13 @@ def observe_bound(trust, ref):
             if not cleared:
                 raise
             raw = access.unlinked(ctx.config, wire(claim), row, goal.now_ms(), through)
+        if "directive" in source:
+            authority.recheck(watch, index)
         with ctx.owner_history() as log:
             require(log.head == head and watch.source() == source and ports.identity(os.getpid(), "origin") == identity
                     and canonical(sources.fact(trust, "goal-batch", batch.MISSING)) == canonical(index), batch.DRIFT)
+            if "directive" in source:
+                authority.confirm(watch)
         require(at <= frame(raw)["at"] <= goal.now_ms() < through, STALE)
         return raw
 
@@ -416,13 +433,15 @@ def checkpoint(watch, event, originals=()):
     index = sources.fact(watch.trust, "goal-batch", STALE)
     require(index["link"] == watch.link and fingerprint(index["holder"]) == pin["holder"]
             and index["pending"] == [], STALE)
-    batch.authority(watch, source, index)
+    authority, _ = batch.authority(watch, source, index)
     with ctx.owner_history() as log:
         require(log.head == digest(pin["head"]) and len(log.events) >= 3, STALE)
         imported, last = ctx._entry, log.events[-1]
         require(fingerprint(imported) == digest(pin["imported"])
                 and last["action"] == "check" and last["data"]["event"] == event, STALE)
         m = ctx._handover
+        if "directive" in source:
+            authority.imported(m, index)
         require(m["head"] == index["head"] and m["proof"] == index["coverage"]
                 and m["holder"] == pin["holder"] and m["anchor"] == ctx.anchor
                 and ("segment" in m) == ("segment" in index), STALE)
@@ -431,12 +450,16 @@ def checkpoint(watch, event, originals=()):
             require(sha256(cut) == m["segment"]["boundary"], STALE)
         records = {k: row for group in goal.history(log, "facts") for k, row in group.items()}
         facts.cross_check(ctx.config, records)
+        if "directive" in source:
+            authority.duties(records)
         require(all(k in records and wire(records[k]) == raw for k, raw in originals), STALE)
         require(not any(r["kind"] in facts.CLOSED for r in records.values()), "goal-already-closed")
         state = last["data"]["state"]
         require(type(state["next_at"]) is int, STALE)
         deadline = min(last["at"] + MAX_AGE * 1000, state["next_at"], ctx.config["supervision"]["until"],
                        route_until(ctx, log, state))
+        if "directive" in source:
+            deadline = min(deadline, authority.live["through"])
         require(last["at"] <= goal.now_ms() < deadline, STALE)
         require(("segment" in m) == ("segment" in state)
                 and ("segment" in m or state["audit_through"] == imported["at"])
@@ -463,14 +486,19 @@ def checkpoint(watch, event, originals=()):
             require(expected in records and wire(records[expected]) == raw, STALE)
     # Do not hold the journal while consulting authorized native sources. If
     # the observer advanced in the meantime, require its new protected head.
-    observer(ctx, terminal_tasks)
-    state = current_steps(ctx, records, state, observations, projections=projections, terminal_tasks=terminal_tasks)
+    with goal_link.commands(deadline) if "directive" in source else nullcontext():
+        observer(ctx, terminal_tasks)
+        state = current_steps(ctx, records, state, observations, projections=projections, terminal_tasks=terminal_tasks)
+        if "directive" in source:
+            authority.recheck(watch, index)
     with ctx.owner_history() as log:
         require(log.head == pin["head"] and fingerprint(ctx._entry) == pin["imported"], STALE)
         deadline = min(deadline, route_until(ctx, log, state))
         require(not os.path.lexists(ctx.cancel) and sources.fact(watch.trust, "goal-checkpoint", STALE) == pin
                 and canonical(sources.fact(watch.trust, "goal-batch", STALE)) == canonical(index),
                 STALE)
+        if "directive" in source:
+            authority.confirm(watch)
         now = goal.now_ms()
         require(last["at"] <= now < deadline, STALE)
         return dict({**state, **accounting}, head=log.head, foreground=[], issued=[], wake=None, closed=None,
