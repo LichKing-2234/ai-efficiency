@@ -268,6 +268,15 @@ def verify(source, proof):
 
 
 def binding(proof):
+    if type(proof) is dict and "directive" in proof:
+        fields(proof, "key source directive goal orca decisions last cursor events count reserved")
+        reserved = proof["reserved"]
+        require(10**12 <= natural(proof["last"]) <= _observed_ms() and natural(proof["count"])
+                and len({digest(proof[k]) for k in ("key", "source", "directive", "goal", "orca",
+                                                   "decisions", "cursor", "events")}) == 8
+                and type(reserved) is list and len(reserved) >= 5
+                and sorted({digest(value) for value in reserved}) == reserved, "wrong-origin-projection")
+        return proof
     fields(proof, "key source question answer decisions last cursor events count")
     require(digest(proof["key"]) and digest(proof["source"]) and digest(proof["cursor"])
             and 10**12 <= natural(proof["last"]) <= _observed_ms()
@@ -378,12 +387,20 @@ def original_message(ctx, route, rows):
     return original, fingerprint(["chat", ref]), sorted(relevant)
 
 
-def resolve(route, cwd, *, trust=None, until=None):
+def resolve(route, cwd, *, trust=None, until=None, subject=None):
     """Direct acquisition in the authenticated origin. Only compact hashes cross the local port.
 
     This proves provenance and change detection, not the meaning of an affirmative decision.
     The independent non-human policy separately binds this exact decision to the approved scope.
     """
+    from . import goal_link, sources
+    if type(route) is dict and "directive" in route:
+        fields(route, "session tenant item directive request orca")
+        require(trust is not None and subject is not None, "origin-context-required")
+        with goal_link.commands(until):
+            source = sources.fact(trust, "goal", handoff.MISSING)
+            watch = goal_link.Watch(trust, subject, expected=fingerprint(source), route=route, until=until)
+            return watch.instruction.proof
     fields(route, "session tenant item question request orca")
     natural(route["item"])
     ask = event_id(route["question"])
@@ -393,7 +410,6 @@ def resolve(route, cwd, *, trust=None, until=None):
     if not delegated:
         return _decision(route, cwd, ask, ctx, identify(ctx, route["session"]), None, None)
 
-    from . import goal_link
     with goal_link.commands(until):
         instance = identify(ctx, route["session"], chat=True)
         run = handoff.bound(ctx, invoke, route)

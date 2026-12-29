@@ -59,6 +59,12 @@ def verify_admission(value, origin, location, pin):
         require(value["binding"] is not None, "missing-native-binding")
     if value["binding"] is not None:
         binding(value["binding"])
+    if "directive" in origin:
+        from .origin import binding as checked_origin
+        reserved = checked_origin(origin)["reserved"]
+        require(value.get("goal") == origin["goal"] and value["binaries"]["orca"] == origin["orca"]
+                and fingerprint(value["coordinator"]) not in reserved
+                and fingerprint(value["binding"]["id"]) not in reserved, "unapproved-intake-or-version")
     for key in ("github_actor", "owner_id"):
         natural(value[key])
     require(value["protection"] in ("public-exclusive", "server")

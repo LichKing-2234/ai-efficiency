@@ -464,6 +464,7 @@ def child(args):
 
 def _owner(comm, route, until=None):
     return origin.resolve(route, seed.CONTROL, trust=comm.root,
+                          subject=comm.subjects["origin"] if "directive" in route else None,
                           until=goal_link.earliest(comm.policy["through"] * 1000, until))
 
 

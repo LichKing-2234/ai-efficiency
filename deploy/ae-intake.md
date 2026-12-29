@@ -177,6 +177,21 @@ deploy/ae-intake foreground --require-goal --mode accept --trust "$TRUST"
 - 原端用 `orchestration inbox --run "$RUN" --limit 500 --full` 定位原件。首件和每条续令都须为原选择器指定的唯一 handoff，逐条核原 Run、收发件人、UTC 创建与投递、JSON 字符串载荷及本人 `botRequest`。按授权列举次序核前一条投递不晚于后一条创建，列表位置不表示时序。后来的 question 不占用或补足 handoff。另用 `orchestration check --run "$RUN" --all --types handoff` 独立逐号核唯一性、发件人、标题、正文与对象载荷。该投影只含近期，不能证明投递钟、留存或完整历史。任何一边缺件都停。
 - 原端按页核 `item.chat.id`、投递后由 Bot 所建的唯一首事件 `made`、`actor.chatId` 和 `data.description` 中单独的完整消息 ID。原问题须有上下文、提问、选项与推荐项，准确绑定组合文本。回答须为本人事件，`data.answers` 为精确问题 ID 字符串，`data.text` 为实际回答，`data.requestId` 为独立标识。其他问题、推荐项、Bot 转述不能当决定。原端只交出摘要，受托策略主体按已核准的确切上下文、回答与范围核对，发放前重读到末页。消费键只由固定命名空间与原消息 ID 决定。换聊天、Run、密钥、订单或分支都不会获得新额度。 允许早期本人事件缺设备信息，仍核主体冲突与完整原件。
 
+### 本人原令和首锚前的协调 Run 衔接
+
+只有独立核准的本人原令可走此入口。受保护启动注入 `AE_INTAKE_DIRECTIVE`，值为原件索引 `directive` 的字节摘要。保留原 `HANDOFF ORIGIN_RUN ORIGIN_GENERATION ORIGIN_SENDER TENANT ITEM ORCA_DIGEST` 和同一前缀，禁止同时给 `QUESTION MADE_LINK UPDATES`。路由用 `directive` 代替 `question`。两条路径各自核验，失败即停。显示字串不证明或撤销本人原令。原令不能取自聊天摘要、可变消息窗口、事后问答或接单者自述。
+
+原保管方在首次计算外锚**以前**，把同一 `directive` 摘要加入 `goal` 和 `goal-batch.holder`。原消息、信封、原收件 Run 和代次留在 `goal`。委托的 `run generation` 只取同一负责人现役的另一 Run。沿用原监督的独立观察席、原目标和首收钟，不能补改已有锚。新路径只接受完整首批、唯一原消息和非空的同路由决定。原消息号仍独自决定消费键。
+
+受托原端用 [directive.py](intake/directive.py) 在原受保护视图核下列固定件。原端主体另取自独立启动登记，单独的 `--facts` 不足以验证原令。原件以规范 JSON 加一个 LF 保存，字节摘要用 `sha256`，值摘要用 `fingerprint`。原话、收发正文和原载荷只在有权核实的本机原端可见。执行端只取得核验摘要。
+
+* `directive` 含 `version=1 key goal target stage subject tenant item identity made decisions records`。`identity` 固定原生事项标识集合（含不可变 `uid`），`made` 固定唯一首事件，`decisions` 固定按序排列的所有有关决定事件摘要。逐页重核原聊天、Bot、精确消息号和原件至末页。撤销、换手、混入问答或未经核准的修订均停。普通进度不移动决定游标。
+* `records` 逐项固定 `directive-<名称>` 字节摘要。每件含保管方核实的 `principal domain original data`，前三项分别为来源主体、权限域和独立原生依据摘要。禁止复用同一依据。原委托、收件、非消费读取与宿主分别独立。宿主须实证来源分权、原件完整性、排他性和防回退，改名、重算摘要或设置只读权限不能形成证明。
+* `owner` 固定本人原生输入的唯一事件、身份、发件聊天、租户、原话和时刻。`grant` 另核当时的发件权、本人事件摘要、消费键、收发双方、信封、目标和有效期。发件权须覆盖创建钟的完整精度区间。`sent inbox` 在各自端仅按原号各核唯一原行，逐项比对地址、原载荷、标题、正文、原精度时刻和投递信号。`check` 独立核同号投影、原 `check --run … --all --types handoff` 查询参数及空的 `consumed`，不提供投递钟。已读状态与该查询是否消费分开核。这里不切换 Run、不查历史信箱、不重投。
+* `tenure` 固定同一负责人的两段排他权属，各含 `session run generation at until`。第一段从原投递串起，结束与第二段起点逐字相同，交界不得晚于监督授权起点，第二段到该授权截止。宿主另持可更新的 `directive-current`，以 `link original since at through` 绑定同一目标视图、独立现证、原投递串和新鲜窗口。只允许唯一现役协调 `active` 和唯一原号 `messages`，`pending revocations amendments` 必须为空。缺证或在途只查原号。
+
+首批、重开和签发前都按同一原令重新核原件。原端读前后核本机实例、现役 Run 和代次。首批与启动须核本域受理步骤实际在执。观察席、另一域或别的步骤不能补足。仍须独立保管全程历史、两级提示及处置和消费双账，漏发不补发。策略端核同一目标、原令、范围和程序，排除原收件及现役协调 Run 和已占用角色。独立执行域只能在同单 `admitted` 后按原规则唯一绑定。通过来源核验不授予登记、签发或执行权限。
+
 ### 原协调收处的有界核对
 
 仅首窗恰满 500 才改查 `inbox --terminal "run:$RUN" --limit 1000 --full`。只有第二窗有效且恰满 1000、已见各指定行无冲突、下述独立原件齐全，才可在**同一收处**再查一次 `--limit 2000`。每窗须核实际行数和整数 `count`，不超请求上限，明示的总数、有效上限、范围和完整性须相符。失败、截短、未明标志、续页或冲突即停，不借下一窗消除。每次重见的指定行须整行一致，包括载荷原串。最后一窗须独自包含全部指定行，不能拼窗。扩窗时两个收处窗口的号各自不得重复，末窗须保留上窗所有号，并与独立名册的数量、顺序完全相符，实得严格多于 1000、少于 2000。其余行只核 ID，不留存或传出无关消息。旧有未满窗仍按原规则核指定号。

@@ -179,7 +179,7 @@ def historical(trust):
     c = view.watch.config
     if reader == c["coordinator"]:
         return None  # The original coordinator still uses the complete first-batch checks.
-    require("supervision" not in c or "handover" in c, WRONG)
+    require("directive" not in view.initial and ("supervision" not in c or "handover" in c), WRONG)
     index, _, through = batch.read_index(view, identity)
     require(digest(index["head"]) and type(index["pending"]) is list, STALE)
     with goal_link.commands(through):
