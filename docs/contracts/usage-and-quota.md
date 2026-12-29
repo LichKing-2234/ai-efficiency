@@ -169,6 +169,15 @@ Pool utilization is not the current user's Used/Quota and is not defined as
 `sum(used) / sum(quota)`. Accounts without valid snapshots are omitted. Member
 usage never calls this personal pool endpoint.
 
+The default combined response remains compatible. `view=snapshot` serves
+only aggregate fields on a cache hit. The browser requests `view=live`
+when `pool_usage_freshness.live_pending` is true. A cold snapshot also
+reads caller concurrency. `details_deferred` keeps the provider directory,
+account load and member list out of both initial paths. `view=details`
+rechecks effective groups and filters out revoked groups before enriching
+the result. Only the aggregate enters the personal cache. An unrecognized
+view returns HTTP 400.
+
 ## OAuth Pool Detail
 
 A Group the user can reach may be owned by a Relay Group Mapping. For those
@@ -553,9 +562,9 @@ The read is best-effort and bounded (5s total, 2s per group, 4 concurrent): a
 failed group simply has no `group_ops` and the rest of the pool snapshot still
 renders.
 
-Two live concurrency figures are attached to the pool response, both copied
-verbatim and read on every request (never cached — a cached load figure would
-mislead):
+Two concurrency figures are copied from live reads. They are never cached.
+The combined response requests both. The staged view requests caller load
+with the live summary and account load when the user opens the details.
 
 - `user_concurrency` on the response — the caller's own Sub2API user
   concurrency, keyed by `users.relay_user_id`. This is the limit that actually
@@ -573,8 +582,8 @@ Each figure carries `current_in_use`, `max_capacity`, `load_percentage`, and
 `waiting_in_queue` when provided. Missing counts or limits display as a dash
 and explicit zeroes display as zero. The two live reads each have a three-second
 budget. Failure or disabled monitoring on one read leaves the other figure and
-the pool metrics usable. The caller read overlaps directory and account
-enrichment, and each response owns its enriched rows. An absent or pending
+the pool metrics usable. The combined response overlaps the caller read with directory and account
+enrichment. Each response owns its enriched rows. An absent or pending
 response is distinct from an idle user.
 For a cold pool read, at most four groups fetch active OAuth accounts at
 once before the deduplicated batch usage read.

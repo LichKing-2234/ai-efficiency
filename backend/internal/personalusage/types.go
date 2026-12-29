@@ -25,10 +25,20 @@ type QuotaFreshness struct {
 	SourceStatus string     `json:"source_status"`
 }
 
+type PoolView string
+
+const (
+	PoolSnapshot PoolView = "snapshot"
+	PoolLive     PoolView = "live"
+	PoolDetails  PoolView = "details"
+)
+
 type PoolUsageFreshness struct {
-	AsOf         *time.Time `json:"as_of"`
-	CacheStatus  string     `json:"cache_status"`
-	SourceStatus string     `json:"source_status"`
+	LivePending     bool       `json:"live_pending,omitempty"`
+	DetailsDeferred bool       `json:"details_deferred,omitempty"`
+	AsOf            *time.Time `json:"as_of"`
+	CacheStatus     string     `json:"cache_status"`
+	SourceStatus    string     `json:"source_status"`
 }
 
 type Snapshot struct {
@@ -72,6 +82,7 @@ type GroupPoolUsageResponse struct {
 }
 
 type Request struct {
+	PoolView           PoolView
 	UserID             int
 	Params             relay.UserUsageDashboardParams
 	IncludeGroupQuotas bool

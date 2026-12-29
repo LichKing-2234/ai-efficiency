@@ -12,6 +12,7 @@ import (
 )
 
 type workItemsCounter interface {
+	BadgeCounts(ctx context.Context, userID int, admin bool) (*workitems.CountsResponse, error)
 	Counts(ctx context.Context, userID int, admin bool) (*workitems.CountsResponse, error)
 }
 
@@ -37,7 +38,16 @@ func (h *WorkItemsHandler) Counts(c *gin.Context) {
 		pkg.Error(c, http.StatusUnauthorized, "unauthorized")
 		return
 	}
-	resp, err := h.counter.Counts(c.Request.Context(), uc.UserID, uc.Role == "admin")
+	read := h.counter.Counts
+	switch c.Query("defer_ai_access") {
+	case "true":
+		read = h.counter.BadgeCounts
+	case "", "false":
+	default:
+		pkg.Error(c, http.StatusBadRequest, "invalid defer_ai_access")
+		return
+	}
+	resp, err := read(c.Request.Context(), uc.UserID, uc.Role == "admin")
 	if err != nil {
 		if middleware.AbortCanceledRead(c, err) {
 			return

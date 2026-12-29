@@ -1062,6 +1062,8 @@ export interface UserUsageGroupPoolUsageState {
 }
 
 export interface UserPoolUsageFreshness {
+  live_pending?: boolean
+  details_deferred?: boolean
   as_of: string | null
   cache_status: 'uncached' | string
   source_status: 'ok' | 'error' | string
@@ -1534,6 +1536,8 @@ export interface QuotaResetNotificationSettings {
 }
 
 export interface WorkItemCounts {
+  ai_access_pending?: boolean
+  ai_access_unavailable?: boolean
   quota_reset_approval_count: number
   quota_reset_admin_count: number
   ai_access_setup_count: number

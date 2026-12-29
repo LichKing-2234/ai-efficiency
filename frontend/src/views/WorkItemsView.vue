@@ -37,6 +37,7 @@ const hasVisibleWork = computed(() => aiAccessSetupCount.value > 0 || quotaReset
 const hasProfile = computed(() => auth.user !== null)
 const errorMessage = computed(() => {
   if (!hasProfile.value) return profileFailed.value ? t('workItems.profileLoadFailed') : ''
+  if (workItems.error === 'access') return t('workItems.accessLoadFailed')
   return workItems.error ? t('workItems.loadFailed') : ''
 })
 const showLoading = computed(() => !errorMessage.value && (!hasProfile.value || !workItems.loaded || (workItems.loading && !hasVisibleWork.value)))

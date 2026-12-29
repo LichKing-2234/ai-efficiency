@@ -182,6 +182,19 @@ func SplitSafe(timezone, anchorDate string) (bool, error) {
 }
 
 func ValidateTrendSegment(segment PrewarmTrendSegment) error {
+	expected, err := prewarmSegmentCoverage(segment.Class, segment.AnchorDate, segment.Timezone)
+	if err != nil {
+		return err
+	}
+	if segment.Coverage != expected {
+		return fmt.Errorf("prewarm trend coverage does not match segment contract")
+	}
+	return validateTrendRows(segment)
+}
+
+// Individual history windows have their own coverage. Apply the same limits
+// and source-order checks to each window before combining any contributions.
+func validateTrendRows(segment PrewarmTrendSegment) error {
 	if segment.PointCount < 0 || segment.PointCount >= PrewarmTrendPointLimit || len(segment.Points) >= PrewarmTrendPointLimit {
 		return fmt.Errorf("prewarm trend point count reached limit %d", PrewarmTrendPointLimit)
 	}
@@ -193,13 +206,6 @@ func ValidateTrendSegment(segment PrewarmTrendSegment) error {
 	}
 	if !segment.Complete {
 		return fmt.Errorf("prewarm trend segment is incomplete")
-	}
-	expected, err := prewarmSegmentCoverage(segment.Class, segment.AnchorDate, segment.Timezone)
-	if err != nil {
-		return err
-	}
-	if segment.Coverage != expected {
-		return fmt.Errorf("prewarm trend coverage does not match segment contract")
 	}
 	if segment.PointCount != len(segment.Points) {
 		return fmt.Errorf("prewarm trend point count metadata does not match decoded points")

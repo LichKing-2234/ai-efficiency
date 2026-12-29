@@ -626,3 +626,31 @@ func TestUserUsageStatsSnapshotAndConditionalRefresh(t *testing.T) {
 		t.Fatalf("changed binding returned %d", got.Code)
 	}
 }
+
+func TestUserUsageGroupPoolUsageStagedReads(t *testing.T) {
+	fixture := newUserUsageHTTPFixture(t, true)
+	fixture.stub.pool = relay.UserUsageGroupPoolUsageState{
+		Status: "ok",
+		Groups: []relay.UserUsageGroupPoolUsageGroupItem{{
+			GroupID: "42", Status: "ok", AverageWeeklyUtilization: 37.5, ValidOAuthAccounts: 1, TotalActiveOAuthAccounts: 1,
+			Members: []string{"alice@example.com"}, Accounts: []relay.UserUsageGroupPoolUsageAccount{{ID: 12}},
+		}},
+	}
+	const path = "/api/v1/user/usage/group-pool-usage?start_date=2026-07-01&end_date=2026-07-15&view="
+	for _, tc := range []struct {
+		view    string
+		pending bool
+	}{{"snapshot", false}, {"snapshot", true}, {"live", false}} {
+		res := fixture.get(path + tc.view)
+		if res.Code != http.StatusOK {
+			t.Fatalf("%s status=%d", tc.view, res.Code)
+		}
+		v := decodeUserUsageData[personalusage.GroupPoolUsageResponse](t, res)
+		if !v.PoolUsageFreshness.DetailsDeferred || v.PoolUsageFreshness.LivePending != tc.pending || len(v.PoolUsage.Groups) != 1 || v.PoolUsage.Groups[0].AverageWeeklyUtilization != 37.5 || len(v.PoolUsage.Groups[0].Members)+len(v.PoolUsage.Groups[0].Accounts) != 0 {
+			t.Fatalf("unexpected %s projection: %+v", tc.view, v.PoolUsageFreshness)
+		}
+	}
+	if got := fixture.get(path + "invalid").Code; got != http.StatusBadRequest {
+		t.Fatalf("invalid view returned %d", got)
+	}
+}

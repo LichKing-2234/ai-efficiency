@@ -100,16 +100,40 @@ export const useWorkItemsStore = defineStore('workItems', () => {
     })
   }
 
+  function showLocalCounts(response: WorkItemCounts) {
+    // Keep the last confirmed access card during a refresh. The second
+    // response replaces the entire snapshot, including changed approvals.
+    const previous = counts.value.ai_access_setup_count
+    const local = normalizeCounts(response)
+    local.ai_access_setup_count = previous
+    local.total_count += previous
+    counts.value = local
+    loaded.value = true
+    freshUntil = 0
+  }
+
   async function runRequest(request: ActiveRequest) {
+    let completingAccess = false
     try {
-      const res = await getWorkItemCounts()
+      let response = (await getWorkItemCounts({ deferAccess: true })).data.data
       if (!isCurrentRequest(request)) return
-      counts.value = normalizeCounts(res.data.data)
+      if (response?.ai_access_pending) {
+        completingAccess = true
+        showLocalCounts(response)
+        response = (await getWorkItemCounts()).data.data
+        if (!isCurrentRequest(request)) return
+      }
+      if (response?.ai_access_unavailable || response?.ai_access_pending) {
+        showLocalCounts(response)
+        error.value = 'access'
+        return
+      }
+      counts.value = normalizeCounts(response)
       loaded.value = true
       freshUntil = Date.now() + countsFreshnessMs
     } catch {
       if (!isCurrentRequest(request)) return
-      error.value = 'failed'
+      error.value = completingAccess ? 'access' : 'failed'
       if (!loaded.value) {
         counts.value = { ...emptyCounts }
       }

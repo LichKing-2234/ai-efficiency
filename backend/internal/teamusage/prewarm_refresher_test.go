@@ -28,9 +28,9 @@ func TestRefresherRefreshPlansFromRedis(t *testing.T) {
 		wantHistory29Call int
 		wantHistory6Call  int
 	}{
-		{name: "first generation", wantCurrentCalls: 1, wantTodayCalls: 1, wantHistory29Call: 1, wantHistory6Call: 1},
+		{name: "first generation", wantCurrentCalls: 1, wantTodayCalls: 1, wantHistory29Call: 5, wantHistory6Call: 1},
 		{name: "same anchor reuses hard-valid history", seedManifest: true, wantCurrentCalls: 1, wantTodayCalls: 1},
-		{name: "new local anchor fetches both histories", seedManifest: true, advanceLocalDay: true, wantCurrentCalls: 1, wantTodayCalls: 1, wantHistory29Call: 1, wantHistory6Call: 1},
+		{name: "new local anchor fetches both histories", seedManifest: true, advanceLocalDay: true, wantCurrentCalls: 1, wantTodayCalls: 1, wantHistory29Call: 5, wantHistory6Call: 1},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -494,7 +494,7 @@ func TestRefresherRefreshDoesNotOverlapOrPersistStateBetweenCalls(t *testing.T) 
 	if got := provider.directoryCount(); got != 2 {
 		t.Fatalf("directory calls after later refresh = %d, want 2", got)
 	}
-	if got := provider.trendCount(SegmentHistory29d); got != 1 {
+	if got := provider.trendCount(SegmentHistory29d); got != 5 {
 		t.Fatalf("history_29d calls = %d, want Redis-derived reuse on later call", got)
 	}
 	if got := provider.trendCount(SegmentTodayHour); got != 2 {
@@ -843,7 +843,8 @@ func refresherClassForCoverage(params relay.TeamMemberTrendParams) PrewarmSegmen
 	}
 	start, _ := time.Parse(time.DateOnly, params.StartDate)
 	end, _ := time.Parse(time.DateOnly, params.EndDate)
-	if end.Sub(start) >= 28*24*time.Hour {
+	// A normal 29-day read now uses four weeks and one day.
+	if end.Sub(start) != 5*24*time.Hour {
 		return SegmentHistory29d
 	}
 	return SegmentHistory6d

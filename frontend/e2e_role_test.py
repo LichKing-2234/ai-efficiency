@@ -713,7 +713,7 @@ def clear_auth_routes(page):
         "**/api/v1/auth/me",
         "**/api/v1/efficiency/dashboard",
         "**/api/v1/user/providers",
-        "**/api/v1/work-items/counts",
+        "**/api/v1/work-items/counts*",
         "**/api/v1/scm-providers**",
         "**/api/v1/admin/providers**",
         "**/api/v1/admin/credentials**",
@@ -822,7 +822,7 @@ def mock_auth_endpoints(page, role="admin"):
             },
         }),
     ))
-    page.route("**/api/v1/work-items/counts", lambda route: route.fulfill(
+    page.route("**/api/v1/work-items/counts*", lambda route: route.fulfill(
         status=200,
         content_type="application/json",
         body=json.dumps({
