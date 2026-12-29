@@ -98,8 +98,9 @@ on a recent cache hit. A one-second admission check runs off the request
 path. With healthy Redis, at most one preparation runs per deployment
 namespace. Each binding can start one preparation per hour, including
 unsuccessful attempts. A fresh result, an existing refresh or a busy
-slot skips the hint. The visible personal page checks hourly and coalesces
-missed checks when it becomes visible. No server timer, queue or directory
+slot skips the hint. The visible personal page checks hourly. A timer that
+has elapsed remains due even if the device clock moves backwards. Hidden
+tabs coalesce missed checks when visible again. No server timer, queue or directory
 scan retains user credentials. A snapshot check can also request preparation
 after a successful recent read under the same limits.
 
