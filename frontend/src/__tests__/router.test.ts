@@ -8,6 +8,7 @@ import {
   replaceBrowserSession,
 } from '@/auth/browserSession'
 import router, { handleRouterError } from '@/router'
+import DashboardView from '@/views/DashboardView.vue'
 import { installAuthNavigationGuards } from '@/router/authGuard'
 import { useAuthStore } from '@/stores/auth'
 import type { User } from '@/types'
@@ -132,6 +133,7 @@ describe('Router Guards', () => {
       await legacyRouter.push(`${path}?user_id=7&range=30#details`)
       expect(legacyRouter.currentRoute.value.fullPath).toBe('/usage')
       expect(legacyRouter.currentRoute.value.name).toBe('Usage')
+      expect(legacyRouter.currentRoute.value.matched.find(route => route.name === 'Usage')?.components?.default).toBe(DashboardView)
     },
   )
 

@@ -90,7 +90,7 @@ func TestStatsPendingDoesNotCrossBindingOrProviderVersions(t *testing.T) {
 	key := poolCacheDimensions{ProviderID: 1, ProviderVersion: 1, ActorID: 5, RelayUserID: 7, BindingVersion: 1}
 	unblock := make(chan struct{})
 	defer close(unblock)
-	pending, err := g.read(context.Background(), key, false, func(ctx context.Context, _ func(PreviousAverage)) (*StatsResponse, error) {
+	pending, err := g.read(context.Background(), key, Request{}, func(ctx context.Context, _ func(PreviousAverage)) (*StatsResponse, error) {
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
@@ -111,7 +111,7 @@ func TestStatsPendingDoesNotCrossBindingOrProviderVersions(t *testing.T) {
 	} {
 		other := key
 		change(&other)
-		result, err := g.read(context.Background(), other, false, func(context.Context, func(PreviousAverage)) (*StatsResponse, error) {
+		result, err := g.read(context.Background(), other, Request{}, func(context.Context, func(PreviousAverage)) (*StatsResponse, error) {
 			return &StatsResponse{Error: "separate"}, nil
 		})
 		if err != nil || result == nil || result.Error != "separate" {
@@ -125,7 +125,7 @@ func TestStatsCancelsBeforePendingHandoff(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	done := make(chan struct{})
-	result, err := g.read(ctx, poolCacheDimensions{}, false, func(refresh context.Context, _ func(PreviousAverage)) (*StatsResponse, error) {
+	result, err := g.read(ctx, poolCacheDimensions{}, Request{}, func(refresh context.Context, _ func(PreviousAverage)) (*StatsResponse, error) {
 		cancel()
 		<-refresh.Done()
 		close(done)
@@ -251,7 +251,7 @@ func TestStatsPreviousAverageLifetimeAndIsolation(t *testing.T) {
 	service.rememberAverage(ctx, key, previous, store.Set)
 	entry := store.values[base+":average"]
 	var fields map[string]any
-	if len(store.values) != 1 || entry.ttl != 24*time.Hour || json.Unmarshal(entry.value, &fields) != nil || len(fields) != 2 {
+	if len(store.values) != 1 || entry.ttl != 7*24*time.Hour || json.Unmarshal(entry.value, &fields) != nil || len(fields) != 2 {
 		t.Fatalf("unexpected preview cache contents or TTL: %v, %v", fields, entry.ttl)
 	}
 	now = at.Add(previousAverageTTL - time.Second)

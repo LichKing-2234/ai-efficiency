@@ -486,15 +486,23 @@ its own request, cache and section state.
   for the authenticated user. The recent response never waits for it.
   Requests without this hint and unsuccessful recent reads start no
   preparation. The default card continues to show the last five minutes.
-- Selecting all time uses `GET /user/usage/stats` for Relay's all-time average.
-  This read can reuse a prepared result, join a refresh in progress or
-  start one immediately if preparation was skipped. The [background limits](platform-loading.md#personal-usage-side-reads)
-  apply only to preparation.
-  Its RPM and TPM still cover five minutes. Successful reads are fresh for
-  five minutes from completion and eligible for fallback for another hour.
-  AE always uses Relay's complete personal average. It never estimates the
-  all-time result from the rolling window or from daily averages.
-- The first all-time check sets `prefer_previous=true`. On a cache miss, once
+- Selecting all time first requests `GET /user/usage/stats?snapshot=true`.
+  A verified recent read and a saved exact average return `available: true`,
+  `cache_status: "snapshot"`, `stats: null` and a terminal `snapshot`.
+  Its `average_duration_ms` and `as_of` come from the last successful full
+  calculation. Its `rpm`, `tpm` and `rates_as_of` come from the separate
+  five-minute window. Only the average and completion time can survive
+  for seven days. A missing snapshot uses the regular exact read, joining
+  any pending work. AE never estimates the all-time average from windows.
+- An active personal page checks hourly. Hidden tabs defer a due check
+  until visible. The [background limits](platform-loading.md#personal-usage-side-reads)
+  apply across tabs and replicas. Manual refresh sends the displayed
+  `as_of` unchanged in `refresh_after` on every check instead of `snapshot=true`.
+  This refresh bypasses a matching five-minute cache entry and skips the
+  one-hour fallback. A newer generation satisfies the request. The card
+  retains the last average and time on transient failure and offers retry.
+  A conflicting mode or invalid RFC 3339 timestamp returns 400.
+- The initial exact check sets `prefer_previous=true`. On a cache miss, once
   Relay confirms the current identity, the server can immediately return
   `pending: true`, `available: false`, `stats: null` and an optional `previous`
   containing only `average_duration_ms` and the original `as_of`. Pending
@@ -502,10 +510,11 @@ its own request, cache and section state.
   same preview after confirming that the active refresh verified this
   binding. The card identifies it as a previous
   result, shows its time and omits RPM and TPM until the current read
-  completes. The final reply replaces the preview. Errors, access loss and
-  switching scopes clear it. There is no preview on a first-ever read.
-- Both reads recheck the current user and provider. Only the all-time
-  endpoint waits up to six seconds per check. A longer read returns `available: false, pending: true`
+  completes. Success replaces the preview. Loss of access and switching
+  scopes clear it. There is no preview on a first-ever read.
+- Both reads recheck the current user and provider. The exact all-time
+  job waits up to six seconds per check after any initial fresh-only
+  recent check. A longer read returns `available: false, pending: true`
   without an error. The page keeps the rest usable and rechecks only stats
   after two seconds, for up to 25 requests within 200 seconds. Switching
   scopes, unmount and access loss cancel that loop. Changing chart dates

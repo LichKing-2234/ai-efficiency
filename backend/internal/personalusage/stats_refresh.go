@@ -39,10 +39,18 @@ type statsLoader func(context.Context, func(PreviousAverage)) (*StatsResponse, e
 
 // A page preparation counts as a waiter until completion. It never joins
 // an existing foreground job, which might itself be waiting for its lease.
-func (g *statsRefreshes) start(ctx context.Context, key poolCacheDimensions, preparing bool, load statsLoader) *statsJob {
+func (g *statsRefreshes) start(ctx context.Context, key poolCacheDimensions, preparing bool, refreshAfter time.Time, load statsLoader) *statsJob {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	job := g.jobs[key]
+	// A switch away during a pending read can leave a completed handoff.
+	// Once the page displays that generation, a manual refresh must not
+	// consume it again. An active job is still shared.
+	if !refreshAfter.IsZero() && job != nil && job.response != nil &&
+		job.response.AsOf != nil && job.response.AsOf.Equal(refreshAfter) {
+		delete(g.jobs, key)
+		job = nil
+	}
 	if preparing && job != nil {
 		return nil
 	}
@@ -90,16 +98,16 @@ func (g *statsRefreshes) start(ctx context.Context, key poolCacheDimensions, pre
 	return job
 }
 
-func (g *statsRefreshes) read(ctx context.Context, key poolCacheDimensions, preferPrevious bool, load statsLoader) (*StatsResponse, error) {
+func (g *statsRefreshes) read(ctx context.Context, key poolCacheDimensions, request Request, load statsLoader) (*StatsResponse, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	job := g.start(ctx, key, false, load)
+	job := g.start(ctx, key, false, request.RefreshAfter, load)
 
 	// Only the initial browser request opts into an early reply. Follow-up
 	// checks still wait for completion so a preview cannot exhaust the poll budget.
 	var previewReady <-chan struct{}
-	if preferPrevious {
+	if request.PreferPrevious {
 		previewReady = job.previewReady
 	}
 	timer := time.NewTimer(g.wait)

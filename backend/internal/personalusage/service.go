@@ -157,12 +157,17 @@ func (s *Service) Stats(ctx context.Context, request Request) (*StatsResponse, e
 	if !ok {
 		return &StatsResponse{Available: false, Error: "unsupported"}, nil
 	}
+	if request.Snapshot && s.statsCache != nil {
+		if saved, err := s.historySnapshot(ctx, subject); saved != nil || err != nil {
+			return saved, err
+		}
+	}
 	key := statsDimensions(subject)
-	response, err := s.statsRefresh.read(ctx, key, request.PreferPrevious, func(refreshCtx context.Context, publish func(PreviousAverage)) (*StatsResponse, error) {
+	response, err := s.statsRefresh.read(ctx, key, request, func(refreshCtx context.Context, publish func(PreviousAverage)) (*StatsResponse, error) {
 		var owner *statsLease
 		if s.statsCache != nil {
 			var fresh *StatsResponse
-			fresh, owner = s.claimStats(refreshCtx, key, publish)
+			fresh, owner = s.claimStats(refreshCtx, key, publish, request.RefreshAfter)
 			if fresh != nil {
 				return fresh, nil
 			}
@@ -170,7 +175,7 @@ func (s *Service) Stats(ctx context.Context, request Request) (*StatsResponse, e
 				defer owner.release()
 			}
 		}
-		return s.refreshStats(refreshCtx, subject, reader, publish, owner)
+		return s.refreshStats(refreshCtx, subject, reader, publish, owner, request.RefreshAfter)
 	})
 	if response != nil && response.Previous != nil && !response.Previous.usable(s.statsCache.now()) {
 		// Only pending responses carry a preview. They are per-waiter values.
@@ -184,7 +189,7 @@ func (s *Service) Stats(ctx context.Context, request Request) (*StatsResponse, e
 	return response, err
 }
 
-func (s *Service) refreshStats(refreshCtx context.Context, subject *resolvedSubject, reader relay.UserUsageStatsReader, publish func(PreviousAverage), owner *statsLease) (*StatsResponse, error) {
+func (s *Service) refreshStats(refreshCtx context.Context, subject *resolvedSubject, reader relay.UserUsageStatsReader, publish func(PreviousAverage), owner *statsLease, refreshAfter time.Time) (*StatsResponse, error) {
 	key := statsDimensions(subject)
 	var set auxSet
 	if owner != nil {
@@ -220,7 +225,7 @@ func (s *Service) refreshStats(refreshCtx context.Context, subject *resolvedSubj
 	var result auxCacheResult[relay.UserUsageDashboardStats]
 	var loadErr error
 	if s.statsCache != nil {
-		result, loadErr = s.statsCache.getOrLoad(refreshCtx, key, load, set)
+		result, loadErr = s.statsCache.getOrLoad(refreshCtx, key, load, set, refreshAfter)
 	} else {
 		result.Value, loadErr = load(refreshCtx)
 		result.AsOf = time.Now().UTC()

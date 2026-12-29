@@ -33,6 +33,29 @@ describe('user usage API', () => {
     })
   })
 
+  it('returns a snapshot in one check and keeps the requested generation across manual polls', async () => {
+    vi.useFakeTimers()
+    try {
+      const asOf = '2026-07-15T13:23:17.123456789Z'
+      const saved = { data: { data: { available: true, snapshot: { average_duration_ms: 0, as_of: asOf } } } }
+      const ready = { data: { data: { available: true, stats: { average_duration_ms: 180 } } } }
+      mockClient.get.mockResolvedValueOnce(saved).mockResolvedValueOnce(pending).mockResolvedValueOnce(ready)
+      expect(await getUserUsageStats(params)).toBe(saved)
+      expect(mockClient.get).toHaveBeenCalledTimes(1)
+      expect(mockClient.get.mock.calls[0][1].params.snapshot).toBe(true)
+      const read = getUserUsageStats(params, undefined, undefined, 'all', asOf)
+      await vi.advanceTimersByTimeAsync(2000)
+      expect(await read).toBe(ready)
+      const manual = mockClient.get.mock.calls.slice(1).map(call => call[1].params)
+      expect(manual).toEqual([
+        { ...params, refresh_after: asOf, prefer_previous: true },
+        { ...params, refresh_after: asOf },
+      ])
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it('continues only pending stats and stops on a final result', async () => {
     vi.useFakeTimers()
     try {
@@ -52,7 +75,7 @@ describe('user usage API', () => {
       expect(onPending).toHaveBeenNthCalledWith(2, undefined)
       expect(mockClient.get).toHaveBeenCalledTimes(3)
       expect(mockClient.get.mock.calls[0]).toEqual([
-        '/user/usage/stats', { params: { ...params, prefer_previous: true }, signal: controller.signal },
+        '/user/usage/stats', { params: { ...params, prefer_previous: true, snapshot: true }, signal: controller.signal },
       ])
       for (const call of mockClient.get.mock.calls.slice(1)) {
         expect(call).toEqual(['/user/usage/stats', { params, signal: controller.signal }])
