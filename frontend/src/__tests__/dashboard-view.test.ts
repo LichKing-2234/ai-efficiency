@@ -369,6 +369,36 @@ describe('DashboardView', () => {
     }
   })
 
+  it('keeps the hourly history check when the wall clock slips after snapshot collection', async () => {
+    const router = createTestRouter()
+    await router.push('/usage')
+    const stats = vi.mocked(getUserUsageStats)
+    ;(stats as any).mockResolvedValueOnce({ data: { data: { available: true, stats: { average_duration_ms: 120, rpm: 2, tpm: 80 } } } })
+      .mockResolvedValue({ data: { data: { available: true, stats: null, snapshot: {
+        average_duration_ms: 560, as_of: '2026-07-15T10:00:00Z', rpm: 2, tpm: 50, rates_as_of: '2026-07-15T11:00:00Z',
+      } } } })
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] })
+    const wrapper = mount(DashboardView, { global: { plugins: [createPinia(), router] } })
+    try {
+      await vi.dynamicImportSettled()
+      await flushPromises()
+      await wrapper.get('[data-testid="personal-stats-scope"]').findAll('input[type="radio"]')[1].setValue()
+      await flushPromises()
+      await vi.advanceTimersByTimeAsync(195_000)
+      expect(stats).toHaveBeenCalledTimes(3)
+      vi.setSystemTime(Date.now() - 12)
+      await vi.advanceTimersByTimeAsync(3600_000 - 195_000)
+      expect(stats.mock.calls.map(args => args[3])).toEqual(['recent', 'all', 'all', 'all'])
+      await vi.advanceTimersByTimeAsync(195_000)
+      expect(stats).toHaveBeenCalledTimes(5)
+      expect(getUserUsageDashboard).toHaveBeenCalledTimes(1)
+    } finally {
+      wrapper.unmount()
+      vi.useRealTimers()
+      stats.mockReset()
+    }
+  })
+
   it('checks hourly only on a visible personal page, resumes once, and stops on unmount', async () => {
     const router = createTestRouter()
     await router.push('/usage')

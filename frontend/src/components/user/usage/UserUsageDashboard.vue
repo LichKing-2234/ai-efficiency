@@ -520,30 +520,34 @@ function changeStatsScope(value: string | number | boolean) {
 // Hidden pages do no work. On return, coalesce any missed intervals into
 // one check and let the server arbitrate across tabs and replicas.
 const hour = 60 * 60_000
+const snapshotFollowUp = 195_000
 let statsTimer: ReturnType<typeof setTimeout> | undefined
 let nextHourlyRead = 0
-let collectSnapshot = false
+let pendingStatsCheck: 'read' | 'collect' | undefined
 
 function stopStatsClock() {
   clearTimeout(statsTimer)
   nextHourlyRead = 0
-  collectSnapshot = false
+  pendingStatsCheck = undefined
 }
 
 function checkActiveStats() {
   if (!nextHourlyRead || document.hidden || !pageCurrent() || accessDenied.value || setupRequired.value) return
-  const due = Date.now() >= nextHourlyRead
-  if (due || collectSnapshot) void loadStats(buildParams(rangeSelection.value), due ? 'read' : 'collect')
+  // The elapsed timer stays due even if the wall clock moved backwards.
+  // On visibility changes a missed hour supersedes a pending collection.
+  const mode = Date.now() >= nextHourlyRead ? 'read' : pendingStatsCheck
+  if (mode) void loadStats(buildParams(rangeSelection.value), mode)
 }
 
 function scheduleStatsCheck(collect: boolean, hourlyRead: number) {
   nextHourlyRead = hourlyRead
-  const delay = Math.max(0, hourlyRead - Date.now())
+  const delay = Math.min(hour, Math.max(0, hourlyRead - Date.now()))
   // One follow-up after the bounded background job, never a polling loop.
+  const followUp = collect && delay > snapshotFollowUp
   statsTimer = setTimeout(() => {
-    collectSnapshot = collect
+    pendingStatsCheck = followUp ? 'collect' : 'read'
     checkActiveStats()
-  }, collect ? Math.min(195_000, delay) : delay)
+  }, followUp ? snapshotFollowUp : delay)
 }
 
 // Date range changes leave this independent read alone.
