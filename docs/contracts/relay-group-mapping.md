@@ -1305,8 +1305,7 @@ share one request while its initiating view is active in the same login.
 A replacement session or a new visit after leaving that view starts an
 independent read. A late reply from the previous visit cannot restore links
 or trigger a detail lookup. Success and failure both release the request, so retries
-and subsequent visits check current grants. The selected group's account
-or plan refresh remains independent. On the representative account and
+and subsequent visits check current grants. On the representative account and
 planning pages, the sidebar and drawer use that page's confirmed options
 for the same actor. A successful retry restores both links. An empty or
 failed initial lookup grants neither link. Other pages still discover
@@ -1318,6 +1317,13 @@ After it settles, opening the drawer as a confirmed non-admin user checks
 the current options once. A temporary lookup failure preserves the visible
 selection, marks it unverified, and blocks submission until a successful
 recheck. A failed or missing response is distinct from an empty list.
+
+On either representative page at any width, Refresh with unsaved selection
+changes checks current options before reloading the original group or plan.
+A retry of a failed check resumes that refresh only for the same target.
+A refresh without edits or after the drawer has already withdrawn the list
+reads just the selected group or plan. Discard selection changes restores
+the displayed group's last loaded selection locally, without saving.
 
 Losing a grant on the same Provider and platform can remove accounts from
 the current pool even if its own group remains authorized. The page withdraws

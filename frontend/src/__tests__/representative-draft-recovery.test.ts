@@ -4,6 +4,7 @@ import { createMemoryHistory, createRouter } from 'vue-router'
 import { createPinia, disposePinia, setActivePinia } from 'pinia'
 import { clearBrowserSession, replaceBrowserSession, rotateBrowserSession } from '@/auth/browserSession'
 import { installAuthNavigationGuards } from '@/router/authGuard'
+import { setLocale } from '@/i18n'
 import client from '@/api/client'
 import App from '@/App.vue'
 import RepresentativeRelayAccountsView from '@/views/RepresentativeRelayAccountsView.vue'
@@ -37,9 +38,18 @@ afterEach(() => {
 })
 
 async function visit(mode: string, planning = false, wide = false) {
+  type Resize = (event: { matches: boolean }) => void
+  const listeners = new Set<Resize>()
   vi.stubGlobal('matchMedia', (media: string) => ({
-    matches: wide, media, addEventListener() {}, removeEventListener() {},
+    matches: wide, media,
+    addEventListener(_: string, listener: Resize) { listeners.add(listener) },
+    removeEventListener(_: string, listener: Resize) { listeners.delete(listener) },
   }))
+  const resize = async (matches: boolean) => {
+    wide = matches
+    for (const listener of listeners) listener({ matches })
+    await settle()
+  }
   const login = replaceBrowserSession({ accessToken: 'fixture-first', refreshToken: null })
   const pinia = createPinia()
   setActivePinia(pinia)
@@ -81,6 +91,7 @@ async function visit(mode: string, planning = false, wide = false) {
       else if (round === 1 || ['same', 'temporary', 'malformed'].includes(mode)) data = initialGroups
       else if (mode === 'empty' || mode === 'pending-detail') data = []
       else if (mode === 'lost-target') data = [beta]
+      else if (mode === 'moved') data = [{ ...alpha, platform: 'anthropic' }]
       else data = [alpha]
     } else if (url === detailURL || url === '/user/relay-accounts/groups/43') {
       const first = count(detailURL) === 1 && url === detailURL
@@ -126,8 +137,148 @@ async function visit(mode: string, planning = false, wide = false) {
     await settle()
     expect(save().attributes('disabled')).toBeUndefined()
   }
-  return { login, check, detail, view, count, writes, detailURL, checked, button, save, refresh, open, close, change }
+  return { login, check, detail, view, count, writes, detailURL, checked, button, save, refresh, open, close, change, resize }
 }
+
+it.each([[false, true], [true, true], [false, false], [true, false]] as const)(
+  'rechecks edits with visible Refresh without a drawer (planning %s, wide %s)', async (planning, wide) => {
+    const page = await visit('mixed', planning, wide)
+    await page.change()
+    await page.refresh()
+    expect(page.count(options)).toBe(2)
+    expect(page.count(page.detailURL)).toBe(1)
+    expect(page.save().attributes('disabled')).toBeDefined()
+    await page.refresh()
+    await page.save().trigger('click')
+    page.check.release()
+    await settle()
+    expect(page.count(options)).toBe(2)
+    expect(page.count(page.detailURL)).toBe(2)
+    expect(page.checked()).toEqual([true, false, true])
+    expect(page.view.text()).not.toContain('Only via Beta')
+    expect(page.view.get(notice).text()).toContain('Restored 2 selection changes. 1 not restored.')
+    expect(page.writes).toEqual([])
+    await page.save().trigger('click')
+    await settle()
+    expect(page.writes).toEqual([{ url: pool + '/draft', method: 'put', provider: 7, payload: { revision: 'v1', account_ids: [101, 104] } }])
+    expect(page.count(options)).toBe(2)
+    expect(page.count(page.detailURL)).toBe(3)
+  },
+)
+
+it.each([false, true])('discards only local selection edits and keeps plain Refresh independent (planning %s)', async planning => {
+  const page = await visit('same', planning, true)
+  expect(page.button('Discard selection changes')).toBeUndefined()
+  await page.change()
+  const hint = page.button('Refresh').attributes('aria-describedby')
+  expect(page.view.get('#' + hint).text()).toContain('Refresh rechecks access')
+  await page.resize(false)
+  try {
+    await setLocale('zh-CN')
+    await settle()
+    expect(page.view.get('#' + hint).text()).toContain('重新核对权限')
+    expect(page.button('刷新').attributes('aria-describedby')).toBe(hint)
+    await page.button('放弃本组勾选变更').trigger('click')
+    expect(page.checked()).toEqual([false, true, false, true])
+    expect(page.button('放弃本组勾选变更')).toBeUndefined()
+  } finally {
+    await setLocale('en-US')
+    await settle()
+  }
+  expect(page.count(page.detailURL)).toBe(1)
+  await page.refresh()
+  expect(page.count(options)).toBe(1)
+  expect(page.count(page.detailURL)).toBe(2)
+  expect(page.writes).toEqual([])
+})
+
+it.each(['temporary', 'malformed'])('resumes an explicit refresh only after an access retry (%s)', async mode => {
+  const page = await visit(mode, false, true)
+  await page.change()
+  const edited = page.checked()
+  await page.refresh()
+  page.check.release()
+  await settle()
+  expect(page.checked()).toEqual(edited)
+  expect(page.count(page.detailURL)).toBe(1)
+  expect(page.save().attributes('disabled')).toBeDefined()
+  await page.view.get('[data-testid="representative-recheck"]').trigger('click')
+  await settle()
+  expect(page.count(options)).toBe(3)
+  expect(page.count(page.detailURL)).toBe(2)
+  expect(page.checked()).toEqual([true, false, true])
+  expect(page.writes).toEqual([])
+})
+
+it.each(['denied', 'lost-target', 'moved'])('never reloads or substitutes a removed refresh target (%s)', async mode => {
+  const page = await visit(mode, true, true)
+  await page.change()
+  await page.refresh()
+  page.check.release()
+  await settle()
+  expect(page.count(page.detailURL)).toBe(1)
+  expect(page.count('/user/relay-accounts/groups/43/plan')).toBe(0)
+  expect(page.checked()).toEqual([])
+  expect(page.view.text()).not.toContain('Pool Alpha')
+  expect(page.view.get(notice).text()).toContain('3 not restored')
+  expect(page.writes).toEqual([])
+})
+
+it('retires a pending refresh when the user switches groups', async () => {
+  const page = await visit('mixed', false, true)
+  await page.change()
+  await page.refresh()
+  page.view.getComponent({ name: 'ElSelect' }).vm.$emit('update:modelValue', '7/43')
+  await settle()
+  page.check.release()
+  await settle()
+  expect(page.count(page.detailURL)).toBe(1)
+  expect(page.count('/user/relay-accounts/groups/43')).toBe(1)
+  expect(page.view.text()).toContain('Pool Beta')
+  expect(page.checked()).toEqual([false, true, true])
+  expect(page.writes).toEqual([])
+})
+
+it.each(['revision', 'locked', 'detail-denied'])('rejects stale edits on a changed pool during Refresh (%s)', async mode => {
+  const page = await visit(mode, false, true)
+  await page.change()
+  await page.refresh()
+  page.check.release()
+  await settle()
+  expect(page.view.get(notice).text()).toContain('Restored 0 selection changes. 3 not restored.')
+  expect(page.checked()).toEqual(mode === 'detail-denied' ? [] : [false, true, true])
+  expect(page.writes).toEqual([])
+})
+
+it.each(['relogin', 'other-user'])('does not resume the previous login’s refresh after %s', async mode => {
+  const page = await visit(mode, false, true)
+  await page.change()
+  await page.refresh()
+  replaceBrowserSession({ accessToken: 'fixture-new', refreshToken: null })
+  await settle()
+  page.check.release()
+  await settle()
+  expect(page.checked()).toEqual([false, true, true])
+  expect(page.count(page.detailURL)).toBe(2)
+  expect(page.view.find(notice).exists()).toBe(false)
+  expect(page.writes).toEqual([])
+})
+
+it('keeps the rechecked draft through a resize and a failed pool read without checking grants twice', async () => {
+  const page = await visit('read-error')
+  await page.change()
+  await page.refresh()
+  await page.resize(true)
+  page.check.release()
+  await settle()
+  expect(page.checked()).toEqual([])
+  expect(page.view.get(notice).text()).toContain('3 selection changes awaiting verification')
+  await page.refresh()
+  expect(page.checked()).toEqual([true, false, true])
+  expect(page.count(options)).toBe(2)
+  expect(page.count(page.detailURL)).toBe(3)
+  expect(page.writes).toEqual([])
+})
 
 it.each([[false, false], [false, true], [true, false]] as const)(
   'rechecks the original group before recovering additions and removals (planning %s, wide %s)', async (planning, wide) => {
@@ -150,6 +301,7 @@ it.each([[false, false], [false, true], [true, false]] as const)(
     rotateBrowserSession(page.login.generation, { accessToken: 'fixture-rotated', refreshToken: null })
     await page.refresh()
     expect(checked()).toEqual([true, false, true])
+    expect(count(options)).toBe(2)
     expect(view.get(notice).text()).toContain('Restored 2')
     expect(view.get(notice).text()).toContain('1 not restored')
     expect(view.get(notice).text()).toContain('no longer visible')

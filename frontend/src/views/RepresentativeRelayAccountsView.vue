@@ -28,6 +28,7 @@ const props = defineProps<{ planning?: boolean }>()
 const { t, locale } = useI18n()
 const wide = useWideContentLayout()
 const saveTargetID = useId()
+const refreshHintID = useId()
 const ownsPage = usePageOwner()
 const copy = computed(() => locale.value === 'zh-CN' ? {
   group: 'Relay 分组',
@@ -82,6 +83,8 @@ const copy = computed(() => locale.value === 'zh-CN' ? {
   attached: '当前挂载',
   draft: '配置草稿',
   refresh: '刷新',
+  refreshHint: '刷新会重新核对权限，保留本组仍有效的勾选和取消。',
+  discard: '放弃本组勾选变更',
   save: '保存配置草稿',
   saved: '已保存配置草稿',
   unavailable: '无法读取当前分组，请刷新后重试',
@@ -143,6 +146,8 @@ const copy = computed(() => locale.value === 'zh-CN' ? {
   attached: 'Current group',
   draft: 'Draft selection',
   refresh: 'Refresh',
+  refreshHint: 'Refresh rechecks access and keeps valid selections and deselections in this group.',
+  discard: 'Discard selection changes',
   save: 'Save account draft',
   saved: 'Account draft saved',
   unavailable: 'Could not load this group. Refresh to try again.',
@@ -181,6 +186,7 @@ const batchResults = ref<Array<RepresentativeAccountCreateResult & { name: strin
 let request = 0
 let detailRequest = 0
 let currentActor: (() => boolean) | undefined
+let failedRefreshRequest: number | undefined
 const checkingAccess = ref(false)
 const accessCheckFailed = ref(false)
 const canSubmit = computed(() => !checkingAccess.value && !accessCheckFailed.value)
@@ -188,7 +194,7 @@ const recovery = useRepresentativeDraftRecovery()
 const scopeNotice = computed(() => {
   if (accessCheckFailed.value) return copy.value.checkFailed
   const notice = recovery.notice.value
-  if (!notice) return ''
+  if (!notice || (loading.value && notice.reason === 'waiting')) return ''
   const { restored, skipped, reason } = notice
   const message = copy.value.recovery[reason]
   if (!(restored + skipped)) return message
@@ -210,7 +216,10 @@ const filtered = computed(() => {
   const query = search.value.trim().toLowerCase()
   return (pool.value?.accounts ?? []).filter((item) => `${item.name} ${item.id} ${item.type}`.toLowerCase().includes(query))
 })
-const dirty = computed(() => canSubmit.value && pool.value?.accounts.some((item) => selected.value.includes(item.id) !== item.desired))
+const hasEdits = computed(() => pool.value?.accounts.some(item => selected.value.includes(item.id) !== item.desired))
+const dirty = computed(() => canSubmit.value && hasEdits.value)
+const canRefresh = computed(() => !!group.value && canSubmit.value && !loading.value
+  && !saving.value && !directSaving.value && !renameBusy.value)
 
 function ownsActor() {
   return ownsPage() && (currentActor?.() ?? true)
@@ -429,30 +438,48 @@ async function save() {
   }
 }
 
-async function recheckRepresentativeGroups(actor = currentActor) {
+function discardChanges() {
+  if (!canRefresh.value || !hasEdits.value || !group.value || !pool.value || !ownsActor()) return
+  recovery.clear()
+  selected.value = recovery.selectionFor(group.value, pool.value)
+}
+
+function refreshPool(actor?: () => boolean) {
+  if (!canRefresh.value) return
+  // A previously withdrawn list already has a checked target and paused edits.
+  if (!hasEdits.value) return loadPool()
+  return recheckRepresentativeGroups(actor, true)
+}
+
+async function recheckRepresentativeGroups(actor = currentActor, refreshDraft = false) {
   // The initial options lookup already covers a drawer opened during it.
   if (!actor?.() || !ownsPage() || checkingAccess.value || (loading.value && !groupKey.value)) return
   currentActor = actor
   const captured = request
-  const current = () => ownsRequest(captured)
+  const target = group.value
+  const current = () => ownsRequest(captured) && group.value === target
   checkingAccess.value = true
   try {
     const next = await listRepresentativeRelayGroups(current)
     if (!current()) return
     accessCheckFailed.value = false
-    const target = group.value
     const change = target && narrowedPoolScope(target, groups.value, next)
     groups.value = next
     if (!target) error.value = ''
-    else if (change !== 'same') withdrawPool(target, change === 'narrowed')
+    else if (change === 'lost') withdrawPool(target, false)
+    else {
+      if (change === 'narrowed') withdrawPool(target, true)
+      else if (refreshDraft) recovery.withdraw(target, pool.value, selected.value, true)
+      if (refreshDraft) void loadPool()
+    }
   } catch (err: any) {
     if (!current()) return
     if (![401, 403].includes(err?.response?.status)) {
+      failedRefreshRequest = refreshDraft ? captured : undefined
       accessCheckFailed.value = true
       return
     }
     accessCheckFailed.value = false
-    const target = group.value
     groups.value = []
     if (target) withdrawPool(target, false)
   } finally {
@@ -488,14 +515,16 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <AppLayout :representative-relay-navigation="{ has_groups: groups.length > 0 }"
+  <AppLayout v-slot="{ representativeActor }" :representative-relay-navigation="{ has_groups: groups.length > 0 }"
     @recheck-representative-groups="recheckRepresentativeGroups">
     <section class="mx-auto max-w-5xl space-y-5" v-loading="loading">
       <h1 class="text-2xl font-semibold text-slate-900">{{ t(planning ? 'nav.relayPlanning' : 'nav.relayAccounts') }}</h1>
       <el-alert v-if="scopeNotice" data-testid="representative-scope-notice"
         :title="scopeNotice" type="warning" :closable="false" show-icon>
         <el-button v-if="accessCheckFailed" data-testid="representative-recheck" text type="primary"
-          :loading="checkingAccess" @click="recheckRepresentativeGroups()">{{ copy.recheck }}</el-button>
+          :loading="checkingAccess" @click="recheckRepresentativeGroups(currentActor, failedRefreshRequest === request)">
+          {{ copy.recheck }}
+        </el-button>
       </el-alert>
       <el-alert v-if="error" :title="error" type="error" :closable="false" />
       <el-button v-if="error && !groups.length" :disabled="loading" @click="loadGroups">{{ copy.refresh }}</el-button>
@@ -512,7 +541,9 @@ onBeforeUnmount(() => {
             />
           </el-select>
         </label>
-        <el-button :disabled="!groupKey || !canSubmit || loading || saving || directSaving || renameBusy" @click="loadPool">{{ copy.refresh }}</el-button>
+        <el-button :disabled="!canRefresh || (hasEdits && !representativeActor?.())"
+          :title="hasEdits ? copy.refreshHint : undefined" :aria-describedby="hasEdits ? refreshHintID : undefined"
+          @click="refreshPool(representativeActor)">{{ copy.refresh }}</el-button>
         <el-button v-if="planning && renameAvailable" :disabled="!canSubmit || saving" @click="openRename">{{ copy.renameGroup }}</el-button>
         <el-button v-if="!planning && pool?.create_api_key_account" :disabled="!canSubmit" type="primary" @click="openDirect">{{ copy.create }}</el-button>
       </div>
@@ -534,7 +565,7 @@ onBeforeUnmount(() => {
           </ul>
         </section>
         <el-input v-model="search" :aria-label="copy.search" :placeholder="copy.search" clearable class="max-w-sm" />
-        <el-checkbox-group v-model="selected" :disabled="saving || !pool.editable" :aria-label="copy.draft">
+        <el-checkbox-group v-model="selected" :disabled="saving || checkingAccess || !pool.editable" :aria-label="copy.draft">
           <el-table v-if="wide" :data="filtered" row-key="id" stripe>
             <el-table-column :label="copy.account" min-width="180">
               <template #default="{ row }">
@@ -586,6 +617,11 @@ onBeforeUnmount(() => {
           </el-button>
           <span v-if="!wide" :id="saveTargetID" data-testid="representative-save-target"
             class="min-w-0 text-sm text-slate-700 [overflow-wrap:anywhere]">{{ draftTarget }}</span>
+        </div>
+        <div v-if="hasEdits" class="flex flex-wrap items-center gap-x-3 gap-y-1 text-sm text-slate-600">
+          <span :id="refreshHintID">{{ copy.refreshHint }}</span>
+          <el-button text :disabled="!canRefresh" :title="draftTarget" :aria-describedby="wide ? refreshHintID : saveTargetID"
+            @click="discardChanges">{{ copy.discard }}</el-button>
         </div>
       </template>
       <section v-if="batchResults.length" class="space-y-2" aria-live="polite">

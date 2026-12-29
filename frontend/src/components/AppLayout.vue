@@ -19,6 +19,7 @@ const mobileNavOpen = ref(false)
 // A directly opened representative page can receive its options before the
 // profile. Only the original actor can use this page's navigation facts.
 const actorId = ref<number>()
+let representativeActor: (() => boolean) | undefined
 if (props.representativeRelayNavigation) {
   const auth = useAuthStore()
   const ownsPage = usePageOwner()
@@ -26,6 +27,7 @@ if (props.representativeRelayNavigation) {
     if (id !== undefined && actorId.value === undefined && ownsPage()) actorId.value = id
   }, { immediate: true, flush: 'sync' })
   const currentActor = () => actorId.value !== undefined && auth.user?.id === actorId.value && ownsPage()
+  representativeActor = currentActor
   watch(mobileNavOpen, open => {
     if (open && !auth.isAdmin && currentActor()) emit('recheckRepresentativeGroups', currentActor)
   })
@@ -73,7 +75,7 @@ watch(desktopLayout, (isDesktop) => {
 
       <main class="min-h-screen min-w-0 flex-1 overflow-auto p-4 sm:p-6 lg:p-8 md:h-screen md:min-h-0">
         <ImpersonationBanner />
-        <slot />
+        <slot :representative-actor="representativeActor" />
       </main>
 
       <el-drawer
