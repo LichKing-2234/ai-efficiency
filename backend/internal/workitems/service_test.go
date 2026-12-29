@@ -138,7 +138,7 @@ func TestCountsKeepLocalWorkItemsWhenAIAccessLookupFails(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Counts() error = %v, want local counts to remain available", err)
 	}
-	if counts.QuotaResetApprovalCount != 1 || counts.AIAccessSetupCount != 0 || counts.TotalCount != 1 {
+	if counts.QuotaResetApprovalCount != 1 || counts.AIAccessSetupCount != 0 || counts.TotalCount != 1 || !counts.AIAccessUnavailable {
 		t.Fatalf("counts = %+v, want local approval count with unknown AI access omitted", counts)
 	}
 }
@@ -272,7 +272,7 @@ func TestCountsCacheServiceDoesNotCacheSwallowedRelayFailure(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Counts() call %d error = %v", i+1, err)
 		}
-		if counts == nil || counts.QuotaResetApprovalCount != 1 || counts.AIAccessSetupCount != 0 || counts.TotalCount != 1 {
+		if counts == nil || counts.QuotaResetApprovalCount != 1 || counts.AIAccessSetupCount != 0 || counts.TotalCount != 1 || !counts.AIAccessUnavailable {
 			t.Fatalf("Counts() call %d = %+v, want current local counts", i+1, counts)
 		}
 	}
@@ -388,4 +388,48 @@ func createWorkItemsQuotaRequest(t *testing.T, ctx context.Context, client *ent.
 
 func intPtr(value int) *int {
 	return &value
+}
+
+func TestBadgeCountsAvailableWhileAccessBlocked(t *testing.T) {
+	ctx := t.Context()
+	client := testdb.Open(t)
+	user := createWorkItemsUser(t, ctx, client, "alice", "alice@example.com", intPtr(1001), "user")
+	requester := createWorkItemsUser(t, ctx, client, "bob", "bob@example.org", intPtr(1002), "user")
+	createWorkItemsQuotaRequest(t, ctx, client, requester.ID, 1002, 1, "42", quotaresetrequest.StatusPending, []int{user.ID})
+	lister := &countingProviderLister{started: make(chan struct{}), release: make(chan struct{})}
+	revs := &fakeRevisionReader{revision: "11111111-1111-4111-8111-111111111111"}
+	s := NewService(client, nil, lister).WithCountsCache(testCountsCache(t, newFakeCountsStore(), revs, "test", nil))
+	wait, stop := context.WithTimeout(ctx, 3*time.Second)
+	defer stop()
+	done := make(chan *CountsResponse, 1)
+	go func() { v, _ := s.Counts(wait, user.ID, false); done <- v }()
+	select {
+	case <-lister.started:
+	case <-wait.Done():
+		t.Fatal("access never started")
+	}
+	fast, err := s.BadgeCounts(wait, user.ID, false)
+	close(lister.release)
+	if err != nil || !fast.AIAccessPending || fast.TotalCount != 1 || fast.QuotaResetApprovalCount != 1 {
+		t.Fatalf("pending badge lost local approvals: %+v, %v", fast, err)
+	}
+	if full := <-done; full == nil || full.TotalCount != 2 || full.AIAccessPending {
+		t.Fatalf("bad completed counts: %+v", full)
+	}
+	for _, tc := range []struct {
+		actor          int
+		admin, pending bool
+	}{{user.ID, false, false}, {requester.ID, false, true}, {user.ID, true, true}} {
+		v, err := s.BadgeCounts(ctx, tc.actor, tc.admin)
+		if err != nil || v.AIAccessPending != tc.pending || (!tc.pending && v.TotalCount != 2) {
+			t.Fatalf("wrong cached badge %+v: %+v, %v", tc, v, err)
+		}
+	}
+	revs.set("22222222-2222-4222-8222-222222222222")
+	if v, err := s.BadgeCounts(ctx, user.ID, false); err != nil || !v.AIAccessPending {
+		t.Fatalf("badge reused old revision: %+v, %v", v, err)
+	}
+	if got := lister.calls.Load(); got != 1 {
+		t.Fatalf("badge triggered remote calls: %d", got)
+	}
 }

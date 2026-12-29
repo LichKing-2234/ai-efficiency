@@ -4,13 +4,20 @@ import { useI18n } from '@/i18n'
 import { concurrencyLabel } from '@/utils/concurrencyLabel'
 import type { UserUsageGroupPoolUsageItem } from '@/types'
 
+const emit = defineEmits<{ open: [] }>()
 defineProps<{
+  details?: 'idle' | 'loading' | 'error'
   item: UserUsageGroupPoolUsageItem
 }>()
 
 const { t } = useI18n()
 const now = ref(Date.now())
 const detailsVisible = ref(false)
+
+function showDetails() {
+  detailsVisible.value = true
+  emit('open')
+}
 let resetTimer: ReturnType<typeof setInterval> | null = null
 
 function resetDateLabel(value?: string | null) {
@@ -80,11 +87,11 @@ onBeforeUnmount(() => {
       :aria-label="`${t('usageDashboard.poolUsageBadge')} ${item.average_weekly_utilization.toFixed(1)}%, ${t('usageDashboard.poolUsageTitle')}`"
       :aria-expanded="detailsVisible"
       :aria-controls="`usage-pool-details-${item.group_id}`"
-      @mouseenter="detailsVisible = true"
+      @mouseenter="showDetails"
       @mouseleave="detailsVisible = false"
-      @focus="detailsVisible = true"
+      @focus="showDetails"
       @blur="detailsVisible = false"
-      @click="detailsVisible = true"
+      @click="showDetails"
       @keydown.esc="detailsVisible = false"
     >
       <span class="font-medium">{{ t('usageDashboard.poolUsageBadge') }}</span>
@@ -113,6 +120,8 @@ onBeforeUnmount(() => {
       <p v-if="item.as_of" class="mt-1 opacity-60">
         {{ t('usageDashboard.poolUsageAsOf', { value: resetDateLabel(item.as_of) }) }}
       </p>
+      <p v-if="details === 'loading'" class="mt-2" role="status">{{ t('usageDashboard.poolDetailsLoading') }}</p>
+      <p v-else-if="details === 'error'" class="mt-2" role="status">{{ t('usageDashboard.poolDetailsFailed') }}</p>
       <div v-if="item.accounts?.length" class="mt-2">
         <p class="opacity-75">{{ t('usageDashboard.poolUsageAccounts') }}</p>
         <ul class="mt-1">

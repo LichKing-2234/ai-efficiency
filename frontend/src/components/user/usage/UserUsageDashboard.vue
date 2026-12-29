@@ -50,6 +50,9 @@
         <UsageGroupQuotaSection
           :quotas="currentGroupQuotas"
           :pool-loading="poolLoading"
+          :pool-stale="poolStale"
+          :pool-details="poolDetails"
+          @open-pool-details="openPoolDetails"
           :pool-usage="props.memberRoute ? null : personalPoolUsage"
           :loading="quotaLoading && !currentGroupQuotas"
           :range-label="selectedRangeLabel"
@@ -184,9 +187,10 @@
 
 <script setup lang="ts">
 import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, ref } from 'vue'
+import { usePersonalPool } from '@/composables/usePersonalPool'
 import { usePageOwner } from '@/composables/usePageSession'
 import { useRoute } from 'vue-router'
-import { getUserKiroUsage, getUserUsageDashboard, getUserUsageStats, getUserUsageGroupPoolUsage, getUserUsageGroupQuotas } from '@/api/userUsage'
+import { getUserKiroUsage, getUserUsageDashboard, getUserUsageStats, getUserUsageGroupQuotas } from '@/api/userUsage'
 import UsageReadStatus from '@/components/usage/UsageReadStatus.vue'
 import { usageReadMessages } from '@/locales/usageRead'
 import { createFeatureTranslator } from '@/utils/featureI18n'
@@ -207,7 +211,6 @@ import type {
   UserUsageHistorySnapshot,
   PreviousUsageAverage,
   UsageStatsScope,
-  UserUsageGroupPoolUsageState,
   UserUsageGroupQuotaState,
   UserUsageKiroDay,
   UserUsageKiroModel,
@@ -237,7 +240,6 @@ const rangeSelection = ref<UsageRangeSelection>(initialSelection)
 const snapshotSelection = ref<UsageRangeSelection>(initialSelection)
 const snapshot = ref<UserUsageDashboardSnapshot | null>(props.initialSnapshot)
 const personalQuotas = ref<UserUsageGroupQuotaState | null>(props.initialSnapshot?.group_quotas ?? null)
-const personalPoolUsage = ref<UserUsageGroupPoolUsageState | null>(null)
 const kiroUsage = ref<UserUsageKiroSnapshot | null>(null)
 const kiroLoading = ref(false)
 const memberCredits = ref<number | null>(null)
@@ -267,7 +269,7 @@ const statsOptions = computed(() => [
   { label: t('usageDashboard.allStats'), value: 'all' },
 ])
 const usageStats = ref<UserUsageDashboardStats | UserRecentStats | UserUsageHistorySnapshot | null>(null)
-const poolLoading = ref(false)
+const { personalPoolUsage, poolLoading, poolStale, poolDetails, loadPool, openPoolDetails, clearPool } = usePersonalPool(pageCurrent, handleDeniedRead)
 const statsError = ref('')
 const statsLoading = ref(false)
 const statsPending = ref(false)
@@ -281,7 +283,6 @@ const showRangePlaceholders = computed(() => usageLoading.value && !snapshot.val
 const showSnapshotLoading = computed(() => usageLoading.value && (props.memberRoute || !snapshot.value))
 let snapshotTimezone = Intl.DateTimeFormat().resolvedOptions().timeZone
 let quotaController: AbortController | null = null
-let poolController: AbortController | null = null
 let kiroController: AbortController | null = null
 
 const currentSnapshot = computed(() => snapshot.value)
@@ -384,17 +385,16 @@ function clearPersonalReads() {
   stopStatsClock()
   abortRangeRequests()
   statsController?.abort()
-  poolController?.abort()
-  statsController = poolController = null
+  clearPool()
+  statsController = null
   statsPending.value = false
   previousAverage.value = undefined
   hasLoadedUsage.value = false
   statsScope.value = 'recent'
   usageStats.value = null
   personalQuotas.value = null
-  personalPoolUsage.value = null
   kiroUsage.value = null
-  usageLoading.value = quotaLoading.value = kiroLoading.value = poolLoading.value = statsLoading.value = false
+  usageLoading.value = quotaLoading.value = kiroLoading.value = statsLoading.value = false
   statsError.value = ''
   statsAsOf.value = null
   statsStale.value = false
@@ -577,26 +577,6 @@ async function loadStats(params: UserUsageDashboardParams, mode: 'read' | 'manua
   }
 }
 
-async function loadPool(params: UserUsageDashboardParams) {
-  if (poolController) return
-  const controller = new AbortController()
-  poolController = controller
-  poolLoading.value = true
-  personalPoolUsage.value = null
-  try {
-    const { data } = (await getUserUsageGroupPoolUsage(params, controller.signal)).data
-    if (!controller.signal.aborted) personalPoolUsage.value = data?.group_pool_usage ?? null
-  } catch (error) {
-    // A missing response is distinct from a successful idle pool.
-    if (!controller.signal.aborted && !handleDeniedRead(error)) personalPoolUsage.value = null
-  } finally {
-    if (poolController === controller) {
-      poolController = null
-      poolLoading.value = false
-    }
-  }
-}
-
 function refreshSnapshot() {
   if (props.memberRoute || usageLoading.value || accessDenied.value) return
   const selection = rangeSelection.value
@@ -706,6 +686,5 @@ onBeforeUnmount(() => {
   requestGeneration++
   abortRangeRequests()
   statsController?.abort()
-  poolController?.abort()
 })
 </script>

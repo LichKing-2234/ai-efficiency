@@ -425,3 +425,56 @@ describe('work items store', () => {
     expect(store.error).toBe('')
   })
 })
+
+describe('progressive work item badge', () => {
+  beforeEach(() => {
+    localStorage.clear()
+    setActivePinia(createPinia())
+    vi.resetAllMocks()
+  })
+
+  it('shows confirmed approvals while access is pending, then replaces the snapshot once', async () => {
+    const api = await import('@/api/workItems') as any
+    const access = deferred<any>()
+    const pending = countsResponse(2)
+    Object.assign(pending.data.data, { ai_access_pending: true })
+    api.getWorkItemCounts.mockResolvedValueOnce(pending).mockReturnValueOnce(access.promise)
+    const store = useWorkItemsStore()
+    const first = store.loadCounts()
+    await Promise.resolve()
+    expect(store.totalCount).toBe(2)
+    expect(store.loaded).toBe(true)
+    expect(store.loading).toBe(true)
+    expect(api.getWorkItemCounts).toHaveBeenNthCalledWith(1, { deferAccess: true })
+    const also = store.loadCounts()
+    const full = countsResponse(3)
+    Object.assign(full.data.data, { ai_access_setup_count: 1, quota_reset_approval_count: 2 })
+    access.resolve(full)
+    await Promise.all([first, also])
+    expect(store.totalCount).toBe(3)
+    await store.loadCounts()
+    expect(api.getWorkItemCounts).toHaveBeenCalledTimes(2)
+  })
+
+  it('never marks unavailable access fresh or lets a late full response cross sessions', async () => {
+    const api = await import('@/api/workItems') as any
+    const degraded = countsResponse(1)
+    Object.assign(degraded.data.data, { ai_access_unavailable: true })
+    const pending = countsResponse(2)
+    Object.assign(pending.data.data, { ai_access_pending: true })
+    const late = deferred<any>()
+    api.getWorkItemCounts.mockResolvedValueOnce(degraded).mockResolvedValueOnce(pending).mockReturnValueOnce(late.promise)
+    const store = useWorkItemsStore()
+    await store.loadCounts()
+    expect(store.totalCount).toBe(1)
+    expect(store.error).toBe('access')
+    const retry = store.loadCounts()
+    await Promise.resolve()
+    expect(store.totalCount).toBe(2)
+    store.resetCounts()
+    late.resolve(countsResponse(9))
+    await retry
+    expect(store.totalCount).toBe(0)
+    expect(store.loaded).toBe(false)
+  })
+})

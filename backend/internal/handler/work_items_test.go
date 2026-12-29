@@ -36,6 +36,10 @@ func (f *fakeWorkItemsCounter) Counts(_ context.Context, userID int, admin bool)
 	}, nil
 }
 
+func (f *fakeWorkItemsCounter) BadgeCounts(_ context.Context, userID int, admin bool) (*workitems.CountsResponse, error) {
+	f.userID, f.admin = userID, admin
+	return &workitems.CountsResponse{AIAccessPending: true}, nil
+}
 func TestWorkItemsCountsPassesActorAndAdminFlag(t *testing.T) {
 	client := testdb.Open(t)
 	authSvc := auth.NewService(client, "test-jwt-secret-32-bytes-long!!!", 7200, 604800, zap.NewNop())
@@ -70,6 +74,16 @@ func TestWorkItemsCountsPassesActorAndAdminFlag(t *testing.T) {
 	if !strings.Contains(rec.Body.String(), `"total_count":8`) {
 		t.Fatalf("body = %s, want total_count 8", rec.Body.String())
 	}
+	for param, status := range map[string]int{"true": 200, "invalid": 400} {
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/work-items/counts?defer_ai_access="+param, nil)
+		req.Header.Set("Authorization", "Bearer "+pair.AccessToken)
+		rec := httptest.NewRecorder()
+		counter.userID = 0
+		router.ServeHTTP(rec, req)
+		if rec.Code != status || (status == 200 && (counter.userID != admin.ID || !counter.admin || !strings.Contains(rec.Body.String(), `"ai_access_pending":true`))) {
+			t.Fatalf("deferred mode %s: status=%d", param, rec.Code)
+		}
+	}
 }
 
 type failingWorkItemsCounter struct {
@@ -80,6 +94,9 @@ func (f failingWorkItemsCounter) Counts(context.Context, int, bool) (*workitems.
 	return nil, f.err
 }
 
+func (f failingWorkItemsCounter) BadgeCounts(context.Context, int, bool) (*workitems.CountsResponse, error) {
+	return nil, f.err
+}
 func TestWorkItemsCountsReadCancellation(t *testing.T) {
 	for _, tc := range []struct {
 		name     string

@@ -359,48 +359,12 @@ func (s *Service) GroupPoolUsage(ctx context.Context, request Request) (*GroupPo
 	if !ok {
 		return unavailablePoolUsageResponse(), nil
 	}
-	loadPool := func(loadCtx context.Context) (relay.UserUsageGroupPoolUsageState, error) {
-		groups, err := subject.provider.ListAllowedGroupsForUser(loadCtx, subject.relayUserID)
-		if err != nil {
-			return relay.UserUsageGroupPoolUsageState{}, err
+	if request.PoolView == PoolSnapshot {
+		if snapshot := s.cachedPool(ctx, subject); snapshot != nil {
+			return snapshot, nil
 		}
-		groupIDs := make([]int64, 0, len(groups))
-		for _, group := range groups {
-			if group.ID > 0 {
-				groupIDs = append(groupIDs, group.ID)
-			}
-		}
-		return reader.ReadGroupOAuthPoolUsage(loadCtx, groupIDs)
 	}
-	if s.poolCache != nil {
-		result, cacheErr := s.poolCache.GetOrLoad(ctx, poolDimensions(subject), loadPool)
-		if cacheErr != nil {
-			return unavailablePoolUsageResponse(), nil
-		}
-		s.enrichPool(ctx, subject, &result.Value)
-		asOf := result.AsOf
-		return &GroupPoolUsageResponse{
-			PoolUsage: result.Value,
-			PoolUsageFreshness: PoolUsageFreshness{
-				AsOf:         &asOf,
-				CacheStatus:  result.CacheStatus,
-				SourceStatus: "ok",
-			},
-		}, nil
-	}
-	pool, err := loadPool(ctx)
-	if err != nil {
-		return unavailablePoolUsageResponse(), nil
-	}
-	s.enrichPool(ctx, subject, &pool)
-	return &GroupPoolUsageResponse{
-		PoolUsage: pool,
-		PoolUsageFreshness: PoolUsageFreshness{
-			AsOf:         latestPoolAsOf(pool),
-			CacheStatus:  "uncached",
-			SourceStatus: "ok",
-		},
-	}, nil
+	return s.loadPoolView(ctx, subject, reader, request.PoolView), nil
 }
 
 func unavailablePoolUsageResponse() *GroupPoolUsageResponse {

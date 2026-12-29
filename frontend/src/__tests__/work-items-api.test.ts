@@ -14,5 +14,7 @@ describe('work items api', () => {
     api.getWorkItemCounts()
 
     expect(client.get).toHaveBeenCalledWith('/work-items/counts')
+    api.getWorkItemCounts({ deferAccess: true })
+    expect(client.get).toHaveBeenLastCalledWith('/work-items/counts', { params: { defer_ai_access: true } })
   })
 })

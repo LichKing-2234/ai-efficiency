@@ -18,8 +18,9 @@ read-only prewarm lookup, and exact fallback. They do not schedule prewarm
 source work or publish generations.
 
 One optional worker process owns scheduled provider-wide source reads and Redis
-generation publication. It runs from the same image and platform release as the
-backend, but as a separate Helm Deployment. Enabling the worker creates exactly
+generation publication. It runs the worker binary from a platform image in a separate Helm
+Deployment. Helm may pin the worker and server to different platform releases
+that share the schema-v3 contract. Enabling the worker creates exactly
 one replica with `Recreate` strategy and dedicated resources. It has no Service,
 Ingress, or persistent volume, and backend scaling does not change its replica
 count or source-call rate.
@@ -70,6 +71,24 @@ projection may still publish independently.
 The worker keeps no local checkpoint. Restart planning is reconstructed from
 the database clock, current provider configuration, authoritative source facts,
 and Redis manifests.
+
+### Long history reads
+
+The worker reads `history_29d` in consecutive windows of up to seven local
+calendar days. A boundary must pass `SplitSafe`. A shorter window avoids
+cutting after a daylight-saving day with a different duration. Each timezone
+reads its windows sequentially through the same two-slot limiter. Within the
+80-second history budget, at most one timed-out window gets a single retry
+if the parent is still active. Cancellation, credentials, validation errors
+and other failures return to normal next-cycle planning.
+
+Every response must match the requested coverage, completeness and source
+ordering. Limits apply to each part and to the total raw bytes, raw points and
+distinct users. Adjacent disjoint windows can contribute to the same source
+date. Checked addition combines those contributions and a missing token count
+stays unknown. The worker publishes only a validated, complete 29-day value.
+No intermediate window enters Redis. Source metrics count logical segments,
+while dependency metrics include every upstream request.
 
 ## Schema-V3 Publication
 
