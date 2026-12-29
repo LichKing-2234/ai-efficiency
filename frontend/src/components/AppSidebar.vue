@@ -22,6 +22,7 @@ import {
 
 const props = defineProps<{
   mobile?: boolean
+  representativeRelayNavigation?: { actorId?: number; has_groups: boolean }
 }>()
 
 const emit = defineEmits<{
@@ -45,17 +46,22 @@ const workItemsLinkClass = computed(() => [
   router.currentRoute.value.path.startsWith('/work-items') ? activeNavigationClass.value : '',
 ])
 
-const hasRelayGroups = ref(false)
+const discoveredGroups = ref(false)
 const ownsPage = usePageOwner()
+const hasRelayGroups = computed(() => {
+  if (!auth.user || auth.isAdmin || !ownsPage()) return false
+  const navigation = props.representativeRelayNavigation
+  return navigation ? navigation.actorId === auth.user.id && navigation.has_groups : discoveredGroups.value
+})
 
 watch(() => auth.user, async (user, _previous, onCleanup) => {
   let current = true
   onCleanup(() => { current = false })
-  hasRelayGroups.value = false
-  if (!user || user.role === 'admin' || !ownsPage()) return
+  discoveredGroups.value = false
+  if (props.representativeRelayNavigation || !user || user.role === 'admin' || !ownsPage()) return
   try {
-    const groups = await listRepresentativeRelayGroups()
-    if (current && ownsPage()) hasRelayGroups.value = groups.length > 0
+    const groups = await listRepresentativeRelayGroups(() => current && ownsPage())
+    if (current && ownsPage()) discoveredGroups.value = groups.length > 0
   } catch {
     // The link is only shown when the current scope can be confirmed.
   }

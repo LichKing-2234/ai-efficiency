@@ -221,8 +221,8 @@ async function resetApiMocks() {
   quotaResetApi.getQuotaResetApproverConfigs.mockReset().mockResolvedValue({ data: { data: { items: [] } } })
   quotaResetApi.listQuotaResetApproverCandidates.mockReset().mockResolvedValue({ data: { data: { items: [], unmatched_representatives: [] } } })
   quotaResetApi.saveQuotaResetApproverConfigs.mockReset().mockResolvedValue({ data: { data: { items: [] } } })
-  quotaResetApi.getQuotaResetNotificationSettings.mockReset().mockResolvedValue({ data: { data: { enabled: false, url: '', auth_type: 'none' } } })
-  quotaResetApi.updateQuotaResetNotificationSettings.mockReset().mockResolvedValue({ data: { data: { enabled: false, url: '', auth_type: 'none' } } })
+  quotaResetApi.getQuotaResetNotificationSettings.mockReset().mockResolvedValue({ data: { data: { enabled: false, channel: 'generic_webhook', url: '', auth_type: 'none' } } })
+  quotaResetApi.updateQuotaResetNotificationSettings.mockReset().mockResolvedValue({ data: { data: { enabled: false, channel: 'generic_webhook', url: '', auth_type: 'none' } } })
   quotaResetApi.testQuotaResetNotificationSettings.mockReset().mockResolvedValue({ data: { data: { message: 'ok' } } })
 
   const authApi = await import('@/api/auth') as any
@@ -541,6 +541,547 @@ describe('SettingsView', () => {
 
     await openSettingsSection(wrapper, 'organization-login')
     expect(listCredentials).toHaveBeenCalledTimes(1)
+  })
+
+  describe('credential references across settings sections', () => {
+    const platform = {
+      id: 7, name: 'Code Alpha', type: 'github', base_url: 'https://api.example.com', api_credential_id: 12,
+      status: 'active', created_at: '2026-01-01T00:00:00Z',
+    }
+    const credential = (count: number) => ({
+      id: 12, name: 'Test credential', kind: 'secret_text', usage_count: count, summary: {},
+    })
+    const counts = (count: number) => ({ data: { data: [credential(count)] } }) as any
+    const advanced = '#settings-panel-advanced-credentials'
+
+    it('refreshes counts after creation only when shown, while credential selectors reuse their options', async () => {
+      const { listCredentials } = await import('@/api/credential')
+      const { createProvider } = await import('@/api/scmProvider')
+      const media = installMatchMedia(true)
+      const wrapper = await mountSettings({ credentials: [credential(0)] }, '/settings?section=code-platforms')
+      await wrapper.get('[data-testid="settings-empty-add-platform"]').trigger('click')
+      await flushPromises()
+      await wrapper.get('input[name="provider-name"]').setValue('Code Alpha')
+      await wrapper.findAll('button').find(button => button.text() === 'Create')!.trigger('click')
+      await flushPromises()
+      expect(createProvider).toHaveBeenCalledWith(expect.objectContaining({ api_credential_id: 12 }))
+      vi.mocked(listCredentials).mockResolvedValue(counts(1))
+      await openSettingsSection(wrapper, 'organization-login')
+      expect(listCredentials).toHaveBeenCalledTimes(1)
+      await openSettingsSection(wrapper, 'advanced-credentials')
+      expect(listCredentials).toHaveBeenCalledTimes(2)
+      expect(wrapper.get(advanced).findAll('tbody td').map(cell => cell.text())).toContain('1')
+      media.change(false)
+      await wrapper.vm.$nextTick()
+      expect(wrapper.get(advanced + ' article .el-tag').text()).toBe('1')
+    })
+
+    it.each(['api', 'ssh', 'name'])('refreshes only after a reference changes on a platform edit (%s)', async change => {
+      const { listCredentials } = await import('@/api/credential')
+      const { updateProvider } = await import('@/api/scmProvider')
+      const wrapper = await mountSettings({
+        providers: [platform],
+        credentials: [
+          credential(1),
+          { ...credential(0), id: 13, name: 'Replacement' },
+          { ...credential(0), id: 14, name: 'Clone', kind: 'ssh_username_with_private_key' },
+        ],
+      }, '/settings?section=code-platforms')
+      await wrapper.get('[data-testid="provider-edit-7"]').trigger('click')
+      await flushPromises()
+      await wrapper.get('input[name="provider-name"]').setValue('Renamed')
+      if (change === 'api') await selectElementPlusOption(wrapper, 'provider-api-credential', 'Replacement (Secret text)')
+      if (change === 'ssh') {
+        await selectElementPlusOption(wrapper, 'provider-clone-protocol', 'ssh')
+        await selectElementPlusOption(wrapper, 'provider-clone-credential', 'Clone')
+      }
+      await wrapper.findAll('button').find(button => button.text() === 'Update')!.trigger('click')
+      await flushPromises()
+      expect(updateProvider).toHaveBeenCalledWith(7, expect.objectContaining({
+        api_credential_id: change === 'api' ? 13 : 12, clone_credential_id: change === 'ssh' ? 14 : null,
+      }))
+      expect(listCredentials).toHaveBeenCalledTimes(1)
+      await openSettingsSection(wrapper, 'advanced-credentials')
+      expect(listCredentials).toHaveBeenCalledTimes(change === 'name' ? 1 : 2)
+    })
+
+    it('refreshes the visible list after a late delete and retries only the failed count read', async () => {
+      const { listCredentials } = await import('@/api/credential')
+      const { deleteProvider } = await import('@/api/scmProvider')
+      const removal = deferred<any>()
+      vi.mocked(deleteProvider).mockReturnValueOnce(removal.promise)
+      const wrapper = await mountSettings({ providers: [platform], credentials: [credential(1)] }, '/settings?section=code-platforms')
+      await wrapper.get('[data-testid="provider-delete-7"]').trigger('click')
+      await flushPromises()
+      await wrapper.get('[data-testid="provider-confirm-delete-7"]').trigger('click')
+      await openSettingsSection(wrapper, 'advanced-credentials')
+      expect(listCredentials).toHaveBeenCalledTimes(1)
+      vi.mocked(listCredentials).mockRejectedValueOnce(new Error('temporary')).mockResolvedValue(counts(0))
+      removal.resolve({ data: { data: null } })
+      await flushPromises()
+      expect(listCredentials).toHaveBeenCalledTimes(2)
+      await wrapper.get(advanced + ' .el-alert--error button').trigger('click')
+      await flushPromises()
+      expect(listCredentials).toHaveBeenCalledTimes(3)
+      expect(wrapper.get(advanced).findAll('tbody td').map(cell => cell.text())).toContain('0')
+      expect(deleteProvider).toHaveBeenCalledTimes(1)
+    })
+
+    it.each(['changed', 'unchanged', 'failed', 'session changed'])('handles a webhook credential save (%s)', async outcome => {
+      const { listCredentials } = await import('@/api/credential')
+      const { getQuotaResetNotificationSettings, updateQuotaResetNotificationSettings } = await import('@/api/quotaReset')
+      const saved = { enabled: true, channel: 'generic_webhook', url: 'https://hooks.example.com/a', auth_type: 'bearer_token', credential_id: 12 }
+      vi.mocked(getQuotaResetNotificationSettings).mockResolvedValueOnce({ data: { data: saved } } as any)
+      const saving = deferred<any>()
+      vi.mocked(updateQuotaResetNotificationSettings).mockReturnValueOnce(saving.promise)
+      const wrapper = await mountSettings({ credentials: [credential(1)] }, '/settings?section=organization-login')
+      if (outcome !== 'unchanged') await selectElementPlusOption(wrapper, 'quota-reset-webhook-auth-type', 'None')
+      await wrapper.get('[data-testid="quota-reset-save-notification"]').trigger('click')
+      expect(updateQuotaResetNotificationSettings).toHaveBeenCalledWith(expect.objectContaining({
+        credential_id: outcome === 'unchanged' ? 12 : null,
+      }))
+      await openSettingsSection(wrapper, 'advanced-credentials')
+      expect(listCredentials).toHaveBeenCalledTimes(1)
+      vi.mocked(listCredentials).mockResolvedValue(counts(0))
+      if (outcome === 'session changed') localStorage.setItem('token', 'test-other-session')
+      if (outcome === 'failed') saving.reject(new Error('failed'))
+      else saving.resolve({ data: { data: vi.mocked(updateQuotaResetNotificationSettings).mock.calls[0][0] } })
+      await flushPromises()
+      expect(listCredentials).toHaveBeenCalledTimes(outcome === 'changed' ? 2 : 1)
+      expect(wrapper.get(advanced).findAll('tbody td').map(cell => cell.text())).toContain(outcome === 'changed' ? '0' : '1')
+    })
+  })
+
+  it.each(['leave', 'return', 'replace while loading', 'replace while polling'])(
+    'only the current organization section follows a shared directory read (%s)', async mode => {
+      const { listDirectorySources, listDirectoryRuns, getDirectoryRun, startDirectoryRun } = await import('@/api/directory')
+      const client = (await import('@/api/client')).default
+      const sources = deferred<any>()
+      const active = { id: 9, source_id: 7, mode: 'apply', trigger: 'manual', status: 'running', phase: 'applying' }
+      const completed = { ...active, status: 'completed', phase: 'completed' }
+      vi.mocked(listDirectorySources).mockReturnValueOnce(sources.promise)
+      vi.mocked(listDirectoryRuns).mockImplementation(async () => {
+        const finished = vi.mocked(getDirectoryRun).mock.calls.length > 0
+        return { data: { data: {
+          items: [finished ? completed : active], page: 0, page_size: 20, total: 1,
+          latest_active_run: finished ? null : active,
+        } } } as any
+      })
+      vi.mocked(getDirectoryRun).mockResolvedValue({ data: { data: completed } } as any)
+      const wrapper = await mountSettings(undefined, '/settings?section=organization-login')
+      if (mode === 'leave' || mode === 'return') {
+        await openSettingsSection(wrapper, 'code-platforms')
+        expect(wrapper.find('[data-testid="directory-run-history"]').exists()).toBe(false)
+      }
+      if (mode === 'return') await openSettingsSection(wrapper, 'organization-login')
+      const counts = () => vi.mocked(client.get).mock.calls.filter(([path]) => path === '/work-items/counts').length
+      const initialCounts = counts()
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+      try {
+        if (mode === 'replace while loading') localStorage.setItem('token', 'test-next-session')
+        sources.resolve({ data: { data: { items: [{
+          id: 7, name: 'Directory Alpha', scope: 'full_company', enabled: true, dsl: 'version: 1',
+          schedule_enabled: false, schedule_interval: 'daily', schedule_timezone: 'UTC',
+        }] } } })
+        await flushPromises()
+        if (mode === 'replace while polling') localStorage.setItem('token', 'test-next-session')
+        await vi.advanceTimersByTimeAsync(3000)
+        await flushPromises()
+
+        const followed = mode === 'return'
+        expect(listDirectorySources).toHaveBeenCalledTimes(1)
+        expect(listDirectoryRuns).toHaveBeenCalledTimes(followed ? 2 : mode === 'replace while polling' ? 1 : 0)
+        expect(getDirectoryRun).toHaveBeenCalledTimes(followed ? 1 : 0)
+        expect(counts() - initialCounts).toBe(followed ? 1 : 0)
+        expect(startDirectoryRun).not.toHaveBeenCalled()
+        if (followed) expect(wrapper.get('[data-testid="directory-run-now"]').attributes('disabled')).toBeUndefined()
+      } finally {
+        wrapper.unmount()
+        vi.useRealTimers()
+      }
+    },
+  )
+
+  it.each(['leave', 'replace'])('retires directory work after a late save on %s', async mode => {
+    const { listDirectorySources, listDirectoryRuns, updateDirectorySource } = await import('@/api/directory')
+    const client = (await import('@/api/client')).default
+    const source = { id: 7, name: 'Directory Alpha', scope: 'full_company', enabled: true, dsl: 'version: 1' }
+    vi.mocked(listDirectorySources).mockResolvedValue({ data: { data: { items: [source] } } } as any)
+    const saved = deferred<any>()
+    vi.mocked(updateDirectorySource).mockReturnValueOnce(saved.promise)
+    const wrapper = await mountSettings(undefined, '/settings?section=organization-login')
+    const counts = () => vi.mocked(client.get).mock.calls.filter(([path]) => path === '/work-items/counts').length
+    const before = counts()
+    await wrapper.get('[data-testid="directory-save"]').trigger('click')
+    if (mode === 'leave') await openSettingsSection(wrapper, 'code-platforms')
+    else localStorage.setItem('token', 'test-next-session')
+    saved.resolve({ data: { data: source } })
+    await flushPromises()
+    expect(updateDirectorySource).toHaveBeenCalledTimes(1)
+    expect(listDirectorySources).toHaveBeenCalledTimes(1)
+    expect(listDirectoryRuns).toHaveBeenCalledTimes(1)
+    expect(counts() - before).toBe(mode === 'leave' ? 1 : 0)
+    if (mode === 'leave') {
+      await openSettingsSection(wrapper, 'organization-login')
+      expect(listDirectorySources).toHaveBeenCalledTimes(2)
+      expect(listDirectoryRuns).toHaveBeenCalledTimes(2)
+    }
+  })
+
+  describe('directory save completed after returning to settings', () => {
+    const organization = 'organization-login'
+    const sources = (name: string, dsl = 'version: 1') => ({ data: { data: { items: [{
+      id: 41, name, description: 'Test directory', scope: 'full_company', enabled: true, dsl,
+      schedule_enabled: false, schedule_interval: 'daily', schedule_timezone: 'UTC',
+    }] } } }) as any
+
+    async function setup() {
+      const api = await import('@/api/directory')
+      const list = vi.mocked(api.listDirectorySources).mockResolvedValue(sources('Directory Alpha'))
+      const update = vi.mocked(api.updateDirectorySource)
+      const wrapper = await mountSettings(undefined, '/settings?section=' + organization)
+      const input = () => wrapper.get<HTMLInputElement>('input[data-testid="directory-source-name"]')
+      const save = () => wrapper.get<HTMLButtonElement>('[data-testid="directory-save"]')
+      const leave = () => openSettingsSection(wrapper, 'code-platforms')
+      const enter = () => openSettingsSection(wrapper, organization)
+      async function submitAndReturn(name: string) {
+        const receipt = deferred<any>()
+        update.mockReturnValueOnce(receipt.promise)
+        await input().setValue(name)
+        await save().trigger('click')
+        await leave()
+        await enter()
+        return receipt
+      }
+      return { wrapper, input, save, list, update, leave, enter, submitAndReturn, history: api.listDirectoryRuns }
+    }
+
+    it.each(['clean', 'edited', 'editing during read'])('syncs the saved source and preserves the current draft (%s)', async mode => {
+      const { wrapper, input, save, list, update, history, submitAndReturn } = await setup()
+      const receipt = await submitAndReturn('Directory Beta')
+      expect(input().element.value).toBe('Directory Alpha')
+      const read = deferred<any>()
+      list.mockReturnValueOnce(read.promise)
+      if (mode === 'edited') await input().setValue('Directory Gamma')
+      receipt.resolve(sources('Directory Beta'))
+      await flushPromises()
+      expect(list).toHaveBeenCalledTimes(2)
+      expect(save().element.disabled).toBe(true)
+      if (mode === 'editing during read') await input().setValue('Directory Gamma')
+      read.resolve(sources('Directory Beta', 'version: 2'))
+      await flushPromises()
+      expect(wrapper.text()).toContain('Directory Beta')
+      expect(input().element.value).toBe(mode === 'clean' ? 'Directory Beta' : 'Directory Gamma')
+      expect(save().element.disabled).toBe(false)
+      expect(history).toHaveBeenCalledTimes(2)
+      expect(update).toHaveBeenCalledTimes(1)
+      await save().trigger('click')
+      await flushPromises()
+      expect(update).toHaveBeenLastCalledWith(41, expect.objectContaining({
+        name: mode === 'clean' ? 'Directory Beta' : 'Directory Gamma', dsl: 'version: 2',
+      }))
+    })
+
+    it('keeps the draft on read failure and retries only the source read', async () => {
+      const { wrapper, input, save, list, update, submitAndReturn } = await setup()
+      const receipt = await submitAndReturn('Directory Beta')
+      await input().setValue('Directory Gamma')
+      list.mockRejectedValueOnce(new Error('source refresh failed')).mockResolvedValue(sources('Directory Beta'))
+      receipt.resolve(sources('Directory Beta'))
+      await flushPromises()
+      expect(input().element.value).toBe('Directory Gamma')
+      expect(save().element.disabled).toBe(true)
+      expect(wrapper.text()).toContain('source refresh failed')
+      await wrapper.get('[data-testid="directory-sources-retry"]').trigger('click')
+      await flushPromises()
+      expect(save().element.disabled).toBe(false)
+      expect(input().element.value).toBe('Directory Gamma')
+      expect(wrapper.text()).toContain('Directory Beta')
+      expect(update).toHaveBeenCalledTimes(1)
+      expect(list).toHaveBeenCalledTimes(3)
+    })
+
+    it.each(['older success', 'older error', 'leave'])('applies only the latest of two saves (%s)', async mode => {
+      const { wrapper, input, list, update, leave, enter, submitAndReturn } = await setup()
+      const first = await submitAndReturn('Directory Beta')
+      const second = await submitAndReturn('Directory Delta')
+      const previous = deferred<any>()
+      list.mockReturnValueOnce(previous.promise).mockResolvedValue(sources('Directory Delta'))
+      first.resolve(sources('Directory Beta'))
+      await flushPromises()
+      expect(list).toHaveBeenCalledTimes(2)
+      if (mode === 'leave') await leave()
+      second.resolve(sources('Directory Delta'))
+      await flushPromises()
+      if (mode === 'older error') previous.reject(new Error('obsolete read'))
+      else previous.resolve(sources('Directory Beta'))
+      await flushPromises()
+      if (mode === 'leave') {
+        expect(list).toHaveBeenCalledTimes(2)
+        await enter()
+      }
+      expect(input().element.value).toBe('Directory Delta')
+      expect(wrapper.text()).not.toContain('obsolete read')
+      expect(update).toHaveBeenCalledTimes(2)
+      expect(list).toHaveBeenCalledTimes(3)
+    })
+
+    it('merges multiple confirmations against the latest server snapshot without promoting a draft', async () => {
+      const { wrapper, input, list, submitAndReturn } = await setup()
+      const first = await submitAndReturn('Directory Beta')
+      const second = await submitAndReturn('Directory Delta')
+      await input().setValue('Directory Gamma')
+      list.mockResolvedValueOnce(sources('Directory Beta')).mockResolvedValueOnce(sources('Directory Delta'))
+      first.resolve(sources('Directory Beta'))
+      await flushPromises()
+      expect(wrapper.text()).toContain('Directory Beta')
+      expect(input().element.value).toBe('Directory Gamma')
+      second.resolve(sources('Directory Delta'))
+      await flushPromises()
+      expect(wrapper.text()).toContain('Directory Delta')
+      expect(input().element.value).toBe('Directory Gamma')
+      expect(list).toHaveBeenCalledTimes(3)
+    })
+
+    it('does not publish a late source recheck after a session replacement', async () => {
+      const { wrapper, input, list, submitAndReturn } = await setup()
+      const receipt = await submitAndReturn('Directory Beta')
+      const read = deferred<any>()
+      list.mockReturnValueOnce(read.promise)
+      receipt.resolve(sources('Directory Beta'))
+      await flushPromises()
+      expect(list).toHaveBeenCalledTimes(2)
+      localStorage.setItem('token', 'test-next-session')
+      read.resolve(sources('Directory Beta'))
+      await flushPromises()
+      expect(wrapper.text()).not.toContain('Directory Beta')
+      expect(input().element.value).not.toBe('Directory Beta')
+    })
+
+    it.each(['replacement', 'failed save'])('keeps a new draft independent of a previous %s', async mode => {
+      const { input, list, update, submitAndReturn } = await setup()
+      const receipt = await submitAndReturn('Directory Beta')
+      await input().setValue('Directory Gamma')
+      if (mode === 'replacement') {
+        localStorage.setItem('token', 'test-next-session')
+        receipt.resolve(sources('Directory Beta'))
+      } else receipt.reject(new Error('save failed'))
+      await flushPromises()
+      expect(input().element.value).toBe('Directory Gamma')
+      expect(update).toHaveBeenCalledTimes(1)
+      expect(list).toHaveBeenCalledTimes(1)
+    })
+  })
+
+  describe('first directory source created during a later visit', () => {
+    const beta = {
+      id: 7, name: 'Directory Beta', description: 'Beta', scope: 'full_company', enabled: false, dsl: 'version: 1',
+      schedule_enabled: false, schedule_interval: 'daily', schedule_timezone: 'UTC',
+    }
+    const other = { ...beta, id: 3, name: 'Directory Other', dsl: 'version: 1\n# other' }
+    const page = (items: typeof beta[]) => ({ data: { data: { items } } }) as any
+
+    async function returnToDraft() {
+      const api = await import('@/api/directory')
+      const list = vi.mocked(api.listDirectorySources).mockResolvedValue(page([]))
+      const create = vi.mocked(api.createDirectorySource)
+      const update = vi.mocked(api.updateDirectorySource)
+      const receipt = deferred<any>()
+      create.mockReturnValueOnce(receipt.promise)
+      const wrapper = await mountSettings(undefined, '/settings?section=organization-login')
+      const input = () => wrapper.get<HTMLInputElement>('input[data-testid="directory-source-name"]')
+      const dsl = () => wrapper.get<HTMLTextAreaElement>('textarea[data-testid="directory-dsl"]')
+      const save = () => wrapper.get<HTMLButtonElement>('[data-testid="directory-save"]')
+      const notice = () => wrapper.find('[data-testid="directory-unlinked-draft"]')
+      const acknowledge = async () => {
+        receipt.resolve({ data: { data: beta } })
+        await flushPromises()
+      }
+      await input().setValue(beta.name)
+      await save().trigger('click')
+      await openSettingsSection(wrapper, 'code-platforms')
+      await openSettingsSection(wrapper, 'organization-login')
+      expect(create).toHaveBeenCalledTimes(1)
+      expect(list).toHaveBeenCalledTimes(1)
+      list.mockResolvedValue(page([other, beta]))
+      return { wrapper, input, dsl, save, notice, acknowledge, create, update, list, receipt, history: api.listDirectoryRuns }
+    }
+
+    it('selects the acknowledged source by ID for an untouched new form', async () => {
+      const { input, save, notice, acknowledge, update, create, history } = await returnToDraft()
+      await acknowledge()
+      expect(input().element.value).toBe(beta.name)
+      expect(notice().exists()).toBe(false)
+      expect(history).toHaveBeenCalledWith(beta.id, { limit: 20, offset: 0 })
+      await save().trigger('click')
+      await flushPromises()
+      expect(create).toHaveBeenCalledTimes(1)
+      expect(update).toHaveBeenCalledWith(beta.id, expect.objectContaining({ name: beta.name }))
+    })
+
+    it.each(['name', 'same name', 'DSL', 'schedule'])('keeps a %s edit unlinked until explicitly reviewed', async field => {
+      const { wrapper, input, dsl, save, notice, acknowledge, create, update, history } = await returnToDraft()
+      if (field === 'name') await input().setValue('Directory Gamma')
+      if (field === 'same name') await input().setValue(beta.name)
+      if (field === 'DSL') await dsl().setValue('version: 1\n# local draft')
+      if (field === 'schedule') await selectElementPlusOption(wrapper, 'directory-schedule-select', 'Weekly')
+      const draft = { name: input().element.value, dsl: dsl().element.value }
+      await acknowledge()
+      expect(input().element.value).toBe(draft.name)
+      expect(dsl().element.value).toBe(draft.dsl)
+      expect(notice().text()).toContain(beta.name)
+      expect(save().element.disabled).toBe(true)
+      await save().trigger('click')
+      expect(create).toHaveBeenCalledTimes(1)
+      expect(update).not.toHaveBeenCalled()
+      expect(history).not.toHaveBeenCalled()
+
+      await wrapper.get('[data-testid="directory-review-draft"]').trigger('click')
+      await flushPromises()
+      expect(notice().exists()).toBe(false)
+      expect(update).not.toHaveBeenCalled()
+      expect(history).toHaveBeenCalledWith(beta.id, { limit: 20, offset: 0 })
+      await save().trigger('click')
+      await flushPromises()
+      expect(create).toHaveBeenCalledTimes(1)
+      expect(update).toHaveBeenCalledTimes(1)
+      expect(update).toHaveBeenCalledWith(beta.id, expect.objectContaining({
+        name: field === 'name' ? draft.name : beta.name,
+        dsl: field === 'DSL' ? draft.dsl : beta.dsl,
+        schedule_interval: field === 'schedule' ? 'weekly' : beta.schedule_interval,
+      }))
+    })
+
+    it('loads the selected source without attaching the draft to it', async () => {
+      const { wrapper, input, dsl, save, notice, acknowledge, update } = await returnToDraft()
+      await input().setValue('Directory Gamma')
+      await acknowledge()
+      expect(save().element.disabled).toBe(true)
+      await wrapper.findAll('button').find(button => button.text().includes(other.name))!.trigger('click')
+      await flushPromises()
+      expect(notice().exists()).toBe(false)
+      expect(input().element.value).toBe(other.name)
+      expect(dsl().element.value).toBe(other.dsl)
+      expect(update).not.toHaveBeenCalled()
+      await save().trigger('click')
+      expect(update).toHaveBeenCalledWith(other.id, expect.objectContaining({ name: other.name }))
+    })
+
+    it('lets the user inspect a source, return to the draft and explicitly create it separately', async () => {
+      const { wrapper, input, save, notice, acknowledge, list, create, update } = await returnToDraft()
+      await input().setValue('Directory Gamma')
+      await acknowledge()
+      await setLocale('zh-CN')
+      await wrapper.vm.$nextTick()
+      expect(notice().text()).toContain('草稿')
+      await wrapper.findAll('button').find(button => button.text().includes(other.name))!.trigger('click')
+      await flushPromises()
+      expect(input().element.value).toBe(other.name)
+      await wrapper.get('[data-testid="directory-return-draft"]').trigger('click')
+      expect(input().element.value).toBe('Directory Gamma')
+      expect(save().element.disabled).toBe(true)
+      await wrapper.get('[data-testid="directory-continue-create"]').trigger('click')
+      expect(create).toHaveBeenCalledTimes(1)
+      expect(update).not.toHaveBeenCalled()
+      expect(save().element.disabled).toBe(false)
+      expect(save().text()).toContain('创建')
+      const gamma = { ...beta, id: 9, name: 'Directory Gamma' }
+      list.mockResolvedValue(page([other, beta, gamma]))
+      create.mockResolvedValueOnce({ data: { data: gamma } } as any)
+      await save().trigger('click')
+      await flushPromises()
+      expect(create).toHaveBeenCalledTimes(2)
+      expect(create).toHaveBeenLastCalledWith(expect.objectContaining({ name: gamma.name }))
+      expect(input().element.value).toBe(gamma.name)
+      expect(update).not.toHaveBeenCalled()
+      await save().trigger('click')
+      expect(update).toHaveBeenCalledWith(gamma.id, expect.objectContaining({ name: gamma.name }))
+    })
+
+    it('keeps new input made while the returned visit rechecks the created source', async () => {
+      const { wrapper, input, save, list, acknowledge, update } = await returnToDraft()
+      const read = deferred<any>()
+      list.mockReturnValueOnce(read.promise)
+      await acknowledge()
+      await input().setValue('Directory Gamma')
+      read.resolve(page([beta]))
+      await flushPromises()
+      expect(input().element.value).toBe('Directory Gamma')
+      expect(save().element.disabled).toBe(true)
+      expect(wrapper.get('[data-testid="directory-review-draft"]').text()).toContain(beta.name)
+      expect(update).not.toHaveBeenCalled()
+    })
+
+    it('retains a draft across a failed recheck and never retries the creation', async () => {
+      const { wrapper, input, list, save, acknowledge, create, update } = await returnToDraft()
+      list.mockRejectedValueOnce(new Error('read failed'))
+      await input().setValue('Directory Gamma')
+      await acknowledge()
+      await wrapper.get('[data-testid="directory-sources-retry"]').trigger('click')
+      await flushPromises()
+      expect(save().element.disabled).toBe(true)
+      expect(input().element.value).toBe('Directory Gamma')
+      expect(create).toHaveBeenCalledTimes(1)
+      expect(update).not.toHaveBeenCalled()
+    })
+
+    it('preserves both fields edited after a failed read and before retry', async () => {
+      const { wrapper, input, list, save, acknowledge, create, update } = await returnToDraft()
+      list.mockRejectedValueOnce(new Error('read failed'))
+      await acknowledge()
+      await input().setValue('Directory Gamma')
+      const dsl = wrapper.get<HTMLTextAreaElement>('textarea[data-testid="directory-dsl"]')
+      await dsl.setValue('version: 1\n# draft after read failure')
+      await wrapper.get('[data-testid="directory-sources-retry"]').trigger('click')
+      await flushPromises()
+      expect(save().element.disabled).toBe(true)
+      expect(input().element.value).toBe('Directory Gamma')
+      expect(dsl.element.value).toBe('version: 1\n# draft after read failure')
+      expect(create).toHaveBeenCalledTimes(1)
+      expect(update).not.toHaveBeenCalled()
+    })
+
+    it('allows an explicit new save after the earlier create failed', async () => {
+      const { input, save, list, receipt, create, update } = await returnToDraft()
+      await input().setValue('Directory Gamma')
+      receipt.reject(new Error('create failed'))
+      await flushPromises()
+      expect(list).toHaveBeenCalledTimes(1)
+      const gamma = { ...beta, id: 8, name: 'Directory Gamma' }
+      list.mockResolvedValue(page([gamma]))
+      create.mockResolvedValueOnce({ data: { data: gamma } } as any)
+      await save().trigger('click')
+      await flushPromises()
+      expect(create).toHaveBeenCalledTimes(2)
+      expect(create).toHaveBeenLastCalledWith(expect.objectContaining({ name: gamma.name }))
+      expect(update).not.toHaveBeenCalled()
+      expect(input().element.value).toBe(gamma.name)
+    })
+
+    it('keeps the target unconfirmed when only another source is returned', async () => {
+      const { input, list, save, notice, acknowledge, update, create, history } = await returnToDraft()
+      list.mockResolvedValue(page([other]))
+      await acknowledge()
+      expect(input().element.value).not.toBe(other.name)
+      expect(notice().exists()).toBe(true)
+      expect(save().element.disabled).toBe(true)
+      await save().trigger('click')
+      expect(history).not.toHaveBeenCalled()
+      expect(create).toHaveBeenCalledTimes(1)
+      expect(update).not.toHaveBeenCalled()
+    })
+
+    it('does not accept a previous user’s creation', async () => {
+      const { input, list, notice, acknowledge, update, history } = await returnToDraft()
+      await input().setValue('Directory Gamma')
+      localStorage.setItem('token', 'test-next-session')
+      await acknowledge()
+      expect(input().element.value).toBe('Directory Gamma')
+      expect(notice().exists()).toBe(false)
+      expect(list).toHaveBeenCalledTimes(1)
+      expect(update).not.toHaveBeenCalled()
+      expect(history).not.toHaveBeenCalled()
+    })
   })
 
   it('reuses directory sources after the Organization section remounts', async () => {

@@ -109,6 +109,13 @@ invalidates late responses. After any queries, the console reloads the list
 once, reconciles newer observations, fetches usage for new rows and refreshes
 health. Neither an individual query nor a page update submits a reset or
 invitation. The operation history stays available while querying.
+When owner mutations are disabled, updates and history remain available.
+The action panel shows observation times. A missing usage snapshot timestamp
+is an unknown observation time even when the upstream usage read supplied
+five-hour and seven-day percentages.
+Cards and table rows name the sections whose reads failed, independently of
+any previously reported times. During cooldown the row shows the remaining
+wait and suppresses instructions to update immediately.
 
 A server-reported `unknown` result blocks that action until the server lifts
 the block. The open page continues to flag the prior outcome for review even

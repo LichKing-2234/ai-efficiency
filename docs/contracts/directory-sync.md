@@ -166,11 +166,22 @@ pagination from the active URL on entry and history navigation. A late list
 response cannot rewrite another tab or page. A new search withdraws the
 previous results even if the new read fails. Tab or page history changes
 dismiss disable, whitelist and restore dialogs, even during submission. A
+pending whitelist addition still blocks another addition and disabling for
+that candidate on the same page. Other candidates do not inherit the lock
+or the pending reason. A rejection releases the lock for a fresh attempt. A
 late failure cannot reopen an old action. A late success can refresh the
-same session’s Work Items counts. If a page restored from browser history
+same session’s Work Items counts. When the user returns before a write
+finishes, a late success rechecks the currently visible affected list with
+its latest selection and invalidates other affected tabs. It cannot restore
+the initiating search or replay the write. If a page restored from browser history
 fails to load, the user can retry that page without acting on old rows.
-Removing the last
-entry on a page updates the URL after the preceding page loads.
+Each tab shows a count only after a successful read. Paging keeps the
+displayed rows and their range together with row actions disabled during
+the read. Retry repeats the failed list query, including the requested page
+and size. Editing the search text does not change an in-flight query or its
+URL. A successful removal withdraws obsolete actions before readback, and
+removing the last entry on a page updates the URL after the preceding page
+loads.
 
 Disabling requires administrator authentication, exact email confirmation, and
 the fixed missing-directory reason. Reopening a cancelled disable dialog

@@ -218,7 +218,8 @@ export function installAuthNavigationGuards(router: Router): () => void {
     if (to.name === 'Login') {
       const safeRedirect = resolveSafeRedirect(to.query.redirect)
       if (auth.isAuthenticated && auth.user) {
-        return { path: safeRedirect }
+        // The path field alone drops the query and fragment of a full location.
+        return safeRedirect
       }
       if (auth.isAuthenticated) {
         startHydration(attempt, 'login', safeRedirect)

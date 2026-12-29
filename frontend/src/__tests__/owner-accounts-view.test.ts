@@ -527,16 +527,32 @@ describe('owner account sections', () => {
     expect(health.text()).toContain('Re-authentication required')
   })
 
-  it('blocks account actions when mutations are disabled by the platform', async () => {
+  it.each([true, false])('keeps updates available without reset or invitation and distinguishes missing timestamps (desktop=%s)', async desktop => {
+    installMatchMedia(desktop)
     vi.mocked(listOwnerAccounts).mockResolvedValue({
       data: { data: { items: [ownerAccount(1)], total: 1, page: 1, page_size: 20, mutations_enabled: false } },
     } as any)
+    vi.mocked(getOwnerAccountUsage).mockResolvedValue(usageBatch([{ account_id: 1, usage: { ...usagePayload, observed_at: null } }]) as any)
     const { wrapper } = await createHarness('/usage/accounts')
     await flushPromises()
 
     expect(wrapper.find('[data-testid="owner-account-use-reset-1"]').exists()).toBe(false)
     expect(wrapper.find('[data-testid="owner-account-invite-1"]').exists()).toBe(false)
-    expect(wrapper.text()).toContain('Account actions are disabled by the platform.')
+    expect.soft(wrapper.text()).toContain('42%')
+    expect.soft(wrapper.text()).toContain('Reset credits and invitations are disabled')
+    const status = wrapper.get('[data-testid="owner-account-status-1"]')
+    expect.soft(status.text()).toContain('Observation time unknown')
+    await setLocale('zh-CN')
+    await flushPromises()
+    expect.soft(status.text()).toContain('观测时间未知')
+    expect.soft(wrapper.text()).toContain('仍可更新账号信息')
+    await wrapper.get('[data-testid="owner-account-query-1"]').trigger('click')
+    await flushPromises()
+    expect(refreshOwnerAccountUsage).toHaveBeenCalledTimes(1)
+    expect(refreshOwnerAccountQuota).toHaveBeenCalledTimes(1)
+    expect(refreshOwnerAccountReferral).toHaveBeenCalledTimes(1)
+    expect(createOwnerAccountInvitation).not.toHaveBeenCalled()
+    expect(createOwnerAccountReset).not.toHaveBeenCalled()
   })
 
   it('separates a list read from observation refresh and filters only the visible page by freshness', async () => {
@@ -557,6 +573,64 @@ describe('owner account sections', () => {
     expect(wrapper.get('[data-testid="owner-accounts-range"]').text()).toContain('51')
     expect(wrapper.get('[data-testid="owner-update-page"]').text()).toContain('1')
     expect(wrapper.find('[data-testid="owner-account-status-2"] time[datetime="2026-10-23T11:44:00Z"]').exists()).toBe(true)
+  })
+
+  it.each([true, false])('names failed sections and waits out cooldown after mixed updates (desktop=%s)', async desktop => {
+    installMatchMedia(desktop)
+    const wait = '2026-10-23T12:00:30Z'
+    const items = [
+      ownerAccount(11, { quota: null, referral: null }),
+      ownerAccount(12, { referral: null }),
+      ownerAccount(13),
+      ownerAccount(14, { quota: null, referral: null, refresh_cooldown_until: wait }),
+    ]
+    const untimed = { ...usagePayload, observed_at: null }
+    vi.mocked(listOwnerAccounts)
+      .mockResolvedValueOnce(accountPage(items) as any)
+      .mockResolvedValueOnce(accountPage(items.map(account => ({ ...account, refresh_cooldown_until: wait }))) as any)
+    vi.mocked(getOwnerAccountUsage).mockResolvedValue(usageBatch(items.map(({ id }) => ({
+      account_id: id, usage: id === 11 || id === 14 ? untimed : usagePayload,
+    }))) as any)
+    vi.mocked(refreshOwnerAccountUsage).mockImplementation(async id => ({
+      data: { data: { account_id: id, usage: id === 11 ? untimed : usagePayload } },
+    }) as any)
+    vi.mocked(refreshOwnerAccountQuota).mockImplementation(async id => {
+      if (id === 11) throw axiosError(502)
+      return { data: { data: { account_id: id, quota: ownerAccount(id).quota } } } as any
+    })
+    vi.mocked(refreshOwnerAccountReferral).mockImplementation(async id => {
+      if (id !== 13) throw axiosError(502)
+      return { data: { data: { account_id: id, referral: ownerAccount(id).referral } } } as any
+    })
+    const { wrapper } = await createHarness('/usage/accounts')
+    await flushPromises()
+    await wrapper.get('[data-testid="owner-update-page"]').trigger('click')
+    await flushPromises()
+    const state = (id: number) => wrapper.get(`[data-testid="owner-account-status-${id}"]`)
+    const update = (id: number) => wrapper.get(`[data-testid="owner-account-query-${id}"]`)
+    expect(state(11).findAll('time')).toHaveLength(0)
+    expect(state(12).findAll('time')).toHaveLength(2)
+    expect(state(13).findAll('time')).toHaveLength(3)
+    expect(state(11).text()).toContain('Reset credits & points, Referral could not be updated')
+    expect(state(11).text()).not.toContain('Check the timestamps')
+    expect(state(12).text()).toContain('Referral could not be updated')
+    expect(state(13).text()).not.toContain('could not be updated')
+    expect(update(14).attributes('disabled')).toBeDefined()
+    await setLocale('zh-CN')
+    await flushPromises()
+    expect(state(11).text()).toContain('重置次数与点数、邀请资格更新失败')
+    expect(state(12).text()).toContain('邀请资格更新失败')
+    expect(state(14).text()).toContain('30 秒后可查询')
+    expect(state(14).text()).not.toContain('请更新账号信息')
+    await vi.advanceTimersByTimeAsync(31000)
+    expect(update(14).attributes('disabled')).toBeUndefined()
+    expect(state(14).text()).toContain('请更新账号信息')
+    for (const read of [refreshOwnerAccountUsage, refreshOwnerAccountQuota, refreshOwnerAccountReferral]) {
+      expect(vi.mocked(read).mock.calls.map(args => args[0])).toEqual([11, 12, 13])
+    }
+    expect(listOwnerAccounts).toHaveBeenCalledTimes(2)
+    expect(createOwnerAccountReset).not.toHaveBeenCalled()
+    expect(createOwnerAccountInvitation).not.toHaveBeenCalled()
   })
 
   it('refreshes accounts in order, skips cooldown, retains partial errors, and reads the list only once afterwards', async () => {

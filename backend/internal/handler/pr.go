@@ -113,6 +113,8 @@ func serializePRSyncJob(job *ent.PRSyncJob) gin.H {
 		"created_prs":         job.CreatedPrs,
 		"changed_prs":         job.ChangedPrs,
 		"unchanged_prs":       job.UnchangedPrs,
+		"upsert_failed_prs":   job.UpsertFailedPrs,
+		"label_failed_prs":    job.LabelFailedPrs,
 		"usage_total_prs":     job.UsageTotalPrs,
 		"usage_refreshed_prs": job.UsageRefreshedPrs,
 		"usage_skipped_prs":   job.UsageSkippedPrs,

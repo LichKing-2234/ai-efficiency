@@ -17,7 +17,7 @@ const props = defineProps<{
     wait: number
     running: boolean
     interrupted: boolean
-    failed: boolean
+    failed: { usage: boolean; quota: boolean; referral: boolean }
     review: boolean
     reviewReset: boolean
     reviewInvite: boolean
@@ -66,10 +66,14 @@ const badge = computed(() => {
   return resetHint.value && inviteHint.value ? t('ownerAccounts.none') : t('ownerAccounts.eligible')
 })
 const readings = computed(() => [
-  { label: t('ownerAccounts.usage'), time: props.usageObserved },
-  { label: t('ownerAccounts.quota'), time: props.quota?.observed_at },
-  { label: t('ownerAccounts.eligibility'), time: props.referral?.observed_at },
+  { label: t('ownerAccounts.usage'), time: props.usageObserved, failed: props.status.failed.usage },
+  { label: t('ownerAccounts.quota'), time: props.quota?.observed_at, failed: props.status.failed.quota },
+  { label: t('ownerAccounts.eligibility'), time: props.referral?.observed_at, failed: props.status.failed.referral },
 ])
+const failedSections = computed(() => readings.value.filter(reading => reading.failed)
+  .map(reading => reading.label).join(locale.value === 'zh-CN' ? '、' : ', '))
+const queryDisabled = computed(() => props.locked || props.querying || !!props.status.wait
+  || props.status.running || props.status.interrupted)
 </script>
 
 <template>
@@ -81,17 +85,19 @@ const readings = computed(() => [
       </div>
       <p v-if="status.reviewReset && !unknownReset" class="text-amber-800">{{ t('ownerAccounts.oldReset') }}</p>
       <p v-if="status.reviewInvite && !unknownInvite" class="text-amber-800">{{ t('ownerAccounts.oldInvite') }}</p>
-      <p v-if="status.failed" class="text-amber-800">{{ t('ownerAccounts.queryFailed') }}</p>
+      <p v-if="failedSections" class="text-amber-800">{{ t('ownerAccounts.queryFailed', { sections: failedSections }) }}</p>
       <p v-else-if="status.oldQuota || status.oldReferral" class="text-amber-800">
         {{ [status.oldQuota && t('ownerAccounts.quotaOld'), status.oldReferral && t('ownerAccounts.referralOld')].filter(Boolean).join(' · ') }}
       </p>
-      <p v-else-if="status.needsUpdate && !querying" class="text-amber-800">{{ t('ownerAccounts.missingData') }}</p>
+      <p v-if="status.needsUpdate && !queryDisabled && !status.oldQuota && !status.oldReferral" class="text-amber-800">
+        {{ t('ownerAccounts.missingData') }}
+      </p>
       <dl class="grid grid-cols-[auto_minmax(0,1fr)] gap-x-2 text-slate-500">
         <template v-for="reading in readings" :key="reading.label">
           <dt>{{ reading.label }}</dt>
           <dd class="text-right tabular-nums">
             <time v-if="reading.time" :datetime="reading.time">{{ ownerAccountDateTime(reading.time, locale) || '—' }}</time>
-            <span v-else>{{ t('ownerAccounts.notReported') }}</span>
+            <span v-else>{{ t('ownerAccounts.observedUnknown') }}</span>
           </dd>
         </template>
       </dl>
@@ -103,7 +109,7 @@ const readings = computed(() => [
         :data-testid="`owner-account-query-${account.id}`"
         size="small" class="!ml-0"
         :type="status.needsUpdate && !status.wait ? 'primary' : 'default'"
-        :disabled="locked || querying || !!status.wait || status.running || status.interrupted"
+        :disabled="queryDisabled"
         :loading="querying"
         @click="emit('query')"
       >

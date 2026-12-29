@@ -25,7 +25,8 @@
         />
         <ElButton
           :disabled="usageLoading"
-          :loading="usageLoading"
+          :loading="usageLoading && !props.memberRoute"
+          :aria-busy="usageLoading"
           @click="loadDashboard()"
         >
           {{ t('usageDashboard.refresh') }}
@@ -38,8 +39,11 @@
         <SelectedSubjectSubscriptionRows
           :subject-user-id="selectedMemberSubject.user_id"
           :rows="selectedSubjectSubscriptions"
+          :refreshing="usageLoading"
           :update-multiplier="handleMultiplierConfirm"
-        />
+        >
+          <template #progress>{{ t('usageRead.progress') }}</template>
+        </SelectedSubjectSubscriptionRows>
         <template #fallback>
           <div class="rounded-lg border border-slate-200 bg-white p-4 text-sm text-slate-500">
             {{ t('usageDashboard.loading') }}
@@ -49,6 +53,7 @@
       <Suspense>
         <UsageGroupQuotaSection
           :quotas="currentGroupQuotas"
+          :member-route="props.memberRoute"
           :pool-loading="poolLoading"
           :pool-usage="props.memberRoute ? null : personalPoolUsage"
           :loading="quotaLoading && !currentGroupQuotas"
@@ -258,6 +263,7 @@ const { locale, t: baseT } = useI18n()
 const t = createFeatureTranslator(locale, baseT, 'usageRead.', usageReadMessages)
 const route = useRoute()
 const pageCurrent = usePageOwner()
+let disposed = false
 let requestGeneration = 0
 let usageController: AbortController | null = null
 let statsController: AbortController | null = null
@@ -430,10 +436,24 @@ function loadDashboard({ keepStats = false } = {}): Promise<void> {
 }
 
 async function loadMemberDashboard(generation: number, requestedRange: UsageRangeSelection) {
+  const routeUserID = routeSubjectUserID()
+  const params = buildParams(requestedRange)
+  const controller = new AbortController()
+  usageController = controller
+  const current = () => generation === requestGeneration && !controller.signal.aborted && pageCurrent()
+  const read = { signal: controller.signal, isRequestCurrent: current }
+  // Member quotas come from the snapshot. Never relabel a previous
+  // month's allowance with the newly selected daily or weekly window.
+  if (snapshotSelection.value.startDate !== requestedRange.startDate
+    || snapshotSelection.value.endDate !== requestedRange.endDate || params.timezone !== snapshotTimezone) {
+    snapshot.value = null
+  }
   usageLoading.value = true
   quotaLoading.value = false
   usageErrorKind.value = ''
-  selectedSubjectSubscriptions.value = []
+  // These are monthly subscription facts, independent of the chart window.
+  // Keep the same member's rows read-only until the new read confirms them.
+  if (memberRouteSubject.value?.user_id !== routeUserID) selectedSubjectSubscriptions.value = []
   usageStats.value = null
   statsError.value = ''
   kiroUsage.value = null
@@ -443,30 +463,39 @@ async function loadMemberDashboard(generation: number, requestedRange: UsageRang
   memberKiroByDay.value = []
   memberKiroAvailable.value = false
   try {
-    const routeUserID = routeSubjectUserID()
     if (routeUserID == null) throw new Error('invalid member route')
-    const response = await getTeamUsageSubjectDashboard(routeUserID, buildParams(requestedRange))
-    if (generation !== requestGeneration) return
-    snapshot.value = response.data.data ?? null
-    memberRouteSubject.value = (response.data.data as any)?.subject ?? null
-    selectedSubjectSubscriptions.value = (response.data.data as any)?.subject_subscription_groups ?? []
+    const response = await getTeamUsageSubjectDashboard(routeUserID, params, read)
+    if (!current()) return
+    const next = response.data.data
+    if (!next || next.subject?.user_id !== routeUserID) throw new Error('Missing member snapshot')
+    snapshot.value = next
+    memberRouteSubject.value = next.subject
+    selectedSubjectSubscriptions.value = next.subject_subscription_groups ?? []
     snapshotSelection.value = requestedRange
+    snapshotTimezone = params.timezone
     usageLoading.value = false
+    // Team accounts are added to dashboard scope only. The Credits endpoint
+    // rechecks directory membership and cannot serve these accounts.
+    if (next.subject.subject_type === 'team_account') return
     kiroLoading.value = true
-    const creditsResponse = await getTeamUsageSubjectCredits(routeUserID, buildParams(requestedRange)).catch(() => null)
-    if (generation !== requestGeneration) return
-    const creditsUser = creditsResponse?.data?.data?.users?.[0]
+    const creditsResponse = await getTeamUsageSubjectCredits(routeUserID, params, read).catch(error => {
+      if (error?.response?.status === 401 || error?.response?.status === 403) throw error
+      return null
+    })
+    if (!current()) return
+    const creditsUser = creditsResponse?.data?.data?.users?.find(user => user.user_id === routeUserID)
     memberCredits.value = creditsUser?.key_found ? creditsUser.credits : null
     memberKiroModels.value = creditsUser?.by_model ?? []
     memberKiroByDay.value = creditsUser?.by_day ?? []
     memberKiroAvailable.value = creditsUser?.key_found === true
   } catch (error: any) {
-    if (generation !== requestGeneration) return
+    if (!current()) return
     memberRouteSubject.value = null
     selectedSubjectSubscriptions.value = []
     handleUsageFailure(error, requestedRange)
   } finally {
-    if (generation === requestGeneration) {
+    if (usageController === controller) {
+      usageController = null
       usageLoading.value = false
       kiroLoading.value = false
     }
@@ -684,6 +713,12 @@ async function loadPersonalDashboard(generation: number, requestedRange: UsageRa
 
 async function handleMultiplierConfirm(event: { subjectUserId: number; groupID: string; payload: UpdateTeamUsageRateMultiplierRequest }) {
   await updateTeamUsageRateMultiplier(event.subjectUserId, event.groupID, event.payload)
+  // The session and even the route ID may match again after leaving and
+  // reopening this member. Only the original mounted view owns the refresh.
+  if (disposed || !pageCurrent() || routeSubjectUserID() !== event.subjectUserId
+    || memberRouteSubject.value?.user_id !== event.subjectUserId) return
+  // A confirmed write invalidates the old multiplier, unlike a date change.
+  selectedSubjectSubscriptions.value = []
   await loadDashboard()
 }
 
@@ -697,6 +732,7 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  disposed = true
   document.removeEventListener('visibilitychange', checkActiveStats)
   stopStatsClock()
   requestGeneration++

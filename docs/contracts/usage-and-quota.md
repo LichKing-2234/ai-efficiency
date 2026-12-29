@@ -334,7 +334,18 @@ member. It exposes active subscription rows and delegated multiplier controls
 only when the target is manageable. Changing the member ID resets all
 member state. A member response of 404 (unavailable or out of scope) also
 clears previously rendered usage on a same-window refresh. A pending member
-Credits read does not hold back Token charts.
+Credits read does not hold back Token charts. Changing the dates or
+timezone withdraws the previous member snapshot and quota amounts before
+displaying the new window. The dashboard and subsequent Credits request use
+the same dates, granularity, timezone and member. A new selection, refresh
+or page exit cancels the previous reads. Only the current member’s Credits
+row can populate the charts. Member quota cards use active subscriptions.
+They omit the personal key hint and the caller's concurrency indicator.
+The member dashboard has no live user concurrency measurement. The
+subscription list labels its usage and limit as monthly regardless of the
+chart window. During a same-member reload, the previous monthly rows stay
+visible with an updating indicator and editing disabled. A failed member
+read, changed subject or access denial removes those rows.
 
 Administrator role alone does not widen normal Team Usage routes. Admin-wide
 audit remains a separate administrator surface.
@@ -363,6 +374,11 @@ Authorization rules fail closed:
 - A target who is also a representative is manageable only when every target
   representative root is a strict descendant of one actor root. Peers cannot
   manage each other.
+
+After a confirmed multiplier change, only the still-mounted member view
+that submitted it refreshes the dashboard. Leaving the view or changing
+the session does not cancel or repeat the write. A late receipt cannot
+trigger a read in a replacement view, even for the same member.
 
 Every attempted write creates local audit evidence. Inside a provider/group
 lock, AI Efficiency rereads the subscription and complete group rate entries,
@@ -445,8 +461,11 @@ accepted). Keys owned by other clients are never attributed.
 - The representative overview reads credits from `GET /user/team-usage/credits` (per
   member, per department, per day) inside the caller's representative scope;
   member pages read the same data through
-  `GET /user/team-usage/subjects/:user_id/usage/credits`. Both endpoints are
-  read-only and fail soft: missing wiring, missing keys or an unreachable
+  `GET /user/team-usage/subjects/:user_id/usage/credits`. A 401 or 403 from
+  the current member Credits read withdraws the member identity, usage,
+  quotas and subscription controls. The dashboard skips this directory-only
+  read for a `team_account` subject. Both endpoints are read-only.
+  Missing wiring, missing keys or an unreachable
   kiro2cc render per-member reasons without failing the page, and a batch that
   could not count every member is surfaced as a coverage note instead of a
   silently smaller team total.
@@ -562,7 +581,9 @@ mislead):
   throttles the caller. Absent for a user with no Relay binding or no activity;
   `user_concurrency_unavailable` distinguishes a failed read from no activity.
   Because it is one figure for the whole response, the page renders it in the
-  "Group 用量与配额" section header rather than inside a single pool's tooltip.
+  "Group 用量与配额" section header. When there are no quota rows, an
+  available caller measurement still appears on its own, including an
+  explicit zero. No quota amounts or reset action are inferred from it.
 - `concurrency` on each pooled account — read from `/admin/ops/concurrency`. A
   shared pool account counts every member's in-flight requests, so it is a
   different quantity from the caller's own limit. `concurrency_unavailable`

@@ -46,6 +46,8 @@ describe('RepositoryOperationsSection', () => {
           created_prs: 0,
           changed_prs: 0,
           unchanged_prs: 0,
+          upsert_failed_prs: 0,
+          label_failed_prs: 0,
           usage_total_prs: 0,
           usage_refreshed_prs: 0,
           usage_skipped_prs: 0,
@@ -68,6 +70,113 @@ describe('RepositoryOperationsSection', () => {
     await flushPromises()
     return { wrapper, repoApi }
   }
+
+  it.each([0, 4])('retires the old webhook result after a binding change to provider %s', async provider => {
+    const { wrapper, repoApi } = await openOperations()
+    const registered = { ...wrapper.props('repo'), webhook_id: '123' }
+    vi.mocked(repoApi.repairWebhook).mockResolvedValueOnce({ data: { data: {
+      repo_config_id: 9, status: 'active', webhook_status: 'registered', webhook_id: '123',
+    } } } as any)
+    vi.mocked(repoApi.getRepo).mockResolvedValueOnce({ data: { data: registered } } as any)
+      .mockResolvedValueOnce({ data: { data: {
+        ...registered, binding_state: provider ? 'bound' : 'unbound', scm_provider_id: provider || null,
+      } } } as any)
+    await wrapper.findAll('button').find(b => b.text() === 'Repair webhook')!.trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('Webhook repair complete')
+    wrapper.getComponent({ name: 'ElSelect' }).vm.$emit('update:modelValue', provider)
+    await wrapper.get('[data-testid="repo-save-binding"]').trigger('click')
+    await flushPromises()
+    expect(repoApi.updateRepo).toHaveBeenCalledExactlyOnceWith(9, provider ? { scm_provider_id: provider } : { clear_scm_provider: true })
+    expect(repoApi.repairWebhook).toHaveBeenCalledTimes(1)
+    expect(wrapper.text()).not.toContain('Webhook repair complete')
+    if (!provider) expect(wrapper.text()).toContain('Bind a code platform before repairing the webhook')
+    wrapper.unmount()
+  })
+
+  it('ignores an old webhook response after saving a different binding', async () => {
+    const { wrapper, repoApi } = await openOperations()
+    let finish!: () => void
+    vi.mocked(repoApi.repairWebhook).mockImplementationOnce(() => new Promise(resolve => {
+      finish = () => resolve({ data: { data: { repo_config_id: 9, status: 'webhook_failed', webhook_status: 'failed' } } } as any)
+    }))
+    vi.mocked(repoApi.getRepo).mockResolvedValueOnce({ data: { data: {
+      ...wrapper.props('repo'), scm_provider_id: null, binding_state: 'unbound',
+    } } } as any)
+    await wrapper.findAll('button').find(b => b.text() === 'Repair webhook')!.trigger('click')
+    wrapper.getComponent({ name: 'ElSelect' }).vm.$emit('update:modelValue', 0)
+    await wrapper.get('[data-testid="repo-save-binding"]').trigger('click')
+    await flushPromises()
+    finish()
+    await flushPromises()
+    expect(repoApi.getRepo).toHaveBeenCalledTimes(1)
+    expect(wrapper.text()).toContain('Bind a code platform before repairing the webhook')
+    expect(wrapper.text()).not.toContain('Webhook repair failed')
+    wrapper.unmount()
+  })
+
+  it.each(['en-US', 'zh-CN'] as const)('reports a failed registration inside HTTP 200 and retries only on request (%s)', async locale => {
+    await setLocale(locale)
+    const { wrapper, repoApi } = await openOperations()
+    const repair = () => wrapper.findAll('button').find(b => b.text() === (locale === 'zh-CN' ? '修复 Webhook' : 'Repair webhook'))!
+    const readback = { ...wrapper.props('repo'), status: 'webhook_failed' }
+    vi.mocked(repoApi.repairWebhook)
+      .mockResolvedValueOnce({ data: { data: { repo_config_id: 9, status: 'webhook_failed', webhook_status: 'failed', error: 'Upstream detail' } } } as any)
+      .mockResolvedValueOnce({ data: { data: { repo_config_id: 9, status: 'active', webhook_status: 'registered', webhook_id: '123' } } } as any)
+    vi.mocked(repoApi.getRepo)
+      .mockResolvedValueOnce({ data: { data: readback } } as any)
+      .mockResolvedValueOnce({ data: { data: { ...readback, status: 'active', webhook_id: '123' } } } as any)
+    await repair().trigger('click')
+    await flushPromises()
+    expect(repoApi.repairWebhook).toHaveBeenCalledExactlyOnceWith(9, { force: false })
+    expect(wrapper.find('.el-alert--success').exists()).toBe(false)
+    expect(wrapper.get('.el-alert--error').text()).toContain(locale === 'zh-CN' ? 'Webhook 修复失败' : 'Webhook repair failed')
+    expect(wrapper.text()).not.toContain('Upstream detail')
+    await repair().trigger('click')
+    await flushPromises()
+    expect(repoApi.repairWebhook).toHaveBeenCalledTimes(2)
+    expect(wrapper.find('.el-alert--error').exists()).toBe(false)
+    expect(wrapper.get('.el-alert--success').text()).toContain(locale === 'zh-CN' ? 'Webhook 修复完成' : 'Webhook repair complete')
+    expect(repair().attributes('disabled')).toBeDefined()
+    wrapper.unmount()
+  })
+
+  it('retries only the repository read when a successful registration cannot be confirmed', async () => {
+    const { wrapper, repoApi } = await openOperations()
+    vi.mocked(repoApi.repairWebhook).mockResolvedValueOnce({ data: { data: {
+      repo_config_id: 9, status: 'active', webhook_status: 'registered', webhook_id: '123',
+    } } } as any)
+    vi.mocked(repoApi.getRepo).mockRejectedValueOnce(new Error('Unavailable'))
+      .mockResolvedValueOnce({ data: { data: { ...wrapper.props('repo'), webhook_id: '123' } } } as any)
+    const repair = wrapper.findAll('button').find(b => b.text() === 'Repair webhook')!
+    await repair.trigger('click')
+    await flushPromises()
+    expect(wrapper.find('.el-alert--success').exists()).toBe(false)
+    expect(repair.attributes('disabled')).toBeDefined()
+    await wrapper.get('[role="alert"] button').trigger('click')
+    await flushPromises()
+    expect(repoApi.getRepo).toHaveBeenCalledTimes(2)
+    expect(repoApi.repairWebhook).toHaveBeenCalledTimes(1)
+    expect(wrapper.find('.el-alert--warning').exists()).toBe(false)
+    expect(wrapper.text()).toContain('123')
+    wrapper.unmount()
+  })
+
+  it('allows a new explicit repair after checking an unknown result without claiming success', async () => {
+    const { wrapper, repoApi } = await openOperations()
+    vi.mocked(repoApi.repairWebhook).mockRejectedValueOnce(new Error('Disconnected'))
+    const repair = wrapper.findAll('button').find(b => b.text() === 'Repair webhook')!
+    await repair.trigger('click')
+    await flushPromises()
+    expect(repair.attributes('disabled')).toBeDefined()
+    await wrapper.get('[role="alert"] button').trigger('click')
+    await flushPromises()
+    expect(repoApi.getRepo).toHaveBeenCalledTimes(1)
+    expect(repoApi.repairWebhook).toHaveBeenCalledTimes(1)
+    expect(wrapper.find('.el-alert--success').exists()).toBe(false)
+    expect(repair.attributes('disabled')).toBeUndefined()
+    wrapper.unmount()
+  })
 
   it('R04 preserves an unsaved provider through sync and saves the reviewed selection', async () => {
     const { wrapper, repoApi } = await openOperations()

@@ -702,6 +702,147 @@ describe('OpsMonitoringView', () => {
     expect(ops.setOpsMonitoringAccountConcurrency).toHaveBeenCalledTimes(1)
   })
 
+  it.each(['ordered', 'reversed', 'unfiltered', 'mobile'])('shows the latest shared account setting in both details (%s)', async order => {
+    const { wrapper, ops } = await mountView({ wide: order !== 'mobile' })
+    const filtered = order !== 'unfiltered'
+    if (filtered) {
+      ops.getOpsMonitoringAccountConcurrency.mockResolvedValueOnce({ data: { data: {
+        ...concurrencyIndexPayload,
+        accounts: [{ account_id: 21, concurrency: 5, group_ids: [11, 12] }],
+      } } })
+      await applyConcurrencyFilter(wrapper, 5)
+      await wrapper.get('[data-testid="ops-concurrency-filter-clear"]').trigger('click')
+    }
+
+    let finishFirst!: (value: unknown) => void
+    ops.getOpsMonitoringGroupAccounts.mockReturnValueOnce(new Promise(resolve => { finishFirst = resolve }))
+    await wrapper.get('[data-testid="ops-group-toggle-11"]').trigger('click')
+    await flushPromises()
+    const first = { data: { data: structuredClone(accountsPayload) } }
+    if (order !== 'reversed') {
+      finishFirst(first)
+      await flushPromises()
+      expect(wrapper.get('[data-testid="ops-account-concurrency-11-21"]').text()).toContain('Concurrency 5')
+    }
+    ops.getOpsMonitoringGroupAccounts.mockResolvedValueOnce({ data: { data: {
+      ...accountsPayload, group_id: 12,
+      accounts: [{ ...accountsPayload.accounts[0], concurrency: 9, current_concurrency: 6 }],
+    } } })
+    await wrapper.get('[data-testid="ops-group-toggle-12"]').trigger('click')
+    await flushPromises()
+    if (order === 'reversed') {
+      finishFirst(first)
+      await flushPromises()
+    }
+    if (filtered) {
+      await applyConcurrencyFilter(wrapper, 9)
+      expect(groupNames(wrapper).sort()).toEqual(['Group Alpha', 'Group Beta'])
+    }
+    expect(wrapper.get('[data-testid="ops-account-concurrency-11-21"]').text()).toBe('Concurrency 9 · Current concurrency 2')
+    expect(wrapper.get('[data-testid="ops-account-concurrency-12-21"]').text()).toBe('Concurrency 9 · Current concurrency 6')
+    await wrapper.get('[data-testid="ops-account-concurrency-edit-11-21"]').trigger('click')
+    expect(wrapper.get('[data-testid="ops-account-concurrency-input-11-21"] input').element).toHaveProperty('value', '9')
+    expect(ops.getOpsMonitoringGroupAccounts).toHaveBeenCalledTimes(2)
+    expect(ops.getOpsMonitoringAccountConcurrency).toHaveBeenCalledTimes(filtered ? 1 : 0)
+    expect(ops.setOpsMonitoringAccountConcurrency).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it.each(['save', 'cancel', 'failure'])('keeps an open draft when a sibling group sees a new setting (%s)', async action => {
+    const { wrapper, ops } = await mountView()
+    await wrapper.get('[data-testid="ops-group-toggle-11"]').trigger('click')
+    await flushPromises()
+    const input = '[data-testid="ops-account-concurrency-input-11-21"] input'
+    const changed = '[data-testid="ops-account-concurrency-changed-11-21"]'
+    const first = '[data-testid="ops-account-concurrency-11-21"]'
+    await wrapper.get('[data-testid="ops-account-concurrency-edit-11-21"]').trigger('click')
+    await wrapper.get(input).setValue('7')
+    ops.getOpsMonitoringGroupAccounts.mockResolvedValueOnce({ data: { data: {
+      ...accountsPayload, group_id: 12, accounts: [{ ...accountsPayload.accounts[0], concurrency: 9 }],
+    } } })
+    await wrapper.get('[data-testid="ops-group-toggle-12"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get(first).text()).toContain('Concurrency 9')
+    expect(wrapper.get(input).element).toHaveProperty('value', '7')
+    expect(wrapper.get(changed).text()).toContain('draft')
+    expect(ops.setOpsMonitoringAccountConcurrency).not.toHaveBeenCalled()
+    if (action === 'cancel') {
+      await wrapper.get('[data-testid="ops-account-concurrency-cancel-11-21"]').trigger('click')
+      await wrapper.get('[data-testid="ops-account-concurrency-edit-11-21"]').trigger('click')
+      expect(wrapper.get(input).element).toHaveProperty('value', '9')
+      expect(wrapper.find(changed).exists()).toBe(false)
+      expect(ops.setOpsMonitoringAccountConcurrency).not.toHaveBeenCalled()
+    } else {
+      if (action === 'failure') ops.setOpsMonitoringAccountConcurrency.mockRejectedValueOnce(new Error('not saved'))
+      else ops.setOpsMonitoringAccountConcurrency.mockResolvedValueOnce({ data: { data: { account_id: 21, concurrency: 7, current_concurrency: 3 } } })
+      await wrapper.get('[data-testid="ops-account-concurrency-save-11-21"]').trigger('click')
+      await flushPromises()
+      expect(ops.setOpsMonitoringAccountConcurrency).toHaveBeenCalledExactlyOnceWith(11, 21, 7, { provider_id: 7 })
+      for (const id of [11, 12]) {
+        expect(wrapper.get('[data-testid="ops-account-concurrency-' + id + '-21"]').text())
+          .toContain(action === 'failure' ? 'Concurrency 9' : 'Concurrency 7')
+      }
+      if (action === 'failure') {
+        expect(wrapper.get(input).element).toHaveProperty('value', '7')
+        expect(wrapper.text()).toContain('not saved')
+      } else expect(wrapper.find(input).exists()).toBe(false)
+    }
+    wrapper.unmount()
+  })
+
+  it('marks a stale detail after an index refresh without using the index as an account response', async () => {
+    const { wrapper, ops } = await mountView()
+    await applyConcurrencyFilter(wrapper, 5)
+    const group = '[data-testid="ops-group-toggle-11"]'
+    const stale = '[data-testid="ops-account-concurrency-stale-11-21"]'
+    const row = '[data-testid="ops-account-concurrency-11-21"]'
+    await wrapper.get(group).trigger('click')
+    await flushPromises()
+    expect(wrapper.find(stale).exists()).toBe(false)
+    ops.getOpsMonitoringAccountConcurrency.mockResolvedValueOnce({ data: { data: {
+      ...concurrencyIndexPayload, accounts: [{ account_id: 21, concurrency: 17, group_ids: [11] }],
+    } } })
+    await wrapper.get('[data-testid="ops-refresh"]').trigger('click')
+    await flushPromises()
+    await applyConcurrencyFilter(wrapper, 17)
+    expect(ops.getOpsMonitoringGroupAccounts).toHaveBeenCalledTimes(1)
+    expect(wrapper.get(row).text()).toBe('Concurrency 5 · Current concurrency 2')
+    expect(wrapper.get(stale).text()).toContain('Reopen')
+    await wrapper.get(group).trigger('click')
+    ops.getOpsMonitoringGroupAccounts.mockResolvedValueOnce({ data: { data: {
+      ...accountsPayload, accounts: [{ ...accountsPayload.accounts[0], concurrency: 17, current_concurrency: null }],
+    } } })
+    await wrapper.get(group).trigger('click')
+    await flushPromises()
+    expect(wrapper.find(stale).exists()).toBe(false)
+    expect(wrapper.get(row).text()).toBe('Concurrency 17 · Current concurrency —')
+    expect(ops.getOpsMonitoringGroupAccounts).toHaveBeenCalledTimes(2)
+    expect(ops.getOpsMonitoringAccountConcurrency).toHaveBeenCalledTimes(2)
+    expect(ops.setOpsMonitoringAccountConcurrency).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('does not close a failed draft when a sibling group saves the same account', async () => {
+    const { wrapper, ops } = await mountView()
+    for (const group of [11, 12]) {
+      await wrapper.get('[data-testid="ops-group-toggle-' + group + '"]').trigger('click')
+      await flushPromises()
+    }
+    ops.setOpsMonitoringAccountConcurrency.mockRejectedValueOnce(new Error('Not applied'))
+    await saveGroupCapacity(wrapper, 7)
+    expect(wrapper.text()).toContain('Not applied')
+    await wrapper.get('[data-testid="ops-account-concurrency-edit-12-21"]').trigger('click')
+    await wrapper.get('[data-testid="ops-account-concurrency-input-12-21"] input').setValue('9')
+    await wrapper.get('[data-testid="ops-account-concurrency-save-12-21"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="ops-account-concurrency-11-21"]').text()).toContain('Concurrency 9')
+    expect(wrapper.get('[data-testid="ops-account-concurrency-input-11-21"] input').element).toHaveProperty('value', '7')
+    expect(wrapper.get('[data-testid="ops-account-concurrency-changed-11-21"]').text()).toContain('draft')
+    expect(wrapper.find('[data-testid="ops-account-concurrency-input-12-21"]').exists()).toBe(false)
+    expect(ops.setOpsMonitoringAccountConcurrency).toHaveBeenCalledTimes(2)
+    wrapper.unmount()
+  })
+
   it('keeps all expansions of the same provider account consistent with one verified save', async () => {
     const { wrapper, ops } = await mountView()
     let finishSave!: (result: unknown) => void

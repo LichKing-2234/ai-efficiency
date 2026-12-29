@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { computed, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue'
 import { storeToRefs } from 'pinia'
 import {
   createDirectorySource,
@@ -14,6 +14,7 @@ import { useI18n, type MessageKey } from '@/i18n'
 import { useMediaQuery } from '@/composables/useMediaQuery'
 import { useSettingsResourcesStore } from '@/stores/settingsResources'
 import { useWorkItemsStore } from '@/stores/workItems'
+import { useSettingsOwner } from './useSettingsRead'
 import type {
   DirectoryRunSummary,
   DirectorySource,
@@ -25,6 +26,7 @@ import type {
 const { locale, t } = useI18n()
 const workItems = useWorkItemsStore()
 const settingsResources = useSettingsResourcesStore()
+const { current: sectionCurrent, ownsSession } = useSettingsOwner()
 const {
   directorySources: sources,
   directorySourcesLoading: loading,
@@ -78,6 +80,25 @@ const form = ref<DirectorySourceRequest>({
 })
 
 const selectedSource = computed(() => sources.value.find((source) => source.id === selectedSourceId.value) || null)
+const createdSource = computed(() => sources.value.find(source => source.id === settingsResources.createdDirectorySourceId))
+const unlinkedDraft = computed(() => selectedSourceId.value === null && sources.value.length > 0)
+const createSeparately = ref(false)
+const sourceReadError = computed(() => directorySourcesError.value || (
+  !loading.value && selectedSourceId.value !== null && !selectedSource.value ? t('directorySync.loadSourcesFailed') : ''
+))
+const saveBlocked = computed(() => loading.value || !!sourceReadError.value || (unlinkedDraft.value && !createSeparately.value))
+const draftNotice = computed(() => {
+  const chinese = locale.value === 'zh-CN'
+  if (createSeparately.value) return chinese
+    ? '点击“创建”会将草稿另存为新来源。'
+    : 'Click Create to save this draft as a separate source.'
+  return chinese
+    ? '草稿尚未关联来源。你可以先核对修改或继续新建。查看其他来源时，这份草稿会保留在当前页面。'
+    : 'This draft is unlinked. Review your edits or continue as new. The draft stays on this page while you view other sources.'
+})
+let loadedForm: DirectorySourceRequest | undefined
+// Keep an unlinked draft only for this visit, never in shared settings data.
+const parkedDraft = shallowRef<{ original: DirectorySourceRequest; fields: DirectorySourceRequest }>()
 const runPageCount = computed(() => Math.max(1, Math.ceil(runTotal.value / Math.max(runPageSize.value, 1))))
 const showRunPagination = computed(() => runSummaries.value.length > 0 && runTotal.value > runPageSize.value)
 const currentCredentialRef = computed(() => {
@@ -208,6 +229,7 @@ steps:
 
 
 onMounted(loadSources)
+watch(() => settingsResources.directorySourcesRevision, () => loadSources({ reconcile: true }))
 onUnmounted(() => {
   pageRequestGeneration++
   detailRequestGeneration++
@@ -216,31 +238,79 @@ onUnmounted(() => {
   invalidateRunPolling()
 })
 
-async function loadSources(options: { force?: boolean } = {}) {
-  await settingsResources.loadDirectorySources(options)
-  if (directorySourcesError.value) {
-    error.value = directorySourcesError.value || t('directorySync.loadSourcesFailed')
+async function loadSources(options: { force?: boolean; reconcile?: boolean } = {}) {
+  if (!sectionCurrent()) {
+    if (options.force && ownsSession()) settingsResources.invalidateDirectorySources()
+    return
+  }
+  const revision = settingsResources.directorySourcesRevision
+  await settingsResources.loadDirectorySources({ force: options.force })
+  // A replacement section may be waiting on this same Pinia request.
+  if (!sectionCurrent() || revision !== settingsResources.directorySourcesRevision || sourceReadError.value) return
+  if (options.reconcile && selectedSource.value) {
+    // A save from a previous visit must not reset this visit's history or draft.
+    setSourceForm(selectedSource.value, loadedForm)
+    return
+  }
+  if (options.reconcile && loadedForm && selectedSourceId.value === null) {
+    // This visit started from an empty directory. The first row may belong to
+    // a different creation, and an edited draft has no update target yet.
+    if (createdSource.value && !saving.value && !createSeparately.value && !formEdits(loadedForm).length) {
+      selectSource(createdSource.value)
+    }
     return
   }
   if (sources.value.length > 0) {
-    const current = sources.value.find((source) => source.id === selectedSourceId.value) ?? sources.value[0]
-    selectSource(current)
+    selectSource(selectedSource.value ?? sources.value[0])
   } else {
     applyTemplate(templates[0].dsl)
+    loadedForm = { ...form.value }
   }
 }
 
-function selectSource(source: DirectorySource) {
-  const sourceChanged = selectedSourceId.value !== source.id
-  if (sourceChanged) {
+function changeSource(id: number | null) {
+  if (selectedSourceId.value !== id) {
     actionRequestGeneration++
     actionRequestPending.value = null
     resetRunLifecycle()
   }
   clearFeedback()
   resetRunView()
-  selectedSourceId.value = source.id
-  form.value = {
+  selectedSourceId.value = id
+  createSeparately.value = false
+}
+
+function selectSource(source: DirectorySource, previous?: DirectorySourceRequest) {
+  if (unlinkedDraft.value && loadedForm && !previous && formEdits(loadedForm).length) {
+    parkedDraft.value = { original: loadedForm, fields: form.value }
+  }
+  changeSource(source.id)
+  setSourceForm(source, previous)
+  void loadRunPage(source.id, 0)
+}
+
+function reviewDraft() {
+  if (sectionCurrent() && createdSource.value && unlinkedDraft.value && !loading.value && !saving.value) {
+    selectSource(createdSource.value, loadedForm)
+  }
+}
+
+function returnToDraft() {
+  const draft = parkedDraft.value
+  if (!draft || !sectionCurrent() || saving.value) return
+  changeSource(null)
+  loadedForm = draft.original
+  form.value = draft.fields
+  parkedDraft.value = undefined
+}
+
+function formEdits(previous: DirectorySourceRequest) {
+  return Object.entries(form.value).filter(([key, value]) => value !== previous[key as keyof DirectorySourceRequest])
+}
+
+function setSourceForm(source: DirectorySource, previous?: DirectorySourceRequest) {
+  const edits = previous ? formEdits(previous) : []
+  loadedForm = {
     name: source.name,
     description: source.description || '',
     scope: 'full_company',
@@ -250,7 +320,7 @@ function selectSource(source: DirectorySource) {
     schedule_interval: source.schedule_interval || 'daily',
     schedule_timezone: source.schedule_timezone || 'UTC',
   }
-  void loadRunPage(source.id, 0)
+  form.value = { ...loadedForm, ...Object.fromEntries(edits) }
 }
 
 function applyTemplate(dsl: string) {
@@ -301,7 +371,7 @@ function apiErrorMessage(e: any, fallback: string) {
 }
 
 function actionContextMatches(generation: number, sourceID: number) {
-  return generation === actionRequestGeneration && selectedSourceId.value === sourceID
+  return sectionCurrent() && generation === actionRequestGeneration && selectedSourceId.value === sourceID
 }
 
 function beginActionRequest() {
@@ -334,7 +404,7 @@ interface RunPollOwnership {
 }
 
 function pageRequestContextMatches(generation: number, sourceID: number, offset: number, recovery?: RunPageRecoveryContext) {
-  return generation === pageRequestGeneration
+  return sectionCurrent() && generation === pageRequestGeneration
     && selectedSourceId.value === sourceID
     && pendingRunOffset.value === offset
     && pendingRunPageActionGeneration === (recovery?.generation ?? null)
@@ -418,7 +488,7 @@ function invalidateRunPolling() {
 }
 
 function pollContextMatches(generation: number, sourceID: number, runID: number) {
-  return generation === pollGeneration
+  return sectionCurrent() && generation === pollGeneration
     && selectedSourceId.value === sourceID
     && activePollRunId === runID
 }
@@ -567,6 +637,7 @@ function applyPageRecovery(items: DirectoryRunSummary[], latestActive: Directory
 }
 
 async function loadRunPage(sourceID: number, offset: number, recovery?: RunPageRecoveryContext) {
+  if (!sectionCurrent()) return false
   const generation = ++pageRequestGeneration
   const pollOwnership = { generation: pollGeneration, runID: activePollRunId }
   pendingRunOffset.value = offset
@@ -704,11 +775,13 @@ async function startCreatedRunPolling(run: DirectorySyncRun, action: 'preview' |
 }
 
 async function saveSource() {
+  if (!sectionCurrent() || saving.value || saveBlocked.value) return
   saving.value = true
   clearFeedback()
   try {
     if (selectedSourceId.value) {
       await updateDirectorySource(selectedSourceId.value, form.value)
+      if (!ownsSession()) return
       workItems.invalidateCounts()
       await Promise.all([
         loadSources({ force: true }),
@@ -716,10 +789,16 @@ async function saveSource() {
       ])
     } else {
       const res = await createDirectorySource(form.value)
+      if (!ownsSession()) return
+      if (!sectionCurrent()) {
+        settingsResources.invalidateDirectorySources(res.data.data?.id)
+        return
+      }
       selectedSourceId.value = res.data.data?.id ?? null
+      createSeparately.value = false
       await loadSources({ force: true })
     }
-    if (!isActiveRun(activeRun.value)) {
+    if (sectionCurrent() && !isActiveRun(activeRun.value)) {
       message.value = t('directorySync.saved')
     }
   } catch (e: any) {
@@ -942,8 +1021,17 @@ overrides:
     <div class="grid gap-4 lg:grid-cols-[220px_1fr]">
       <div class="space-y-2">
         <ElButton
+          v-if="parkedDraft"
+          data-testid="directory-return-draft"
+          :disabled="saving"
+          @click="returnToDraft"
+        >
+          {{ locale === 'zh-CN' ? '返回新建草稿' : 'Return to new draft' }}
+        </ElButton>
+        <ElButton
           v-for="source in sources"
           :key="source.id"
+          :disabled="unlinkedDraft && saving"
           class="!m-0 !h-auto !w-full !justify-start !whitespace-normal !rounded-md !px-3 !py-2 !text-left"
           :class="source.id === selectedSourceId ? 'border-indigo-500 bg-indigo-50 text-indigo-900' : 'border-gray-200 text-gray-700 hover:bg-gray-50'"
           @click="selectSource(source)"
@@ -955,6 +1043,36 @@ overrides:
       </div>
 
       <div class="space-y-4">
+        <ElAlert
+          v-if="unlinkedDraft && !loading && !directorySourcesError"
+          data-testid="directory-unlinked-draft"
+          type="warning"
+          :closable="false"
+          :title="draftNotice"
+        >
+          <ElButton
+            v-if="createdSource"
+            data-testid="directory-review-draft"
+            class="!h-auto max-w-full !whitespace-normal break-all"
+            :disabled="saving"
+            type="primary"
+            link
+            @click="reviewDraft"
+          >
+            {{ locale === 'zh-CN' ? '将修改带入以下来源核对' : 'Review edits for' }}
+            {{ createdSource.name }} (#{{ createdSource.id }})
+          </ElButton>
+          <ElButton
+            v-if="!createSeparately"
+            data-testid="directory-continue-create"
+            :disabled="saving"
+            link
+            type="primary"
+            @click="createSeparately = true"
+          >
+            {{ locale === 'zh-CN' ? '继续新建' : 'Continue as new' }}
+          </ElButton>
+        </ElAlert>
         <div class="grid gap-3 md:grid-cols-2">
           <label class="text-sm font-medium text-gray-700">
             {{ t('settings.name') }}
@@ -1016,6 +1134,11 @@ overrides:
           </div>
         </div>
 
+        <ElAlert v-if="sourceReadError" type="error" :title="sourceReadError" :closable="false">
+          <ElButton data-testid="directory-sources-retry" link type="primary" @click="loadSources({ reconcile: true })">
+            {{ t('pagination.retry') }}
+          </ElButton>
+        </ElAlert>
         <ElAlert v-if="message" type="success" :title="message" :closable="false" />
         <ElAlert v-if="error" type="error" :title="error" :closable="false" />
         <ElAlert v-if="activeRun && !isTerminalRun(activeRun)" type="info" :closable="false" aria-live="polite">
@@ -1052,7 +1175,9 @@ overrides:
           <ElButton data-testid="directory-run-now" :loading="activeRunAction === 'apply' && Boolean(activeRun && !isTerminalRun(activeRun))" :disabled="!selectedSourceId || actionRequestPending !== null || Boolean(activeRun && !isTerminalRun(activeRun))" @click="runNow">
             {{ activeRunAction === 'apply' && activeRun && !isTerminalRun(activeRun) ? t('directorySync.running') : t('directorySync.runNow') }}
           </ElButton>
-          <ElButton data-testid="directory-save" type="primary" :loading="saving" @click="saveSource">{{ t('settings.save') }}</ElButton>
+          <ElButton data-testid="directory-save" type="primary" :loading="saving" :disabled="saveBlocked" @click="saveSource">
+            {{ createSeparately ? t('settings.create') : t('settings.save') }}
+          </ElButton>
         </div>
 
         <section data-testid="directory-run-history" class="border-t border-gray-200 pt-4">

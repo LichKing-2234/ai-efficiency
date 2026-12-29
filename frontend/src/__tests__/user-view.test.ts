@@ -1044,7 +1044,7 @@ describe('UserView', () => {
     await flushPromises()
 
     expect(createGroupCredential).toHaveBeenCalledWith(2, '42')
-    expect(getUserProviderModels).toHaveBeenCalledWith(2, '42', 'openai')
+    expect(getUserProviderModels).toHaveBeenCalledWith(2, '42', 'openai', expect.any(AbortSignal))
   })
 
   it('disables create key while the request is in flight', async () => {
@@ -1270,6 +1270,36 @@ describe('UserView', () => {
     expect(wrapper.get('[data-testid="onboarding-step-button-0"]').attributes('aria-current')).toBe('step')
   })
 
+  it('keeps the latest model read across step navigation and cancels obsolete group reads', async () => {
+    const { getUserProviderModels } = await import('@/api/user')
+    const pending = deferred<any>()
+    const latest = deferred<any>()
+    vi.mocked(getUserProviderModels).mockReturnValueOnce(pending.promise).mockReturnValueOnce(latest.promise)
+    const { wrapper } = await mountUserView()
+    const first = vi.mocked(getUserProviderModels).mock.calls[0][3]
+    expect(wrapper.get('[data-testid="group-43"]').attributes('data-selected')).toBe('true')
+    await selectAccessGroup(wrapper, '44')
+    expect(first?.aborted).toBe(true)
+    const active = vi.mocked(getUserProviderModels).mock.calls[1][3]
+    await openOnboardingStep(wrapper, 1)
+    expect(active?.aborted).toBe(false)
+    expect(getUserProviderModels).toHaveBeenCalledTimes(2)
+    pending.resolve({ data: { data: { models: [{ id: 'previous' }] } } })
+    await flushPromises()
+    expect(wrapper.get('[data-testid="user-provider-test-run"]').attributes('disabled')).toBeDefined()
+    latest.resolve({ data: { data: { models: [{ id: 'current' }] } } })
+    await flushPromises()
+    expect(wrapper.get('[data-testid="user-provider-test-model"]').text()).toContain('current')
+    expect(wrapper.get('[data-testid="user-provider-test-run"]').attributes('disabled')).toBeUndefined()
+    const leaving = deferred<any>()
+    vi.mocked(getUserProviderModels).mockReturnValueOnce(leaving.promise)
+    await selectAccessGroup(wrapper, '43')
+    const last = vi.mocked(getUserProviderModels).mock.calls[2][3]
+    wrapper.unmount()
+    expect(last?.aborted).toBe(true)
+    leaving.resolve({ data: { data: { models: [] } } })
+  })
+
   it('loads model choices for the selected group platform', async () => {
     const { getUserProviderModels } = await import('@/api/user')
     const { wrapper } = await mountUserView()
@@ -1278,12 +1308,12 @@ describe('UserView', () => {
     const modelSelect = wrapper.get('[data-testid="user-provider-test-model"]')
     expect(modelSelect.classes()).toContain('el-select')
     expect(modelSelect.text()).toContain('Claude Sonnet 4.6')
-    expect(getUserProviderModels).toHaveBeenCalledWith(2, '43', 'anthropic')
+    expect(getUserProviderModels).toHaveBeenCalledWith(2, '43', 'anthropic', expect.any(AbortSignal))
 
     await selectAccessGroup(wrapper, '44')
     await openOnboardingStep(wrapper, 1)
 
-    expect(getUserProviderModels).toHaveBeenCalledWith(2, '44', 'openai')
+    expect(getUserProviderModels).toHaveBeenCalledWith(2, '44', 'openai', expect.any(AbortSignal))
     const refreshedSelect = wrapper.get('[data-testid="user-provider-test-model"]')
     expect(refreshedSelect.text()).toContain('GPT-5.4')
   })

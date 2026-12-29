@@ -21,6 +21,7 @@ export function useAdminSubscriptionJobs() {
   const running = computed(() => active(job.value))
   const locked = computed(() => submitting.value || running.value || checking.value || uncertain.value)
   const problem = computed(() => {
+    if (!uncertain.value && !job.value && readError.value) return t('adminReview.latestFailed')
     if (!uncertain.value) return readError.value
     const noTask = latestChecked.value && !job.value
     return [t('adminReview.unknown'), readError.value || (noTask ? t('adminReview.noLatest') : '')].filter(Boolean).join(' ')
@@ -92,12 +93,16 @@ export function useAdminSubscriptionJobs() {
       if (uncertain.value) latestChecked.value = true
       if (next) {
         acceptJob(next, initial)
-      } else if (uncertain.value) {
+      } else {
         job.value = null
         readError.value = ''
+        if (!uncertain.value) notify.value = false
       }
     } catch (err: any) {
-      if (disposed || initial) return
+      if (disposed) return
+      // No job ID means the initial lookup itself failed. Offer a manual
+      // latest-task read without treating this as a lost submission receipt.
+      if (!id && !uncertain.value) notify.value = true
       readError.value = err.response?.data?.message || err.message || t('adminReview.readFailed')
       expanded.value = true
     } finally {

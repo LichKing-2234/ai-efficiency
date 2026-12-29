@@ -27,6 +27,7 @@ const props = defineProps<{
   accountsAsOf: string
   proxyTests: Record<string, { loading: boolean; error: string; result: OpsMonitoringProxyTestResult | null }>
   concurrencyStates: Record<number, OpsMonitoringConcurrencyState>
+  isStaleCapacity: (account: OpsMonitoringAccount) => boolean
 }>()
 
 const emit = defineEmits<{
@@ -40,6 +41,7 @@ const idleConcurrencyState: OpsMonitoringConcurrencyState = { saving: false, err
 
 const editingAccountID = ref<number | null>(null)
 const draftConcurrency = ref<number | null>(null)
+const initialConcurrency = ref<number | null>(null)
 const pendingSaveAccountID = ref<number | null>(null)
 const validationError = ref('')
 
@@ -52,6 +54,7 @@ function concurrencyStateFor(accountID: number): OpsMonitoringConcurrencyState {
 
 function startConcurrencyEdit(account: OpsMonitoringAccount) {
   editingAccountID.value = account.account_id
+  initialConcurrency.value = account.concurrency
   draftConcurrency.value = account.concurrency
   pendingSaveAccountID.value = null
   validationError.value = ''
@@ -87,10 +90,10 @@ watch(
     return { saving: state.saving, saved: state.saved, error: state.error }
   },
   (current) => {
-    if (!current || current.saving || !current.saved || current.error) return
-    editingAccountID.value = null
-    draftConcurrency.value = null
+    if (!current || current.saving) return
+    // A later save from another expansion cannot confirm a failed draft.
     pendingSaveAccountID.value = null
+    if (current.saved && !current.error) cancelConcurrencyEdit()
   },
 )
 
@@ -182,6 +185,7 @@ const accountRows = computed(() => props.accounts.map((account) => ({
     ? props.proxyTests[String(account.proxy.proxy_id)] ?? { loading: false, error: '', result: null }
     : null,
   concurrencyState: concurrencyStateFor(account.account_id),
+  staleCapacity: props.isStaleCapacity(account),
 })))
 </script>
 
@@ -276,7 +280,7 @@ const accountRows = computed(() => props.accounts.map((account) => ({
                 {{ t('opsMonitoring.setConcurrency') }}
               </el-button>
               <span
-                v-if="row.concurrencyState.saved && !row.concurrencyState.error"
+                v-if="row.concurrencyState.saved && !row.concurrencyState.error && !row.staleCapacity"
                 class="text-green-600"
                 :data-testid="`ops-account-concurrency-status-${group.group_id}-${row.account.account_id}`"
               >
@@ -313,6 +317,16 @@ const accountRows = computed(() => props.accounts.map((account) => ({
               </el-button>
             </template>
           </div>
+          <p
+            v-if="row.staleCapacity"
+            role="status" class="mt-1 text-xs text-amber-800"
+            :data-testid="`ops-account-concurrency-stale-${group.group_id}-${row.account.account_id}`"
+          >{{ t('opsMonitoring.concurrencyStale') }}</p>
+          <p
+            v-if="editingAccountID === row.account.account_id && row.account.concurrency !== initialConcurrency"
+            role="status" class="mt-1 text-xs text-amber-800"
+            :data-testid="`ops-account-concurrency-changed-${group.group_id}-${row.account.account_id}`"
+          >{{ t('opsMonitoring.concurrencyChanged') }}</p>
           <div
             v-if="validationError && editingAccountID === row.account.account_id"
             class="mt-1 text-xs text-red-600"

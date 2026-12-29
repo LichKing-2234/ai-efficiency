@@ -12,7 +12,7 @@ vi.mock('@/api/client', () => {
 })
 
 import client from '@/api/client'
-import { getUserProviders, createGroupCredential, regenerateGroupCredential } from '@/api/user'
+import { getUserProviders, getUserProviderModels, createGroupCredential, regenerateGroupCredential } from '@/api/user'
 
 const mockClient = client as unknown as {
   get: ReturnType<typeof vi.fn>
@@ -28,6 +28,13 @@ describe('user API', () => {
     mockClient.get.mockResolvedValue({ data: { data: { providers: [] } } })
     await getUserProviders()
     expect(mockClient.get).toHaveBeenCalledWith('/user/providers')
+  })
+
+  it('passes the current group selection signal to the model list read', async () => {
+    const { signal } = new AbortController()
+    await getUserProviderModels(7, '42', 'openai', signal)
+    expect(mockClient.get).toHaveBeenCalledWith('/user/providers/7/groups/42/models', { params: { platform: 'openai' }, signal })
+    expect(mockClient.get.mock.lastCall![1].signal).toBe(signal)
   })
 
   it('createGroupCredential posts to the provider-and-group endpoint', async () => {

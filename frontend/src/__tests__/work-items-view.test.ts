@@ -104,14 +104,14 @@ describe('WorkItemsView', () => {
     const wrapper = await mountWorkItemsView('admin', true)
 
     expect(wrapper.find('.el-empty').exists()).toBe(false)
-    expect(wrapper.find('main a[href="/usage/quota-reset"]').exists()).toBe(false)
+    expect(wrapper.find('main a[href^="/usage/quota-reset"]').exists()).toBe(false)
     expect(wrapper.find('[data-testid="sidebar-work-items-badge"]').exists()).toBe(false)
     expect(wrapper.find('.el-skeleton').exists()).toBe(true)
 
     resolveProfile(adminProfile)
     await flushPromises()
 
-    expect(wrapper.get('main a[href="/usage/quota-reset"]').text()).toContain('3')
+    expect(wrapper.get('main a[href="/usage/quota-reset?queue=admin"]').text()).toContain('3')
     expect(wrapper.find('[data-testid="sidebar-work-items-badge"]').exists()).toBe(true)
     expect(getMe).toHaveBeenCalledTimes(1)
     expect(getWorkItemCounts).toHaveBeenCalledTimes(1)
@@ -133,7 +133,7 @@ describe('WorkItemsView', () => {
     expect(getWorkItemCounts).toHaveBeenCalledTimes(1)
     expect(wrapper.find('[role="alert"]').exists()).toBe(false)
     expect(wrapper.find('.el-empty').exists()).toBe(count === 0)
-    expect(wrapper.find('main a[href="/usage/quota-reset"]').exists()).toBe(count > 0)
+    expect(wrapper.find('main a[href="/usage/quota-reset?queue=admin"]').exists()).toBe(count > 0)
     expect(wrapper.find('[data-testid="sidebar-work-items-badge"]').exists()).toBe(count > 0)
   })
 
@@ -166,7 +166,7 @@ describe('WorkItemsView', () => {
 
     expect(getWorkItemCounts).toHaveBeenCalledTimes(2)
     expect(wrapper.find('[role="alert"]').exists()).toBe(false)
-    expect(wrapper.find('a[href="/usage/quota-reset"]').exists()).toBe(true)
+    expect(wrapper.find(`a[href="/usage/quota-reset?queue=${role === 'admin' ? 'admin' : 'approvals'}"]`).exists()).toBe(true)
   })
 
   it('keeps the last successful cards on failure but clears them when the session resets', async () => {
@@ -203,7 +203,7 @@ describe('WorkItemsView', () => {
     expect(wrapper.text()).toContain('Work Items')
     expect(wrapper.text()).toContain('Quota reset approvals')
     expect(wrapper.text()).toContain('2')
-    expect(wrapper.find('a[href="/usage/quota-reset"]').exists()).toBe(true)
+    expect(wrapper.find('a[href="/usage/quota-reset?queue=approvals"]').exists()).toBe(true)
     expect(wrapper.find('a[href="/admin/directory/offboarding"]').exists()).toBe(false)
   })
 
@@ -212,6 +212,7 @@ describe('WorkItemsView', () => {
 
     expect(wrapper.text()).toContain('Quota reset approvals')
     expect(wrapper.text()).toContain('5')
+    expect(wrapper.get('main a[href="/usage/quota-reset?queue=admin"]').text()).toContain('5')
     expect(wrapper.text()).toContain('Offboarding review')
     expect(wrapper.text()).toContain('3')
     expect(wrapper.find('a[href="/admin/directory/offboarding"]').exists()).toBe(true)
@@ -236,6 +237,6 @@ describe('WorkItemsView', () => {
     expect(wrapper.text()).toContain('AI access setup')
     expect(wrapper.text()).toContain('1')
     expect(wrapper.find('a[href="/user"]').exists()).toBe(true)
-    expect(wrapper.find('a[href="/usage/quota-reset"]').exists()).toBe(false)
+    expect(wrapper.find('a[href^="/usage/quota-reset"]').exists()).toBe(false)
   })
 })

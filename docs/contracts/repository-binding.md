@@ -46,10 +46,37 @@ from the old selection. A failed lookup presents a retry for the new selection. 
 and list reads have independent generations. A mutation that completes after
 leaving the workbench cannot refresh the new list from its previous scope.
 
+Opening details and returning to inventory preserves the binding filter,
+provider, scope, page and page size. A failed detail read offers retry for
+that repository without exposing operations or discarding the list context.
+The repair prompt appears only for a bound, active or webhook-failed
+repository with a missing webhook ID or a recorded registration failure.
+An existing ID alone does not verify webhook delivery.
+On the detail page a failed webhook registration remains a failure even
+when the HTTP response succeeds. A confirmed repair requires registration
+and a matching webhook ID on the active bound repository after readback.
+If verification fails, retry reads the repository without replaying the write.
+Changing the saved binding retires the previous provider's repair feedback
+and force-replacement choice, even when the stored webhook ID is unchanged.
+
 On the detail page, PR sync and webhook readback preserve a pending provider
 selection. Saving sends the selected provider. Starting a sync supersedes
 initial job recovery. Leaving the page stops polling and prevents late results
 from scheduling more polls.
+Only queued and running PR sync jobs are polled. The detail view stops on
+completed, failed, cancelled or abandoned jobs and allows an explicit new
+sync for a bound repository. A failed, mismatched or unknown status read
+offers a read-only retry for the same job or latest lookup. Neither read
+declares a job abandoned. The server checks for stale jobs on sync start.
+
+Both `GET /api/v1/repos/:id/pr-sync-job/latest` and
+`GET /api/v1/pr-sync-jobs/:id` report recorded PR write, labeling and usage
+refresh failures as `upsert_failed_prs`, `label_failed_prs` and
+`usage_failed_prs`. A completed job may still have failures. Counts are
+displayed separately because a PR may fail at more than one stage. Zero
+means no recorded failures at that stage. An omitted count in an older
+response is unknown. The detail page shows a warning for a positive count
+and reserves success for three explicit zeros.
 
 Finding an existing repo during normal ensure may refresh identity metadata but
 does not overwrite its binding or auto-bind an existing unbound row. Existing

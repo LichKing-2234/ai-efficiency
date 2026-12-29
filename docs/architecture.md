@@ -211,6 +211,12 @@ PostgreSQL owns the authoritative facts used by `/api/v1/work-items/counts`. The
 read model; it does not move authorization, mutation decisions, or source facts
 into Redis.
 
+An available Access Group with an existing managed credential clears the
+personal setup item across providers. A credential on a paused group cannot
+clear it when another available group is missing a credential. If no group
+is available, the previous credential-presence rule still applies. Older
+summaries without availability are treated as available.
+
 ### Backend Cache Contract
 
 - Cache keys include the explicit deployment namespace from `redis.namespace`
@@ -226,9 +232,11 @@ into Redis.
   acquisition is followed by a second cache read, waiters recover after lease
   expiry, and release uses token-checked compare-and-delete.
 - Redis command failure bypasses Redis and performs one bounded authoritative
-  load through the local flight. Relay-derived degradation remains usable for
-  that response but is not cacheable, so the next request retries the Relay
-  lookup.
+  load through the local flight. Assigned approvals and, for administrators,
+  all actionable approvals and offboarding counts are read before AI access.
+  If Relay fails or exhausts the refresh deadline, live callers receive the
+  revision-checked local counts without a cache write. Local read failures
+  still fail the request and a canceled caller stops waiting.
 - Directory offboarding count and page reads share one PostgreSQL anti-join.
   Badge reads execute only the count path; pages default to 20 rows, cap page
   size at 100, order by username then local user id, and batch-load action

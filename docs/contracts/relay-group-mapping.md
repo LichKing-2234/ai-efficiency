@@ -1300,6 +1300,42 @@ source departments confer no access. A group claimed by multiple Mappings is
 unavailable. Reads confirm the group's platform against Relay and check the
 caller's grants again after loading the provider facts.
 
+Simultaneous browser reads of the same representative group options
+share one request while its initiating view is active in the same login.
+A replacement session or a new visit after leaving that view starts an
+independent read. A late reply from the previous visit cannot restore links
+or trigger a detail lookup. Success and failure both release the request, so retries
+and subsequent visits check current grants. The selected group's account
+or plan refresh remains independent. On the representative account and
+planning pages, the sidebar and drawer use that page's confirmed options
+for the same actor. A successful retry restores both links. An empty or
+failed initial lookup grants neither link. Other pages still discover
+representative navigation independently.
+
+Opening mobile navigation on a representative page does not wait for
+another read. The initial options request covers the drawer while pending.
+After it settles, opening the drawer as a confirmed non-admin user checks
+the current options once. A temporary lookup failure preserves the visible
+selection, marks it unverified, and blocks submission until a successful
+recheck. A failed or missing response is distinct from an empty list.
+
+Losing a grant on the same Provider and platform can remove accounts from
+the current pool even if its own group remains authorized. The page withdraws
+the old account list, details and actions immediately. It never picks
+another group or submits changes on the user's behalf. If the original
+target remains available, the page can hold explicit checkbox changes in
+memory as account IDs and desired states bound to that target and revision.
+The recovery record contains no credentials or account names.
+
+After an authorized reload the page applies those changes to the returned
+selection only for the same actor, session, Provider, platform and group,
+on an editable pool with an unchanged revision. Only accounts present in
+that response qualify. The page reports restored and omitted changes and
+the reason for any omissions. A temporary pool read failure leaves these
+changes pending without displaying the old list. Switching targets, losing
+access or leaving the view discards the pending changes. Saving requires a
+separate explicit action and sends only currently listed, checked accounts.
+
 The account picker shows accounts currently attached to an authorized group
 on the same provider and platform. It shows whether each account is attached
 to the selected group and included in that group's draft. Shared accounts can
@@ -1309,6 +1345,13 @@ account detail reads the existing allow-listed configuration and cached reset
 credit count while the account remains attached to the selected group. An
 out-of-scope group or account receives a uniform access error. Provider
 diagnostics stay out of responses.
+
+On both representative pages, narrow layouts identify the selected group by
+ID, department, provider and platform. Each narrow row puts the account ID
+beside the draft checkbox and the account name below it. The checkbox label
+and save action identify the target group by ID and name even after the
+page heading scrolls away. The wide table and narrow rows use the same filter
+and draft selection. Resizing does not fetch another pool or save a draft.
 
 Representatives can save the same desired Account pool that administrators
 review in Relay Planning. Each save replaces one group's desired Account list

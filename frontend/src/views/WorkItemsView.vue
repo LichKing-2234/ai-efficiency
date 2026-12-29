@@ -89,7 +89,7 @@ function retry() {
 
         <RouterLink
           v-if="quotaResetCount > 0"
-          to="/usage/quota-reset"
+          :to="{ path: '/usage/quota-reset', query: { queue: auth.isAdmin ? 'admin' : 'approvals' } }"
           class="flex items-center justify-between gap-4 rounded-lg border border-slate-200 bg-white p-4 shadow-sm hover:border-cyan-300 hover:bg-cyan-50/30"
         >
           <div class="min-w-0">

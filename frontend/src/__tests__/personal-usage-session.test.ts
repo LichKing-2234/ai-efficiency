@@ -237,7 +237,7 @@ it.each(['normal', 'profile failure', 'count failure', 'late count'])('restores 
   expect(wrapper.get(badge).text()).toContain('1')
   expect(wrapper.find(adminCard).exists()).toBe(false)
   expect(wrapper.find('aside a[href="/repos"]').exists()).toBe(false)
-  expect(wrapper.find('main a[href="/usage/quota-reset"]').exists()).toBe(true)
+  expect(wrapper.find('main a[href="/usage/quota-reset?queue=approvals"]').exists()).toBe(true)
   expect(calls.filter(read => read === 'bob /work-items/counts')).toHaveLength(1)
   expect(writes).toEqual([])
 })

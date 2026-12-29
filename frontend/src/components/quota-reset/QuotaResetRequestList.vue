@@ -64,8 +64,13 @@ function canDecide(item: QuotaResetRequestSummary) {
 }
 
 function canRetry(item: QuotaResetRequestSummary) {
-  return item.status === 'approved_reset_failed' && (props.mode === 'admin'
-    || (props.mode === 'approvals' && !!props.actorUserId && item.approved_by_user_id === props.actorUserId))
+  if (item.status !== 'approved_reset_failed') return false
+  if (props.mode === 'admin') return true
+  const actor = props.actorUserId
+  if (props.mode !== 'approvals' || !actor || item.requester_user_id === actor) return false
+  return item.workflow_version === 1
+    ? item.resolved_approver_user_ids.includes(actor)
+    : item.approved_by_user_id === actor
 }
 
 function workflowProgress(item: QuotaResetRequestSummary) {

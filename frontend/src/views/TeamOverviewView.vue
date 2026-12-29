@@ -52,6 +52,9 @@ const creditsError = ref(false)
 const membersError = ref<{ cursor: string | null; page: number } | null>(null)
 const hasFailedReads = computed(() => summaryError.value || trendError.value || creditsError.value || membersError.value != null)
 const rangeSelection = ref<UsageRangeSelection>(presetSelection(readUsageWindowPreference()))
+// The five reads and subsequent branch pages share a date window. A
+// same-window retry must leave the other sections running.
+let windowReads: AbortController | undefined
 let summaryRequestSeq = 0
 let creditsRequestSeq = 0
 let trendRequestSeq = 0
@@ -174,7 +177,7 @@ async function loadSummary(params: TeamUsageOverviewParams) {
   summaryLoading.value = true
   summaryError.value = false
   try {
-    const response = await getTeamUsageSummary(params, () => currentSession() && requestSeq === summaryRequestSeq)
+    const response = await getTeamUsageSummary(params, () => currentSession() && requestSeq === summaryRequestSeq, windowReads?.signal)
     if (!currentSession() || requestSeq !== summaryRequestSeq) return
     if (!response.data.data) throw new Error('Missing team summary')
     summary.value = response.data.data
@@ -200,7 +203,7 @@ async function loadCredits(params: TeamUsageOverviewParams) {
       end_date: params.end_date,
       granularity: params.granularity,
       timezone: params.timezone,
-    } as TeamUsageOverviewParams, () => currentSession() && requestSeq === creditsRequestSeq)
+    } as TeamUsageOverviewParams, () => currentSession() && requestSeq === creditsRequestSeq, windowReads?.signal)
     if (!currentSession() || requestSeq !== creditsRequestSeq) return
     teamCredits.value = response.data.data ?? null
   } catch (error) {
@@ -217,7 +220,7 @@ async function loadTrend(params: TeamUsageOverviewParams) {
   trendLoading.value = true
   trendError.value = false
   try {
-    const response = await getTeamUsageTrend(params, () => currentSession() && requestSeq === trendRequestSeq)
+    const response = await getTeamUsageTrend(params, () => currentSession() && requestSeq === trendRequestSeq, windowReads?.signal)
     if (!currentSession() || requestSeq !== trendRequestSeq) return
     if (!response.data.data) throw new Error('Missing team trend')
     trend.value = response.data.data
@@ -247,7 +250,7 @@ async function loadMembers(
       ...params,
       cursor: cursor ?? undefined,
       limit: 50,
-    }, () => currentSession() && requestSeq === membersRequestSeq)
+    }, () => currentSession() && requestSeq === membersRequestSeq, windowReads?.signal)
     if (!currentSession() || requestSeq !== membersRequestSeq) return
     if (!response.data.data) throw new Error('Missing team members')
     membersPage.value = response.data.data
@@ -349,6 +352,7 @@ function showStatus() {
 }
 
 function clearOverview() {
+  windowReads?.abort()
   summary.value = null
   trend.value = null
   membersPage.value = null
@@ -367,13 +371,14 @@ function loadOverview() {
     return
   }
   clearOverview()
+  windowReads = new AbortController()
   resetMemberPagination()
   memberPageParams = { ...params }
   void loadSummary(params)
   void loadCredits(params)
   void loadTrend(params)
   void loadMembers(params, null, 0)
-  resetOrganization(params)
+  resetOrganization({ params, signal: windowReads.signal })
 }
 
 function resetMemberPagination() {
@@ -457,6 +462,7 @@ watch(statusPanel, panel => {
 }, { flush: 'post' })
 
 onBeforeUnmount(() => {
+  windowReads?.abort()
   panelObserver?.disconnect()
   memberPageParams = null
   clearOrganization()

@@ -246,8 +246,7 @@ async function fetchSelectedRepos(pushHistory = false) {
   return true
 }
 
-function syncRepoQuery(pushHistory = false) {
-  if (disposed) return
+function repoListQuery() {
   const query: Record<string, string> = {}
   if (bindingFilter.value !== 'all') {
     query.binding = bindingFilter.value
@@ -264,6 +263,12 @@ function syncRepoQuery(pushHistory = false) {
   if (currentPageSize.value !== 20) {
     query.page_size = String(currentPageSize.value)
   }
+  return query
+}
+
+function syncRepoQuery(pushHistory = false) {
+  if (disposed) return
+  const query = repoListQuery()
   if (pushHistory) void router.push({ query })
   else void router.replace({ query })
 }
@@ -343,7 +348,7 @@ watch(
 )
 
 function goToDetail(repo: RepoConfig) {
-  router.push(`/repos/${repo.id}`)
+  void router.push({ path: `/repos/${repo.id}`, query: repoListQuery() })
 }
 
 let addAttempt = 0

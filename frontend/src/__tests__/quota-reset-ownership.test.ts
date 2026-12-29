@@ -52,7 +52,7 @@ beforeEach(() => {
     else reads.push(url)
     let data: unknown = { items: [], is_representative: false, account_count: 0, total_count: 0, configured: false }
     if (url === '/work-items/counts') {
-      data = { quota_reset_admin_count: count, total_count: count }
+      data = { quota_reset_admin_count: admin ? count : 0, quota_reset_approval_count: admin ? 0 : count, total_count: count }
     } else if (url === '/auth/me') {
       if (profileGate) await profileGate
       if (unavailable) throw Object.assign(new Error('Profile unavailable'), { config, response: { status: 503 } })
@@ -69,7 +69,7 @@ beforeEach(() => {
       data = { id: 2, status: 'rejected' }
     } else if (url.endsWith('/quota-reset/requests') || url.endsWith('/quota-reset/approvals')) {
       if (config.method === 'post' && createGate) await createGate
-      const mine = url.endsWith('/requests')
+      const mine = url === '/user/quota-reset/requests'
       data = { total: 1, items: [{
         ...group, id: mine ? 1 : approval, requester_user_id: mine ? 10 : 20, status: !mine && rejected && alice ? 'rejected' : 'pending',
         resolved_approver_user_ids: [10], workflow_version: 2, current_step: 0,
@@ -110,6 +110,24 @@ const workbench = '/usage/quota-reset'
 const notice = (id: number) => workbench + '?queue=approvals&request_id=' + id
 const launch = '[data-testid="open-quota-reset-request"]'
 const submit = '[data-testid="quota-reset-submit"]'
+
+it.each([
+  [false, 'approvals', '/user/quota-reset/approvals'],
+  [true, 'admin', '/admin/quota-reset/requests'],
+] as const)('opens the counted approval queue from Work Items (admin=%s)', async (isAdmin, queue, endpoint) => {
+  admin = isAdmin
+  count = 1
+  const { wrapper, router } = await open('/work-items')
+  await wrapper.get('a[href^="/usage/quota-reset"]').trigger('click')
+  await flushPromises()
+  expect(reads.filter(url => url.includes('/quota-reset/'))).toEqual([endpoint])
+  expect(router.currentRoute.value.query.queue).toBe(queue)
+  expect(wrapper.find('[data-testid="quota-reset-approve-2"]').exists()).toBe(true)
+  router.back()
+  await flushPromises()
+  expect(wrapper.findComponent(WorkItemsView).exists()).toBe(true)
+  expect(writes).toEqual([])
+})
 
 async function draft(path: string) {
   const { wrapper } = await open(path)
@@ -247,7 +265,7 @@ it.each(['same', 'rotated', 'failed', 'switched'])('X04 refreshes Work Items aft
   await flushPromises()
   const refresh = outcome === 'same' || outcome === 'rotated'
   expect(counts()).toBe(before + Number(refresh))
-  expect(wrapper.find('a[href="/usage/quota-reset"]').exists()).toBe(refresh)
+  expect(wrapper.find('a[href="/usage/quota-reset?queue=admin"]').exists()).toBe(refresh)
   expect(router.currentRoute.value.path).toBe('/work-items')
 })
 

@@ -811,6 +811,176 @@ describe('DashboardView', () => {
     expect(wrapper.text()).not.toContain('older-model')
   })
 
+  it('withdraws the old quota window and stops pending member reads on date changes and exit', async () => {
+    const { getTeamUsageSubjectDashboard, getTeamUsageSubjectCredits } = await import('@/api/teamUsage')
+    const dashboard = vi.mocked(getTeamUsageSubjectDashboard)
+    const credits = vi.mocked(getTeamUsageSubjectCredits)
+    const monthly = deferred<any>()
+    const daily = deferred<any>()
+    const weekly = deferred<any>()
+    dashboard.mockResolvedValueOnce({ data: { data: {
+      ...usageSnapshotWithQuotas, subject: { user_id: 101, email: 'alice@example.com' },
+    } } } as any).mockReturnValueOnce(daily.promise).mockReturnValueOnce(weekly.promise)
+    credits.mockReturnValueOnce(monthly.promise)
+
+    const router = createTestRouter()
+    await router.push('/usage/members/101')
+    const wrapper = mount(DashboardView, { global: { plugins: [createPinia(), router] } })
+    await vi.dynamicImportSettled()
+    await flushPromises()
+    expect(wrapper.get('[data-testid="quota-window-used"]').text()).toContain('Monthly quota used')
+    await wrapper.get('[data-test="range-today"]').trigger('click')
+    expect(wrapper.find('[data-testid="quota-window-used"]').exists()).toBe(false)
+    expect(credits.mock.calls[0][2]?.signal.aborted).toBe(true)
+    expect(dashboard.mock.calls[1][2]?.signal.aborted).toBe(false)
+    await wrapper.get('[data-test="range-7d"]').trigger('click')
+    expect(dashboard.mock.calls[1][2]?.signal.aborted).toBe(true)
+    daily.resolve({ data: { data: usageSnapshotWithQuotas } })
+    monthly.resolve({ data: { data: { users: [{ user_id: 101, key_found: true, credits: 99 }] } } })
+    await flushPromises()
+    expect(wrapper.find('[data-testid="quota-window-used"]').exists()).toBe(false)
+    expect(credits).toHaveBeenCalledTimes(1)
+    wrapper.unmount()
+    expect(dashboard.mock.calls[2][2]?.signal.aborted).toBe(true)
+    weekly.resolve({ data: { data: usageSnapshotWithQuotas } })
+    await flushPromises()
+    expect(credits).toHaveBeenCalledTimes(1)
+  })
+
+  it('only pairs the requested member’s Credits with the selected window', async () => {
+    const { getTeamUsageSubjectDashboard, getTeamUsageSubjectCredits } = await import('@/api/teamUsage')
+    vi.mocked(getTeamUsageSubjectDashboard).mockResolvedValueOnce({ data: { data: {
+      ...usageSnapshot, subject: { user_id: 101, email: 'alice@example.com' },
+    } } } as any)
+    vi.mocked(getTeamUsageSubjectCredits).mockResolvedValueOnce({ data: { data: { users: [
+      { user_id: 102, key_found: true, credits: 99 },
+      { user_id: 101, key_found: true, credits: 0 },
+    ] } } } as any)
+    const router = createTestRouter()
+    await router.push('/usage/members/101')
+    const wrapper = mount(DashboardView, { global: { plugins: [createPinia(), router] } })
+    await vi.dynamicImportSettled()
+    await flushPromises()
+    expect(wrapper.get('[data-testid="usage-token-credits"]').text()).toBe('1.55K/0.00')
+    expect(vi.mocked(getTeamUsageSubjectCredits).mock.calls[0]).toEqual(vi.mocked(getTeamUsageSubjectDashboard).mock.calls[0])
+    wrapper.unmount()
+  })
+
+  it.each([401, 403, 503])('handles a current member Credits response of %i after showing usage', async status => {
+    const { getTeamUsageSubjectDashboard, getTeamUsageSubjectCredits } = await import('@/api/teamUsage')
+    const pending = deferred<any>()
+    vi.mocked(getTeamUsageSubjectDashboard).mockResolvedValueOnce({ data: { data: {
+      ...usageSnapshotWithQuotas,
+      subject: { subject_type: 'member', user_id: 101, email: 'alice@example.com' },
+      subject_subscription_groups: [{ group_id: '42', group_name: 'Group Alpha', editable: true }],
+    } } } as any)
+    vi.mocked(getTeamUsageSubjectCredits).mockReturnValueOnce(pending.promise)
+    const router = createTestRouter()
+    await router.push('/usage/members/101')
+    const wrapper = mount(DashboardView, { global: { plugins: [createPinia(), router] } })
+    await vi.dynamicImportSettled()
+    await flushPromises()
+    expect(wrapper.text()).toContain('alice@example.com')
+    expect(wrapper.find('[data-testid="edit-multiplier-42"]').exists()).toBe(true)
+    pending.reject({ response: { status } })
+    await flushPromises()
+    const keepUsage = status === 503
+    expect(wrapper.text().includes('Usage access denied')).toBe(!keepUsage)
+    expect(wrapper.text().includes('alice@example.com')).toBe(keepUsage)
+    for (const id of ['edit-multiplier-42', 'usage-token-credits', 'quota-window-used']) {
+      expect(wrapper.find('[data-testid="' + id + '"]').exists()).toBe(keepUsage)
+    }
+    wrapper.unmount()
+  })
+
+  it('keeps authorized team account usage without asking for personal member Credits', async () => {
+    const { getTeamUsageSubjectDashboard, getTeamUsageSubjectCredits } = await import('@/api/teamUsage')
+    vi.mocked(getTeamUsageSubjectDashboard).mockResolvedValueOnce({ data: { data: {
+      ...usageSnapshotWithQuotas, subject: { subject_type: 'team_account', user_id: 101 },
+    } } } as any)
+    const router = createTestRouter()
+    await router.push('/usage/members/101')
+    const wrapper = mount(DashboardView, { global: { plugins: [createPinia(), router] } })
+    await vi.dynamicImportSettled()
+    await flushPromises()
+    expect(getTeamUsageSubjectCredits).not.toHaveBeenCalled()
+    expect(wrapper.get('[data-testid="usage-token-credits"]').text()).toContain('1.55K')
+    expect(wrapper.find('[data-testid="quota-window-used"]').exists()).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('ignores an old Credits denial after a newer date selection succeeds', async () => {
+    const { getTeamUsageSubjectDashboard, getTeamUsageSubjectCredits } = await import('@/api/teamUsage')
+    const pending = deferred<any>()
+    const response = { data: { data: { ...usageSnapshotWithQuotas, subject: { subject_type: 'member', user_id: 101 } } } } as any
+    vi.mocked(getTeamUsageSubjectDashboard).mockResolvedValueOnce(response).mockResolvedValueOnce(response)
+    vi.mocked(getTeamUsageSubjectCredits).mockReturnValueOnce(pending.promise)
+      .mockResolvedValueOnce({ data: { data: { users: [{ user_id: 101, key_found: true, credits: 3 }] } } } as any)
+    const router = createTestRouter()
+    await router.push('/usage/members/101')
+    const wrapper = mount(DashboardView, { global: { plugins: [createPinia(), router] } })
+    await vi.dynamicImportSettled()
+    await wrapper.get('[data-test="range-today"]').trigger('click')
+    await flushPromises()
+    pending.reject({ response: { status: 403 } })
+    await flushPromises()
+    expect(wrapper.get('[data-testid="usage-token-credits"]').text()).toBe('1.55K/3.00')
+    expect(wrapper.text()).not.toContain('Usage access denied')
+    wrapper.unmount()
+  })
+
+  it.each(['range', 'refresh', 'denied', 'failed', 'member'])('keeps monthly subscription rows read-only while rechecking the same member (%s)', async mode => {
+    const { getTeamUsageSubjectDashboard } = await import('@/api/teamUsage')
+    const pending = deferred<any>()
+    const member = {
+      ...usageSnapshotWithQuotas,
+      subject: { subject_type: 'member', user_id: 101, email: 'alice@example.com' },
+      subject_subscription_groups: [{
+        group_id: '42', group_name: 'Group Alpha', subscription_status: 'active', editable: true,
+        effective_multiplier: 1, monthly_display_used_usd: 60, monthly_effective_allowance_usd: 300,
+      }],
+    }
+    vi.mocked(getTeamUsageSubjectDashboard).mockResolvedValueOnce({ data: { data: member } } as any)
+      .mockReturnValueOnce(pending.promise)
+    const router = createTestRouter()
+    await router.push('/usage/members/101')
+    const wrapper = mount(DashboardView, { global: { plugins: [createPinia(), router] } })
+    await vi.dynamicImportSettled()
+    await flushPromises()
+    const edit = '[data-testid="edit-multiplier-42"]'
+    const previous = wrapper.get('[data-subscription-list]').element
+    if (mode === 'member') {
+      await router.push('/usage/members/102')
+      await flushPromises()
+      expect(wrapper.find('[data-subscription-list]').exists()).toBe(false)
+      expect(wrapper.text()).not.toContain('alice@example.com')
+      pending.reject({ response: { status: 403 } })
+    } else {
+      if (mode === 'refresh') await wrapper.findAll('button').find(button => button.text() === 'Refresh')!.trigger('click')
+      else await wrapper.get('[data-test="range-today"]').trigger('click')
+      await flushPromises()
+      expect(wrapper.get('[data-subscription-list]').element).toBe(previous)
+      expect(wrapper.get(edit).attributes('disabled')).toBeDefined()
+      expect(wrapper.get('[data-testid="member-subscription-progress"]').text()).toContain('Updating')
+      expect(wrapper.text()).toContain('Monthly usage / quota')
+      expect(wrapper.text()).toContain('$60.00 / $300.00')
+      if (mode !== 'refresh') expect(wrapper.find('[data-testid="quota-window-used"]').exists()).toBe(false)
+      if (mode === 'denied' || mode === 'failed') pending.reject({ response: { status: mode === 'denied' ? 403 : 503 } })
+      else pending.resolve({ data: { data: member } })
+    }
+    await flushPromises()
+    expect(wrapper.find('[data-testid="member-subscription-progress"]').exists()).toBe(false)
+    if (mode === 'range' || mode === 'refresh') {
+      expect(wrapper.get(edit).attributes('disabled')).toBeUndefined()
+      expect(wrapper.get('[data-subscription-list]').element).toBe(previous)
+      expect(wrapper.get('[data-testid="quota-window-used"]').text()).toContain(mode === 'range' ? 'Daily' : 'Monthly')
+    } else {
+      expect(wrapper.find(edit).exists()).toBe(false)
+      expect(wrapper.text()).not.toContain('$60.00 / $300.00')
+    }
+    wrapper.unmount()
+  })
+
   it('renders member tokens before credits and clears them when switching members', async () => {
     const { getTeamUsageSubjectDashboard, getTeamUsageSubjectCredits } = await import('@/api/teamUsage')
     const credits = deferred<any>()
@@ -828,7 +998,7 @@ describe('DashboardView', () => {
     await router.push('/usage/members/226')
     credits.resolve({ data: { data: { users: [{ key_found: true, credits: 99 }] } } })
     await flushPromises()
-    expect(getTeamUsageSubjectDashboard).toHaveBeenLastCalledWith(226, expect.anything())
+    expect(getTeamUsageSubjectDashboard).toHaveBeenLastCalledWith(226, expect.anything(), expect.objectContaining({ signal: expect.any(AbortSignal) }))
     expect(wrapper.text()).not.toContain('pat@example.org')
     expect(wrapper.text()).not.toContain('1.55K')
     nextMember.reject({ response: { status: 403 } })
@@ -869,7 +1039,7 @@ describe('DashboardView', () => {
     mount(DashboardView, { global: { plugins: [createPinia(), router] } })
     await flushPromises()
 
-    expect(getTeamUsageSubjectDashboard).toHaveBeenCalledWith(225, expect.objectContaining({ granularity: 'hour' }))
+    expect(getTeamUsageSubjectDashboard).toHaveBeenCalledWith(225, expect.objectContaining({ granularity: 'hour' }), expect.objectContaining({ signal: expect.any(AbortSignal) }))
     expect(getUserUsageDashboard).not.toHaveBeenCalled()
     expect(getUserUsageGroupQuotas).not.toHaveBeenCalled()
   })
@@ -1277,7 +1447,7 @@ describe('DashboardView', () => {
     const wrapper = mount(DashboardView, { global: { plugins: [createPinia(), router] } })
     await flushPromises()
 
-    expect(getTeamUsageSubjectDashboard).toHaveBeenCalledWith(101, expect.objectContaining({ granularity: 'day' }))
+    expect(getTeamUsageSubjectDashboard).toHaveBeenCalledWith(101, expect.objectContaining({ granularity: 'day' }), expect.objectContaining({ signal: expect.any(AbortSignal) }))
     expect(getUserUsageDashboard).not.toHaveBeenCalled()
     expect(listTeamUsageSubjects).not.toHaveBeenCalled()
     expect(wrapper.find('[data-testid="usage-subject-selector"]').exists()).toBe(false)
@@ -1527,6 +1697,9 @@ describe('DashboardView', () => {
     expect(subscriptionIndex).toBeGreaterThanOrEqual(0)
     expect(quotaIndex).toBeGreaterThanOrEqual(0)
     expect(subscriptionIndex).toBeLessThan(quotaIndex)
+    expect(wrapper.find('[data-testid="usage-user-concurrency"]').exists()).toBe(false)
+    expect(wrapper.text()).not.toContain('Primary-provider groups with reusable API keys.')
+    expect(getUserUsageGroupPoolUsage).not.toHaveBeenCalled()
   })
 
   it('loads canonical member route directly without paging representative subjects', async () => {
@@ -1576,7 +1749,7 @@ describe('DashboardView', () => {
 
     expect(listTeamUsageSubjects).not.toHaveBeenCalled()
     expect(getUserUsageDashboard).not.toHaveBeenCalled()
-    expect(getTeamUsageSubjectDashboard).toHaveBeenCalledWith(225, expect.objectContaining({ granularity: 'day' }))
+    expect(getTeamUsageSubjectDashboard).toHaveBeenCalledWith(225, expect.objectContaining({ granularity: 'day' }), expect.objectContaining({ signal: expect.any(AbortSignal) }))
     expect(wrapper.find('[data-testid="usage-subject-selector"]').exists()).toBe(false)
     expect(wrapper.get('h1').text()).toBe('Member Usage')
     expect(wrapper.text()).toContain('pat@example.com')

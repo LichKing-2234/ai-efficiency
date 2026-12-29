@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import AppLayout from '@/components/AppLayout.vue'
 import { useMediaQuery } from '@/composables/useMediaQuery'
@@ -12,6 +12,7 @@ import {
   removeDirectoryOffboardingWhitelist,
   restoreDirectoryOffboardingCandidate,
 } from '@/api/directory'
+import { useOffboardingList } from '@/composables/useOffboardingList'
 import { usePageOwner } from '@/composables/usePageSession'
 import { useI18n } from '@/i18n'
 import { directoryOffboardingMessages } from '@/locales/directoryOffboarding'
@@ -28,21 +29,13 @@ const router = useRouter()
 const { locale, t: baseT } = useI18n()
 const t = createFeatureTranslator(locale, baseT, 'directoryOffboarding.', directoryOffboardingMessages)
 const workItems = useWorkItemsStore()
-const candidates = ref<DirectoryOffboardingCandidate[]>([])
-const q = ref('')
-const page = ref(1)
-const pageSize = ref(20)
 const desktopPagination = useMediaQuery('(min-width: 768px)', true)
-const total = ref(0)
 const confirmationEmail = ref('')
-const loading = ref(false)
 const disableDialogOpen = ref(false)
 const selectedCandidate = ref<DirectoryOffboardingCandidate | null>(null)
 const disablingUserID = ref<number | null>(null)
 const disableError = ref('')
 const message = ref('')
-const error = ref('')
-let requestGeneration = 0
 
 // Pending-review candidates, whitelisted users and already-disabled accounts are
 // three views over the same admin decision surface, so they share the page and
@@ -55,49 +48,63 @@ function tabFromQuery(value: unknown): OffboardingTab {
 }
 const activeTab = ref<OffboardingTab>(tabFromQuery(route.query.tab))
 
-const whitelist = ref<DirectoryOffboardingWhitelistEntry[]>([])
-const whitelistQuery = ref('')
-const whitelistPage = ref(1)
-const whitelistPageSize = ref(20)
-const whitelistTotal = ref(0)
-const whitelistLoading = ref(false)
-const whitelistError = ref('')
 const whitelistMessage = ref('')
-let whitelistGeneration = 0
-
 const whitelistDialogOpen = ref(false)
 const whitelistCandidate = ref<DirectoryOffboardingCandidate | null>(null)
 const whitelistReason = ref('')
-const whitelistSubmitting = ref(false)
+// History can dismiss a dialog while its write still owns this person.
+const addingToWhitelist = reactive(new Set<number>())
+const whitelistSubmitting = computed(() => {
+  const candidate = whitelistCandidate.value
+  return !!candidate && addingToWhitelist.has(candidate.user_id)
+})
 const whitelistDialogError = ref('')
 const removingWhitelistUserID = ref<number | null>(null)
 
-const disabledUsers = ref<DirectoryOffboardingDisabledEntry[]>([])
-const disabledQuery = ref('')
-const disabledPage = ref(1)
-const disabledPageSize = ref(20)
-const disabledTotal = ref(0)
-const disabledLoading = ref(false)
-const disabledError = ref('')
 const disabledMessage = ref('')
-let disabledGeneration = 0
-
 const restoreDialogOpen = ref(false)
 const restoreTarget = ref<DirectoryOffboardingDisabledEntry | null>(null)
 const restoringUserID = ref<number | null>(null)
 const restoreError = ref('')
 
-const hasDisabled = computed(() => disabledUsers.value.length > 0)
-const disabledTotalPages = computed(() => Math.max(1, Math.ceil(disabledTotal.value / disabledPageSize.value)))
-const showDisabledPagination = computed(() => hasDisabled.value && disabledTotal.value > disabledPageSize.value)
+let disposed = false
+onBeforeUnmount(() => { disposed = true })
 
+function syncQuery(tab: OffboardingTab, { q, page, page_size }: { q: string; page: number; page_size: number }, push = false) {
+  if (disposed || activeTab.value !== tab || route.path !== '/admin/directory/offboarding') return
+  const query: Record<string, string> = {}
+  if (tab !== 'candidates') query.tab = tab
+  if (q) query.q = q
+  if (page > 1) query.page = String(page)
+  if (page_size !== 20) query.page_size = String(page_size)
+  if (push) void router.push({ query })
+  else void router.replace({ query })
+}
+
+const lists = {
+  candidates: useOffboardingList(listDirectoryOffboardingCandidates, () => t('directoryOffboarding.loadFailed'),
+    (next, push) => syncQuery('candidates', next, push)),
+  whitelist: useOffboardingList(listDirectoryOffboardingWhitelist, () => t('directoryOffboarding.whitelistLoadFailed'),
+    (next, push) => syncQuery('whitelist', next, push)),
+  disabled: useOffboardingList(listDirectoryDisabledOffboarding, () => t('directoryOffboarding.disabledLoadFailed'),
+    (next, push) => syncQuery('disabled', next, push)),
+}
+const { items: candidates, draft: q, page, pageSize, total, loading, error, pages: totalPages } = lists.candidates
+const {
+  items: whitelist, draft: whitelistQuery, page: whitelistPage, pageSize: whitelistPageSize,
+  total: whitelistTotal, loading: whitelistLoading, error: whitelistError, pages: whitelistTotalPages,
+} = lists.whitelist
+const {
+  items: disabledUsers, draft: disabledQuery, page: disabledPage, pageSize: disabledPageSize,
+  total: disabledTotal, loading: disabledLoading, error: disabledError, pages: disabledTotalPages,
+} = lists.disabled
+const hasDisabled = computed(() => disabledUsers.value.length > 0)
+const showDisabledPagination = computed(() => hasDisabled.value && disabledTotal.value > disabledPageSize.value)
 const hasWhitelist = computed(() => whitelist.value.length > 0)
-const whitelistTotalPages = computed(() => Math.max(1, Math.ceil(whitelistTotal.value / whitelistPageSize.value)))
 const showWhitelistPagination = computed(() => hasWhitelist.value && whitelistTotal.value > whitelistPageSize.value)
 const canSubmitWhitelist = computed(() => whitelistReason.value.trim().length > 0 && !whitelistSubmitting.value)
 
 const hasCandidates = computed(() => candidates.value.length > 0)
-const totalPages = computed(() => Math.max(1, Math.ceil(total.value / pageSize.value)))
 const pageStart = computed(() => total.value === 0 ? 0 : ((page.value - 1) * pageSize.value) + 1)
 const pageEnd = computed(() => Math.min(total.value, page.value * pageSize.value))
 const showPagination = computed(() => hasCandidates.value && total.value > pageSize.value)
@@ -105,173 +112,23 @@ const disableConfirmationMatches = computed(() => (
   selectedCandidate.value ? confirmed(selectedCandidate.value) : false
 ))
 
-// A page transition may keep the previous rows, but a new search has a
-// different set of people and must not offer actions on the old results.
-const searches = { candidates: '', whitelist: '', disabled: '' }
-let disposed = false
-onBeforeUnmount(() => {
-  disposed = true
-  requestGeneration++
-  whitelistGeneration++
-  disabledGeneration++
-})
-
-async function loadCandidates(allowPageClamp = true, pushHistory = false) {
-  if (disposed) return
-  if (searches.candidates !== q.value.trim()) {
-    searches.candidates = q.value.trim()
-    candidates.value = []
-    total.value = 0
-  }
-  const generation = ++requestGeneration
-  loading.value = true
-  error.value = ''
-  try {
-    const params = { q: q.value.trim(), page: page.value, page_size: pageSize.value }
-    const res = await listDirectoryOffboardingCandidates(params)
-    if (generation !== requestGeneration) return undefined
-    const data = res.data.data
-    candidates.value = data?.items ?? []
-    total.value = data?.total ?? candidates.value.length
-    page.value = data?.page ?? page.value
-    pageSize.value = data?.page_size ?? pageSize.value
-    const lastPage = Math.max(1, Math.ceil(total.value / pageSize.value))
-    if (allowPageClamp && page.value > lastPage) {
-      page.value = lastPage
-      return loadCandidates(false, pushHistory)
-    }
-    syncQuery('candidates', pushHistory)
-    return true
-  } catch (e: any) {
-    if (generation !== requestGeneration) return undefined
-    error.value = e?.response?.data?.message || e?.message || t('directoryOffboarding.loadFailed')
-    return false
-  } finally {
-    if (generation === requestGeneration) loading.value = false
-  }
-}
-
-function syncQuery(owner: OffboardingTab, pushHistory = false) {
-  if (disposed || activeTab.value !== owner) return
-  const query: Record<string, string> = {}
-  if (activeTab.value === 'whitelist') {
-    // Each tab keeps its own search term, so the shared `q` query parameter must
-    // describe whichever tab is showing.
-    query.tab = 'whitelist'
-    if (whitelistQuery.value.trim()) query.q = whitelistQuery.value.trim()
-    if (whitelistPage.value > 1) query.page = String(whitelistPage.value)
-    if (whitelistPageSize.value !== 20) query.page_size = String(whitelistPageSize.value)
-  } else if (activeTab.value === 'disabled') {
-    query.tab = 'disabled'
-    if (disabledQuery.value.trim()) query.q = disabledQuery.value.trim()
-    if (disabledPage.value > 1) query.page = String(disabledPage.value)
-    if (disabledPageSize.value !== 20) query.page_size = String(disabledPageSize.value)
-  } else {
-    if (q.value.trim()) query.q = q.value.trim()
-    if (page.value > 1) query.page = String(page.value)
-    if (pageSize.value !== 20) query.page_size = String(pageSize.value)
-  }
-  if (pushHistory) void router.push({ query })
-  else void router.replace({ query })
-}
-
 function selectTab(tab: OffboardingTab) {
   if (activeTab.value === tab) return
   activeTab.value = tab
-  message.value = ''
-  error.value = ''
-  whitelistMessage.value = ''
-  whitelistError.value = ''
-  disabledMessage.value = ''
-  disabledError.value = ''
+  message.value = whitelistMessage.value = disabledMessage.value = ''
   restoreError.value = ''
-  if (tab === 'whitelist') {
-    void loadWhitelist()
-  } else if (tab === 'disabled') {
-    void loadDisabled()
-  } else {
-    void loadCandidates()
-  }
-  syncQuery(tab)
+  syncQuery(tab, lists[tab].selection.value)
+  void lists[tab].refresh()
 }
 
-async function loadWhitelist() {
-  if (disposed) return
-  if (searches.whitelist !== whitelistQuery.value.trim()) {
-    searches.whitelist = whitelistQuery.value.trim()
-    whitelist.value = []
-    whitelistTotal.value = 0
+// Leaving a dialog retires its feedback, but a committed change can also
+// invalidate a list re-opened while the write was in flight.
+function reconcileChangedLists(...tabs: OffboardingTab[]) {
+  if (disposed || route.path !== '/admin/directory/offboarding') return
+  for (const tab of tabs) {
+    if (activeTab.value === tab) void lists[tab].readAfterChange()
+    else lists[tab].invalidate()
   }
-  const generation = ++whitelistGeneration
-  whitelistLoading.value = true
-  whitelistError.value = ''
-  try {
-    const res = await listDirectoryOffboardingWhitelist({
-      q: whitelistQuery.value.trim(),
-      page: whitelistPage.value,
-      page_size: whitelistPageSize.value,
-    })
-    if (generation !== whitelistGeneration) return undefined
-    const data = res.data.data
-    whitelist.value = data?.items ?? []
-    whitelistTotal.value = data?.total ?? whitelist.value.length
-    whitelistPage.value = data?.page ?? whitelistPage.value
-    whitelistPageSize.value = data?.page_size ?? whitelistPageSize.value
-    return true
-  } catch (e: any) {
-    if (generation !== whitelistGeneration) return undefined
-    whitelistError.value = e?.response?.data?.message || e?.message || t('directoryOffboarding.whitelistLoadFailed')
-    return false
-  } finally {
-    if (generation === whitelistGeneration) whitelistLoading.value = false
-  }
-}
-
-async function loadDisabled() {
-  if (disposed) return
-  if (searches.disabled !== disabledQuery.value.trim()) {
-    searches.disabled = disabledQuery.value.trim()
-    disabledUsers.value = []
-    disabledTotal.value = 0
-  }
-  const generation = ++disabledGeneration
-  disabledLoading.value = true
-  disabledError.value = ''
-  try {
-    const res = await listDirectoryDisabledOffboarding({
-      q: disabledQuery.value.trim(),
-      page: disabledPage.value,
-      page_size: disabledPageSize.value,
-    })
-    if (generation !== disabledGeneration) return undefined
-    const data = res.data.data
-    disabledUsers.value = data?.items ?? []
-    disabledTotal.value = data?.total ?? disabledUsers.value.length
-    disabledPage.value = data?.page ?? disabledPage.value
-    disabledPageSize.value = data?.page_size ?? disabledPageSize.value
-    return true
-  } catch (e: any) {
-    if (generation !== disabledGeneration) return undefined
-    disabledError.value = e?.response?.data?.message || e?.message || t('directoryOffboarding.disabledLoadFailed')
-    return false
-  } finally {
-    if (generation === disabledGeneration) disabledLoading.value = false
-  }
-}
-
-async function searchDisabled() {
-  disabledPage.value = 1
-  const loaded = await loadDisabled()
-  if (loaded) syncQuery('disabled', true)
-}
-
-async function changeDisabledPage(nextPage: number) {
-  if (nextPage < 1 || nextPage > disabledTotalPages.value || nextPage === disabledPage.value || disabledLoading.value) return
-  const previousPage = disabledPage.value
-  disabledPage.value = nextPage
-  const loaded = await loadDisabled()
-  if (loaded === false) disabledPage.value = previousPage
-  if (loaded) syncQuery('disabled', true)
 }
 
 function operatorLabel(entry: DirectoryOffboardingDisabledEntry) {
@@ -309,16 +166,12 @@ async function confirmRestore(entry: DirectoryOffboardingDisabledEntry) {
     if (!session()) return
     workItems.invalidateCounts()
     const counts = workItems.loadCounts({ force: true })
-    if (!active()) return
+    if (!active()) return reconcileChangedLists('disabled', 'candidates')
     disabledMessage.value = t('directoryOffboarding.restored', { email: entry.email })
     restoreDialogOpen.value = false
     restoreTarget.value = null
-    const remainingTotal = Math.max(0, disabledTotal.value - 1)
-    disabledPage.value = Math.min(disabledPage.value, Math.max(1, Math.ceil(remainingTotal / disabledPageSize.value)))
-    await Promise.all([
-      loadDisabled().then(loaded => { if (loaded) syncQuery('disabled') }),
-      counts,
-    ])
+    lists.candidates.invalidate()
+    await Promise.all([lists.disabled.refresh(true), counts])
   } catch (e: any) {
     if (!active() || !session()) return
     restoreError.value = e?.response?.data?.message || e?.message || t('directoryOffboarding.restoreFailed')
@@ -327,22 +180,12 @@ async function confirmRestore(entry: DirectoryOffboardingDisabledEntry) {
   }
 }
 
-async function searchWhitelist() {
-  whitelistPage.value = 1
-  const loaded = await loadWhitelist()
-  if (loaded) syncQuery('whitelist', true)
-}
-
-async function changeWhitelistPage(nextPage: number) {
-  if (nextPage < 1 || nextPage > whitelistTotalPages.value || nextPage === whitelistPage.value || whitelistLoading.value) return
-  const previousPage = whitelistPage.value
-  whitelistPage.value = nextPage
-  const loaded = await loadWhitelist()
-  if (loaded === false) whitelistPage.value = previousPage
-  if (loaded) syncQuery('whitelist', true)
+function candidateBusy(candidate: DirectoryOffboardingCandidate) {
+  return loading.value || disablingUserID.value !== null || addingToWhitelist.has(candidate.user_id)
 }
 
 function openWhitelistDialog(candidate: DirectoryOffboardingCandidate) {
+  if (!pageCurrent() || candidateBusy(candidate)) return
   whitelistCandidate.value = candidate
   whitelistReason.value = ''
   whitelistDialogError.value = ''
@@ -358,8 +201,8 @@ function closeWhitelistDialog() {
 async function submitWhitelist() {
   if (!pageCurrent()) return
   const candidate = whitelistCandidate.value
-  if (!candidate || !canSubmitWhitelist.value) return
-  whitelistSubmitting.value = true
+  if (!candidate || candidateBusy(candidate) || !canSubmitWhitelist.value) return
+  addingToWhitelist.add(candidate.user_id)
   whitelistDialogError.value = ''
   const session = captureSessionOwner()
   const active = () => !disposed && whitelistCandidate.value === candidate
@@ -368,68 +211,48 @@ async function submitWhitelist() {
     if (!session()) return
     workItems.invalidateCounts()
     const counts = workItems.loadCounts({ force: true })
-    if (!active()) return
+    if (!active()) return reconcileChangedLists('candidates', 'whitelist')
     whitelistDialogOpen.value = false
     whitelistCandidate.value = null
     message.value = t('directoryOffboarding.addedToWhitelist', { email: candidate.email })
     await Promise.all([
-      loadCandidates(),
-      // The whitelist badge is visible from both tabs, so it must refresh even
-      // when the add happened from the candidate list.
-      loadWhitelist().then(loaded => { if (loaded) syncQuery('whitelist') }),
+      lists.candidates.refresh(true),
+      // Refresh the whitelist badge after an addition from the candidate list.
+      lists.whitelist.refresh(),
       counts,
     ])
   } catch (e: any) {
     if (!active() || !session()) return
     whitelistDialogError.value = e?.response?.data?.message || e?.message || t('directoryOffboarding.addWhitelistFailed')
   } finally {
-    whitelistSubmitting.value = false
+    addingToWhitelist.delete(candidate.user_id)
   }
 }
 
 async function removeWhitelistEntry(entry: DirectoryOffboardingWhitelistEntry) {
   if (!pageCurrent()) return
   if (removingWhitelistUserID.value !== null) return
+  const session = captureSessionOwner()
+  const source = lists.whitelist.selection.value
+  const active = () => !disposed && activeTab.value === 'whitelist' && !whitelistLoading.value
+    && source === lists.whitelist.selection.value
   removingWhitelistUserID.value = entry.user_id
   whitelistError.value = ''
   whitelistMessage.value = ''
   try {
     await removeDirectoryOffboardingWhitelist(entry.user_id)
-    whitelistMessage.value = t('directoryOffboarding.removedFromWhitelist', { email: entry.email })
+    if (!session()) return
     workItems.invalidateCounts()
-    const remainingTotal = Math.max(0, whitelistTotal.value - 1)
-    whitelistPage.value = Math.min(whitelistPage.value, Math.max(1, Math.ceil(remainingTotal / whitelistPageSize.value)))
-    await Promise.all([
-      loadWhitelist().then(loaded => { if (loaded) syncQuery('whitelist') }),
-      workItems.loadCounts({ force: true }),
-    ])
+    const counts = workItems.loadCounts({ force: true })
+    if (!active()) return reconcileChangedLists('whitelist', 'candidates')
+    whitelistMessage.value = t('directoryOffboarding.removedFromWhitelist', { email: entry.email })
+    lists.candidates.invalidate()
+    await Promise.all([lists.whitelist.refresh(true), counts])
   } catch (e: any) {
+    if (!session() || !active()) return
     whitelistError.value = e?.response?.data?.message || e?.message || t('directoryOffboarding.removeWhitelistFailed')
   } finally {
     removingWhitelistUserID.value = null
-  }
-}
-
-async function searchCandidates() {
-  page.value = 1
-  await loadCandidates(true, true)
-}
-
-async function changePage(nextPage: number) {
-  if (nextPage < 1 || nextPage > totalPages.value || nextPage === page.value || loading.value) return
-  const previousPage = page.value
-  page.value = nextPage
-  if (await loadCandidates(true, true) === false) page.value = previousPage
-}
-
-async function changePageSize(nextPageSize: number) {
-  const previousPage = page.value
-  const previousPageSize = pageSize.value
-  page.value = 1
-  pageSize.value = nextPageSize
-  if (await loadCandidates(true, true) === false) {
-    page.value = previousPage
-    pageSize.value = previousPageSize
   }
 }
 
@@ -463,51 +286,7 @@ watch(
       disabledError.value = ''
       restoreError.value = ''
     }
-    if (nextTab === 'whitelist') {
-      if (
-        !enteringTab && whitelistQuery.value === nextQuery
-        && whitelistPage.value === nextPage
-        && whitelistPageSize.value === nextPageSize
-      ) return
-      if (whitelistPage.value !== nextPage || whitelistPageSize.value !== nextPageSize) {
-        whitelist.value = []
-        whitelistTotal.value = 0
-      }
-      whitelistQuery.value = nextQuery
-      whitelistPage.value = nextPage
-      whitelistPageSize.value = nextPageSize
-      void loadWhitelist()
-      return
-    }
-    if (nextTab === 'disabled') {
-      if (
-        !enteringTab && disabledQuery.value === nextQuery
-        && disabledPage.value === nextPage
-        && disabledPageSize.value === nextPageSize
-      ) return
-      if (disabledPage.value !== nextPage || disabledPageSize.value !== nextPageSize) {
-        disabledUsers.value = []
-        disabledTotal.value = 0
-      }
-      disabledQuery.value = nextQuery
-      disabledPage.value = nextPage
-      disabledPageSize.value = nextPageSize
-      void loadDisabled()
-      return
-    }
-    if (
-      !enteringTab && q.value === nextQuery
-      && page.value === nextPage
-      && pageSize.value === nextPageSize
-    ) return
-    if (page.value !== nextPage || pageSize.value !== nextPageSize) {
-      candidates.value = []
-      total.value = 0
-    }
-    q.value = nextQuery
-    page.value = nextPage
-    pageSize.value = nextPageSize
-    void loadCandidates()
+    void lists[nextTab].restore({ q: nextQuery, page: nextPage, page_size: nextPageSize }, enteringTab)
   },
   { immediate: true },
 )
@@ -534,7 +313,7 @@ function offboardingStatusType(status: string | null | undefined) {
 }
 
 function openDisableDialog(candidate: DirectoryOffboardingCandidate) {
-  if (disablingUserID.value !== null) return
+  if (!pageCurrent() || candidateBusy(candidate)) return
   message.value = ''
   error.value = ''
   disableError.value = ''
@@ -551,7 +330,7 @@ function closeDisableDialog() {
 
 async function disableCandidate(candidate: DirectoryOffboardingCandidate) {
   if (!pageCurrent()) return
-  if (candidate !== selectedCandidate.value || !confirmed(candidate) || disablingUserID.value !== null) return
+  if (candidate !== selectedCandidate.value || !confirmed(candidate) || candidateBusy(candidate)) return
   disablingUserID.value = candidate.user_id
   message.value = ''
   error.value = ''
@@ -566,14 +345,10 @@ async function disableCandidate(candidate: DirectoryOffboardingCandidate) {
     if (!session()) return
     workItems.invalidateCounts()
     const counts = workItems.loadCounts({ force: true })
-    if (!active()) return
+    if (!active()) return reconcileChangedLists('candidates', 'disabled')
     message.value = t('directoryOffboarding.disabled', { email: candidate.email })
-    const remainingTotal = Math.max(0, total.value - 1)
-    page.value = Math.min(page.value, Math.max(1, Math.ceil(remainingTotal / pageSize.value)))
-    await Promise.all([
-      loadCandidates(),
-      counts,
-    ])
+    lists.disabled.invalidate()
+    await Promise.all([lists.candidates.refresh(true), counts])
     disableDialogOpen.value = false
     selectedCandidate.value = null
   } catch (e: any) {
@@ -605,7 +380,7 @@ async function disableCandidate(candidate: DirectoryOffboardingCandidate) {
             @click="selectTab('candidates')"
           >
             {{ t('directoryOffboarding.tabCandidates') }}
-            <span class="rounded-full bg-slate-100 px-2 text-xs font-semibold text-slate-600">{{ total }}</span>
+            <span class="rounded-full bg-slate-100 px-2 text-xs font-semibold text-slate-600">{{ lists.candidates.known.value ? total : '—' }}</span>
           </button>
           <button
             type="button"
@@ -617,7 +392,7 @@ async function disableCandidate(candidate: DirectoryOffboardingCandidate) {
             @click="selectTab('whitelist')"
           >
             {{ t('directoryOffboarding.tabWhitelist') }}
-            <span class="rounded-full bg-cyan-50 px-2 text-xs font-semibold text-cyan-700">{{ whitelistTotal }}</span>
+            <span class="rounded-full bg-cyan-50 px-2 text-xs font-semibold text-cyan-700">{{ lists.whitelist.known.value ? whitelistTotal : '—' }}</span>
           </button>
           <button
             type="button"
@@ -629,7 +404,7 @@ async function disableCandidate(candidate: DirectoryOffboardingCandidate) {
             @click="selectTab('disabled')"
           >
             {{ t('directoryOffboarding.tabDisabled') }}
-            <span class="rounded-full bg-rose-50 px-2 text-xs font-semibold text-rose-700">{{ disabledTotal }}</span>
+            <span class="rounded-full bg-rose-50 px-2 text-xs font-semibold text-rose-700">{{ lists.disabled.known.value ? disabledTotal : '—' }}</span>
           </button>
         </div>
       </div>
@@ -644,6 +419,9 @@ async function disableCandidate(candidate: DirectoryOffboardingCandidate) {
         />
       </div>
 
+      <p v-if="lists[activeTab].loading.value && lists[activeTab].items.value.length" role="status" class="text-sm text-slate-500">
+        {{ baseT('settings.loading') }}
+      </p>
       <template v-if="activeTab === 'candidates'">
       <ElAlert
         v-if="message"
@@ -661,7 +439,7 @@ async function disableCandidate(candidate: DirectoryOffboardingCandidate) {
         :closable="false"
         show-icon
       >
-        <ElButton data-testid="offboarding-page-retry" link type="primary" @click="loadCandidates()">{{ baseT('pagination.retry') }}</ElButton>
+        <ElButton data-testid="offboarding-page-retry" link type="primary" @click="lists.candidates.retry()">{{ baseT('pagination.retry') }}</ElButton>
       </ElAlert>
 
       <section data-testid="offboarding-work-surface" class="max-w-5xl overflow-hidden rounded-lg border border-slate-200 bg-white shadow-sm">
@@ -669,11 +447,12 @@ async function disableCandidate(candidate: DirectoryOffboardingCandidate) {
           <div class="flex min-w-0 flex-1 flex-col gap-2 sm:flex-row">
             <ElInput
               v-model="q"
+              @keyup.enter="lists.candidates.search()"
               type="search"
               class="w-full sm:max-w-64"
               :placeholder="t('directoryOffboarding.searchPlaceholder')"
             />
-            <ElButton data-testid="offboarding-search" class="shrink-0" @click="searchCandidates">
+            <ElButton data-testid="offboarding-search" class="shrink-0" @click="lists.candidates.search()">
               {{ t('adminUsers.search') }}
             </ElButton>
           </div>
@@ -740,8 +519,9 @@ async function disableCandidate(candidate: DirectoryOffboardingCandidate) {
             <div class="mt-4 flex flex-wrap justify-end gap-2">
               <ElButton
                 :data-testid="`add-whitelist-${candidate.user_id}`"
+                :loading="addingToWhitelist.has(candidate.user_id)"
                 class="w-full sm:w-auto"
-                :disabled="disablingUserID !== null"
+                :disabled="candidateBusy(candidate)"
                 @click="openWhitelistDialog(candidate)"
               >
                 {{ t('directoryOffboarding.addToWhitelist') }}
@@ -750,7 +530,7 @@ async function disableCandidate(candidate: DirectoryOffboardingCandidate) {
                 :data-testid="`disable-relay-user-${candidate.user_id}`"
                 type="danger"
                 class="w-full sm:w-auto"
-                :disabled="disablingUserID !== null"
+                :disabled="candidateBusy(candidate)"
                 @click="openDisableDialog(candidate)"
               >
                 {{ t('directoryOffboarding.disableRelayUser') }}
@@ -777,8 +557,8 @@ async function disableCandidate(candidate: DirectoryOffboardingCandidate) {
             :pager-count="5"
             :disabled="loading"
             :layout="desktopPagination ? 'sizes, prev, pager, next' : 'prev, slot, next'"
-            @current-change="changePage"
-            @size-change="changePageSize"
+            @current-change="lists.candidates.changePage"
+            @size-change="lists.candidates.changeSize"
           >
             <span v-if="!desktopPagination" class="px-2 text-sm text-slate-600">
               {{ baseT('pagination.pageOf', { page, pages: totalPages }) }}
@@ -815,7 +595,7 @@ async function disableCandidate(candidate: DirectoryOffboardingCandidate) {
           show-icon
           class="max-w-5xl"
         >
-          <ElButton data-testid="offboarding-page-retry" link type="primary" @click="loadDisabled()">{{ baseT('pagination.retry') }}</ElButton>
+          <ElButton data-testid="offboarding-page-retry" link type="primary" @click="lists.disabled.retry()">{{ baseT('pagination.retry') }}</ElButton>
         </ElAlert>
 
         <section data-testid="offboarding-disabled-surface" class="max-w-5xl overflow-hidden rounded-lg border border-slate-200 bg-white shadow-sm">
@@ -823,11 +603,12 @@ async function disableCandidate(candidate: DirectoryOffboardingCandidate) {
             <div class="flex min-w-0 flex-1 flex-col gap-2 sm:flex-row">
               <ElInput
                 v-model="disabledQuery"
+                @keyup.enter="lists.disabled.search()"
                 type="search"
                 class="w-full sm:max-w-64"
                 :placeholder="t('directoryOffboarding.disabledSearchPlaceholder')"
               />
-              <ElButton data-testid="offboarding-disabled-search" class="shrink-0" @click="searchDisabled">
+              <ElButton data-testid="offboarding-disabled-search" class="shrink-0" @click="lists.disabled.search()">
                 {{ t('adminUsers.search') }}
               </ElButton>
             </div>
@@ -881,7 +662,7 @@ async function disableCandidate(candidate: DirectoryOffboardingCandidate) {
                     :data-testid="`restore-relay-user-${entry.user_id}`"
                     type="primary"
                     class="w-full sm:w-auto"
-                    :disabled="restoringUserID !== null"
+                    :disabled="disabledLoading || restoringUserID !== null"
                     @click="openRestoreDialog(entry)"
                   >
                     {{ t('directoryOffboarding.restore') }}
@@ -895,7 +676,7 @@ async function disableCandidate(candidate: DirectoryOffboardingCandidate) {
             v-if="showDisabledPagination"
             class="flex flex-wrap items-center justify-between gap-3 border-t border-slate-200 px-4 py-3"
           >
-            <span class="text-sm text-slate-500">
+            <span class="hidden text-sm text-slate-500 md:block">
               {{ baseT('pagination.range', { start: (disabledPage - 1) * disabledPageSize + 1, end: Math.min(disabledTotal, disabledPage * disabledPageSize), total: disabledTotal }) }}
             </span>
             <ElPagination
@@ -904,12 +685,18 @@ async function disableCandidate(candidate: DirectoryOffboardingCandidate) {
               background
               :current-page="disabledPage"
               :page-size="disabledPageSize"
+              :page-sizes="FULL_PAGE_SIZES"
               :total="disabledTotal"
               :pager-count="5"
               :disabled="disabledLoading"
-              layout="prev, pager, next"
-              @current-change="changeDisabledPage"
-            />
+              :layout="desktopPagination ? 'sizes, prev, pager, next' : 'prev, slot, next'"
+              @current-change="lists.disabled.changePage"
+              @size-change="lists.disabled.changeSize"
+            >
+              <span v-if="!desktopPagination" class="px-2 text-sm text-slate-600">
+                {{ baseT('pagination.pageOf', { page: disabledPage, pages: disabledTotalPages }) }}
+              </span>
+            </ElPagination>
           </div>
         </section>
       </template>
@@ -941,7 +728,7 @@ async function disableCandidate(candidate: DirectoryOffboardingCandidate) {
           show-icon
           class="max-w-5xl"
         >
-          <ElButton data-testid="offboarding-page-retry" link type="primary" @click="loadWhitelist()">{{ baseT('pagination.retry') }}</ElButton>
+          <ElButton data-testid="offboarding-page-retry" link type="primary" @click="lists.whitelist.retry()">{{ baseT('pagination.retry') }}</ElButton>
         </ElAlert>
 
         <section data-testid="offboarding-whitelist-surface" class="max-w-5xl overflow-hidden rounded-lg border border-slate-200 bg-white shadow-sm">
@@ -949,11 +736,12 @@ async function disableCandidate(candidate: DirectoryOffboardingCandidate) {
             <div class="flex min-w-0 flex-1 flex-col gap-2 sm:flex-row">
               <ElInput
                 v-model="whitelistQuery"
+                @keyup.enter="lists.whitelist.search()"
                 type="search"
                 class="w-full sm:max-w-64"
                 :placeholder="t('directoryOffboarding.whitelistSearchPlaceholder')"
               />
-              <ElButton data-testid="offboarding-whitelist-search" class="shrink-0" @click="searchWhitelist">
+              <ElButton data-testid="offboarding-whitelist-search" class="shrink-0" @click="lists.whitelist.search()">
                 {{ t('adminUsers.search') }}
               </ElButton>
             </div>
@@ -1010,7 +798,7 @@ async function disableCandidate(candidate: DirectoryOffboardingCandidate) {
                     :data-testid="`remove-whitelist-${entry.user_id}`"
                     class="w-full sm:w-auto"
                     :loading="removingWhitelistUserID === entry.user_id"
-                    :disabled="removingWhitelistUserID !== null"
+                    :disabled="whitelistLoading || removingWhitelistUserID !== null"
                     @click="removeWhitelistEntry(entry)"
                   >
                     {{ t('directoryOffboarding.removeFromWhitelist') }}
@@ -1024,7 +812,7 @@ async function disableCandidate(candidate: DirectoryOffboardingCandidate) {
             v-if="showWhitelistPagination"
             class="flex flex-wrap items-center justify-between gap-3 border-t border-slate-200 px-4 py-3"
           >
-            <span class="text-sm text-slate-500">
+            <span class="hidden text-sm text-slate-500 md:block">
               {{ baseT('pagination.range', { start: (whitelistPage - 1) * whitelistPageSize + 1, end: Math.min(whitelistTotal, whitelistPage * whitelistPageSize), total: whitelistTotal }) }}
             </span>
             <ElPagination
@@ -1033,12 +821,18 @@ async function disableCandidate(candidate: DirectoryOffboardingCandidate) {
               background
               :current-page="whitelistPage"
               :page-size="whitelistPageSize"
+              :page-sizes="FULL_PAGE_SIZES"
               :total="whitelistTotal"
               :pager-count="5"
               :disabled="whitelistLoading"
-              layout="prev, pager, next"
-              @current-change="changeWhitelistPage"
-            />
+              :layout="desktopPagination ? 'sizes, prev, pager, next' : 'prev, slot, next'"
+              @current-change="lists.whitelist.changePage"
+              @size-change="lists.whitelist.changeSize"
+            >
+              <span v-if="!desktopPagination" class="px-2 text-sm text-slate-600">
+                {{ baseT('pagination.pageOf', { page: whitelistPage, pages: whitelistTotalPages }) }}
+              </span>
+            </ElPagination>
           </div>
         </section>
       </template>

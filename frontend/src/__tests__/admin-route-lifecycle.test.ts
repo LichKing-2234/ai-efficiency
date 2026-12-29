@@ -7,8 +7,14 @@ import RepoListView from '@/views/repos/RepoListView.vue'
 import RepoDetailView from '@/views/repos/RepoDetailView.vue'
 import { useAuthStore } from '@/stores/auth'
 
-const api = vi.hoisted(() => ({ candidates: vi.fn(), listRepos: vi.fn(), getRepo: vi.fn() }))
-vi.mock('@/api/directory', () => ({ listDirectoryOffboardingCandidates: api.candidates }))
+const api = vi.hoisted(() => ({
+  candidates: vi.fn(), whitelist: vi.fn(), disabled: vi.fn(), listRepos: vi.fn(), getRepo: vi.fn(),
+}))
+vi.mock('@/api/directory', () => ({
+  listDirectoryOffboardingCandidates: api.candidates,
+  listDirectoryOffboardingWhitelist: api.whitelist,
+  listDirectoryDisabledOffboarding: api.disabled,
+}))
 vi.mock('@/api/repo', () => ({
   getRepo: api.getRepo,
   listRepos: api.listRepos,
@@ -20,6 +26,8 @@ const nextPage = '/usage/quota-reset?queue=approvals&request_id=2'
 describe('Administrator navigation with a delayed response', () => {
   it.each([
     ['/admin/directory/offboarding?q=alice', api.candidates],
+    ['/admin/directory/offboarding?tab=whitelist&page=2', api.whitelist],
+    ['/admin/directory/offboarding?tab=disabled&page=2', api.disabled],
     ['/repos?scope=alpha', api.listRepos],
     ['/repos/9', api.getRepo],
   ] as const)('keeps the approval link after leaving %s', async (path, request) => {

@@ -1492,7 +1492,11 @@ func (s *Service) resolveRelayUserID(ctx context.Context, provider relay.Provide
 		return int64(cachedRelayUserID), nil
 	}
 
-	if current, err := provider.GetUser(ctx, int64(cachedRelayUserID)); err != nil {
+	lookup := provider.GetUser
+	if reader, ok := provider.(relay.UserBindingReader); ok {
+		lookup = reader.GetUserForBinding
+	}
+	if current, err := lookup(ctx, int64(cachedRelayUserID)); err != nil {
 		return 0, fmt.Errorf("get cached relay user: %w", err)
 	} else if current != nil && strings.EqualFold(strings.TrimSpace(current.Email), email) {
 		return int64(cachedRelayUserID), nil

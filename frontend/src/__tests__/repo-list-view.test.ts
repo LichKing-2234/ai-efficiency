@@ -868,6 +868,16 @@ describe('RepoListView', () => {
     expect(router.currentRoute.value.query.binding).toBeUndefined()
   })
 
+  it('keeps the selected scope and page when opening a repository with Enter', async () => {
+    const repos = Array.from({ length: 21 }, (_, index) => ({ ...sampleRepos[0], id: index + 1 }))
+    const { wrapper, router } = await mountRepoList(repos, '/repos?provider=scm_provider:1&scope=org&binding=bound', { admin: true })
+    await clickRepoPage(wrapper, 'next')
+    await wrapper.get('[data-testid="repo-row"]').trigger('keydown', { key: 'Enter' })
+    await flushPromises()
+    expect(router.currentRoute.value.path).toBe('/repos/21')
+    expect(router.currentRoute.value.query).toEqual({ provider: 'scm_provider:1', scope: 'org', binding: 'bound', page: '2' })
+  })
+
   it('navigates to repo detail on row click', async () => {
     const { wrapper, router } = await mountRepoList(sampleRepos)
 

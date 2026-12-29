@@ -24,10 +24,10 @@ export function regenerateGroupCredential(providerId: number, groupId: string) {
   )
 }
 
-export function getUserProviderModels(providerId: number, groupId: string, platform: string) {
+export function getUserProviderModels(providerId: number, groupId: string, platform: string, signal?: AbortSignal) {
   return client.get<ApiResponse<UserProviderModelsResponse>>(
     `/user/providers/${providerId}/groups/${groupId}/models`,
-    { params: { platform } }
+    { params: { platform }, signal }
   )
 }
 

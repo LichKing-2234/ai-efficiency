@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { defineAsyncComponent, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, ref, watch } from 'vue'
 import { Close, Menu, Switch } from '@element-plus/icons-vue'
 import AppSidebar from './AppSidebar.vue'
 // Loaded only when an impersonation session exists, so the shared shell stays inside its budget.
@@ -7,8 +7,33 @@ const ImpersonationBanner = defineAsyncComponent(() => import('./ImpersonationBa
 import ElementPlusLocaleProvider from './ElementPlusLocaleProvider.vue'
 import { useDesktopLayout } from '@/composables/useMediaQuery'
 import { useI18n } from '@/i18n'
+import { useAuthStore } from '@/stores/auth'
+import { usePageOwner } from '@/composables/usePageSession'
 
+const props = defineProps<{
+  representativeRelayNavigation?: { has_groups: boolean }
+}>()
+const emit = defineEmits<{ recheckRepresentativeGroups: [currentActor: () => boolean] }>()
 const mobileNavOpen = ref(false)
+
+// A directly opened representative page can receive its options before the
+// profile. Only the original actor can use this page's navigation facts.
+const actorId = ref<number>()
+if (props.representativeRelayNavigation) {
+  const auth = useAuthStore()
+  const ownsPage = usePageOwner()
+  watch(() => auth.user?.id, id => {
+    if (id !== undefined && actorId.value === undefined && ownsPage()) actorId.value = id
+  }, { immediate: true, flush: 'sync' })
+  const currentActor = () => actorId.value !== undefined && auth.user?.id === actorId.value && ownsPage()
+  watch(mobileNavOpen, open => {
+    if (open && !auth.isAdmin && currentActor()) emit('recheckRepresentativeGroups', currentActor)
+  })
+}
+const relayNavigation = computed(() => props.representativeRelayNavigation
+  ? { ...props.representativeRelayNavigation, actorId: actorId.value }
+  : undefined)
+
 const desktopLayout = useDesktopLayout()
 const { languageToggleLabel, t, toggleLocale } = useI18n()
 
@@ -44,7 +69,7 @@ watch(desktopLayout, (isDesktop) => {
         </el-button>
       </header>
 
-      <AppSidebar class="hidden h-screen md:flex" />
+      <AppSidebar :representative-relay-navigation="relayNavigation" class="hidden h-screen md:flex" />
 
       <main class="min-h-screen min-w-0 flex-1 overflow-auto p-4 sm:p-6 lg:p-8 md:h-screen md:min-h-0">
         <ImpersonationBanner />
@@ -71,7 +96,7 @@ watch(desktopLayout, (isDesktop) => {
           />
         </template>
         <div id="mobile-navigation" class="h-full">
-          <AppSidebar v-if="mobileNavOpen" mobile @navigate="closeMobileNav" />
+          <AppSidebar v-if="mobileNavOpen" :representative-relay-navigation="relayNavigation" mobile @navigate="closeMobileNav" />
         </div>
       </el-drawer>
     </div>

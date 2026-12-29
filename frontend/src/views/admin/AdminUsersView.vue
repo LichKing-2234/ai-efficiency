@@ -831,7 +831,7 @@ onBeforeUnmount(() => {
             <span class="[overflow-wrap:anywhere]">{{ jobError }}</span>
             <div class="flex flex-wrap gap-2">
               <ElButton data-testid="subscription-recheck" :loading="checking" @click="checkProgress()">
-                {{ uncertain && !running ? t('adminReview.latest') : t('adminReview.recheck') }}
+                {{ !subscriptionJob || (uncertain && !running) ? t('adminReview.latest') : t('adminReview.recheck') }}
               </ElButton>
               <ElButton v-if="canResume" data-testid="subscription-checked" class="!ml-0" @click="resumeEditing">
                 {{ t('adminReview.resume') }}
@@ -870,7 +870,7 @@ onBeforeUnmount(() => {
               </div>
               <div class="flex shrink-0 flex-col items-center gap-1 sm:flex-row">
                 <ElButton link type="primary" @click="jobError ? showForm() : showResults()">
-                  {{ running ? t('adminReview.progress') : t('adminReview.results') }}
+                  {{ jobError && !subscriptionJob ? t('adminUsers.subscriptionManagement') : running ? t('adminReview.progress') : t('adminReview.results') }}
                 </ElButton>
                 <ElButton v-if="!running || jobError" class="!ml-0" link @click="showJobNotice = false">{{ t('app.close') }}</ElButton>
               </div>
@@ -1190,7 +1190,8 @@ onBeforeUnmount(() => {
             </ElTableColumn>
           </ElTable>
 	        </div>
-	        <ElEmpty v-if="!error && rows.length === 0" class="mt-3" :description="t('adminUsers.empty')" />
+        <p v-if="loading && rows.length === 0" role="status" class="mt-3 text-sm text-gray-500">{{ t('adminUsers.loading') }}</p>
+        <ElEmpty v-else-if="!error && rows.length === 0" class="mt-3" :description="t('adminUsers.empty')" />
         <div
           v-if="showUserPagination"
           class="mt-4 flex flex-wrap items-center justify-between gap-3 border-t border-slate-200 pt-4"

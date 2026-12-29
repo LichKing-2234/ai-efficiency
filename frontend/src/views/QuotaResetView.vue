@@ -453,6 +453,8 @@ onBeforeUnmount(() => { disposed = true })
   </div>
   <template v-if="decisionRequest">
     <QuotaResetDecisionDialog
+      :key="decisionRequest.id"
+      :request="decisionRequest"
       :action="decisionAction"
       :skips-remaining-steps="skipsRemainingSteps"
       :busy="decisionQueue ? queues[decisionQueue].actionBusy : false"

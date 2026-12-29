@@ -55,6 +55,10 @@ func (s *Service) Counts(ctx context.Context, userID int, admin bool) (*CountsRe
 	}
 	if s.countsCache == nil {
 		result, err := s.loadCounts(ctx, userID, admin)
+		// Without a shared refresh, this deadline belongs to the caller.
+		if err == nil && ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		return result.Counts, err
 	}
 	role := "user"
@@ -71,17 +75,9 @@ func (s *Service) loadCounts(ctx context.Context, userID int, admin bool) (Count
 	if err != nil {
 		return CountsLoadResult{}, err
 	}
-	// AI access is remote-derived; an unavailable relay must not hide local approval queues.
-	aiAccessSetupCount := 0
-	cacheable := true
-	if count, accessErr := s.countAIAccessSetup(ctx, userID); accessErr == nil {
-		aiAccessSetupCount = count
-	} else {
-		cacheable = false
-	}
 	counts := &CountsResponse{
 		QuotaResetApprovalCount: approvalCount,
-		AIAccessSetupCount:      aiAccessSetupCount,
+		TotalCount:              approvalCount,
 	}
 	if admin {
 		adminQuotaCount, err := s.countAdminQuotaApprovals(ctx)
@@ -94,11 +90,18 @@ func (s *Service) loadCounts(ctx context.Context, userID int, admin bool) (Count
 		}
 		counts.QuotaResetAdminCount = adminQuotaCount
 		counts.OffboardingCount = offboardingCount
-		counts.TotalCount = aiAccessSetupCount + adminQuotaCount + offboardingCount
-		return CountsLoadResult{Counts: counts, Cacheable: cacheable}, nil
+		counts.TotalCount = adminQuotaCount + offboardingCount
 	}
-	counts.TotalCount = aiAccessSetupCount + approvalCount
-	return CountsLoadResult{Counts: counts, Cacheable: cacheable}, nil
+
+	// Resolve all local queues first. Relay may consume the entire refresh
+	// budget, in which case only the current waiters may use these counts.
+	setupCount, err := s.countAIAccessSetup(ctx, userID)
+	if err != nil || ctx.Err() != nil {
+		return CountsLoadResult{Counts: counts}, nil
+	}
+	counts.AIAccessSetupCount = setupCount
+	counts.TotalCount += setupCount
+	return CountsLoadResult{Counts: counts, Cacheable: true}, nil
 }
 
 func (s *Service) countAIAccessSetup(ctx context.Context, userID int) (int, error) {
@@ -112,12 +115,25 @@ func (s *Service) countAIAccessSetup(ctx context.Context, userID int) (int, erro
 	if resp == nil {
 		return 1, nil
 	}
+	var hasPausedCredential, canSetUp bool
 	for _, provider := range resp.Providers {
 		for _, group := range provider.Groups {
-			if group.Credential.State == "existing_hidden" {
-				return 0, nil
+			// Older summaries omitted availability for open groups.
+			available := group.Availability == "" || group.Availability == usersetup.GroupAvailabilityActive
+			switch group.Credential.State {
+			case "existing_hidden":
+				if available {
+					return 0, nil
+				}
+				hasPausedCredential = true
+			case "missing":
+				canSetUp = canSetUp || available
 			}
 		}
+	}
+	// A paused credential alone should not prompt an impossible action.
+	if hasPausedCredential && !canSetUp {
+		return 0, nil
 	}
 	return 1, nil
 }

@@ -110,7 +110,9 @@ invalid stored workflow shape, or an invalid cursor fail authorization closed.
 
 ## Decision Rules
 
-- Every manual approval and rejection requires a non-empty comment.
+- Every manual approval and rejection requires a non-empty trimmed comment.
+  The dialog marks the field as required and explains whitespace-only input
+  while keeping submission disabled.
 - The assigned-approval route requires a stored candidate for the active step
   and forbids deciding one's own request, including for administrators. The
   admin route can decide the active step even without a matching candidate.
@@ -158,8 +160,10 @@ success is already outside the actionable set and does not advance it again.
 If local success finalization fails after Relay succeeded, the request remains
 resetting for explicit reconciliation and Relay is not replayed automatically.
 
-Only a reset-failed request may retry. Retry uses the same request and records
-the actor plus retry/reset-started events.
+Only a reset-failed request may retry. The assigned queue offers retry to a
+resolved approver for version 1 and to the final approver for version 2,
+excluding the requester. Administrators can retry through the admin queue.
+Retry uses the same request and records the actor plus retry/reset-started events.
 
 ## Approver Configuration
 
@@ -224,7 +228,9 @@ resolution can still affect which source receives the replacement.
 The quota-reset workbench has independent requester, assigned-approval, and
 administrator queues. The workbench waits for the user profile before selecting
 a queue. Entry and history navigation honor `queue` and `request_id` for the
-current role, defaulting to requester history. Hidden queues load on first
+current role, defaulting to requester history. The Work Items approval card
+opens the queue behind its count, `approvals` for assigned approvers and
+`admin` for administrators. Hidden queues load on first
 selection. A notification targeting an absent request rechecks the queue
 instead of reusing incomplete history. Initial entry uses the guarded profile
 read even if it settled before the component mounted. A failed profile read
@@ -251,6 +257,8 @@ points refresh Work Items counts on success, including after leaving the
 page while the same requester remains signed in. A failed submission or
 changed requester cannot trigger that refresh.
 
+The approve and reject dialogs identify the selected requester, access group
+and request reason before the reviewer submits a comment.
 When later steps are queued, the administrator's approval dialog explains
 that approval skips those steps and starts the reset immediately. The timeline
 shows satisfied steps without an outstanding admin fallback prompt.
@@ -277,6 +285,13 @@ Bearer auth references an encrypted secret-text credential and is never
 returned in plaintext. WeCom mentions use only the snapshotted allowlisted
 `wecom_userid`; email, local ID, and member external ID are never guessed as a
 WeCom identity.
+
+The settings page reads the saved webhook independently of the directory
+source. Editing, saving and sending a test require a complete read for the
+current session. A failed or incomplete read offers a webhook-only retry.
+An explicitly disabled configuration, including the server's response before
+the first save, remains editable. While a save is pending, the submitted
+webhook fields and test action stay disabled. A failed save keeps the draft.
 
 Notifications are short-timeout, non-retrying side effects after authoritative
 state commits. Failure writes a sanitized event and does not change request

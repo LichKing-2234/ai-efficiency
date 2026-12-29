@@ -20,12 +20,12 @@ function memberKey(member: TeamOverviewMember) {
 export function useTeamUsageOrganization(onError?: (error: unknown) => void, owner?: () => boolean) {
   const current = owner ?? (() => true)
   const browser = useOrganizationBranches<
-    TeamUsageOverviewParams,
+    { params: TeamUsageOverviewParams; signal: AbortSignal },
     TeamUsageOrganizationDepartment,
     TeamOverviewMember
   >({
     onError: error => { if (current()) onError?.(error) },
-    async load(params, request) {
+    async load({ params, signal }, request) {
       if (!current()) throw new Error('Team session changed')
       const query = {
         ...params,
@@ -35,7 +35,7 @@ export function useTeamUsageOrganization(onError?: (error: unknown) => void, own
         department_cursor: request.departmentCursor,
         member_cursor: request.memberCursor,
       }
-      const response = owner ? await getTeamUsageOrganization(query, owner) : await getTeamUsageOrganization(query)
+      const response = await getTeamUsageOrganization(query, owner, signal)
       if (!current()) throw new Error('Team session changed')
       const data = response.data.data
       if (data == null) throw new Error('organization response is empty')

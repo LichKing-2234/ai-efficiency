@@ -106,7 +106,14 @@ const concurrencyIndexLoading = ref(false)
 const concurrencyIndexError = ref('')
 let concurrencyIndexRequestID = 0
 let capacityObservationID = 0
-const indexCapacityObservations = new Map<number, { id: number; capacity: number }>()
+// Only overlapping reads need an ordering record. Settled account lists
+// remain in their existing per-group state.
+let pendingCapacityReads = 0
+const detailCapacities = new Map<number, { id: number; capacity: number }>()
+function finishCapacityRead() {
+  if (--pendingCapacityReads === 0) detailCapacities.clear()
+}
+
 let autoRefreshTimer: ReturnType<typeof setInterval> | null = null
 let groupsRequest: AbortController | undefined
 let disposed = false
@@ -128,6 +135,17 @@ const concurrencyIndexReady = computed(() => (
 const concurrencyFilterApplied = computed(() => (
   concurrencyFilter.value !== null && concurrencyIndexReady.value && !concurrencyIndexError.value
 ))
+// The index controls membership and filtering. It can flag a disagreement,
+// but its values must never supply an account editor or replace a detail.
+const indexedAccounts = computed(() => {
+  const byID = new Map<number, OpsMonitoringAccountConcurrency>()
+  for (const entry of concurrencyIndex.value?.accounts ?? []) byID.set(entry.account_id, entry)
+  return byID
+})
+function isStaleCapacity(account: OpsMonitoringAccount) {
+  const indexed = indexedAccounts.value.get(account.account_id)
+  return indexed != null && account.concurrency != null && indexed.concurrency !== account.concurrency
+}
 const concurrencyMatchedGroupIDs = computed<ReadonlySet<number> | null>(() => {
   const value = concurrencyFilter.value
   if (value === null || !concurrencyFilterApplied.value) return null
@@ -359,7 +377,7 @@ function resetConcurrencyIndex() {
   // land after the switch.
   concurrencyIndexRequestID += 1
   concurrencyIndex.value = null
-  indexCapacityObservations.clear()
+  detailCapacities.clear()
   concurrencyIndexLoading.value = false
   concurrencyIndexError.value = ''
   concurrencyFilter.value = null
@@ -370,6 +388,7 @@ async function loadConcurrencyIndex() {
   const requestProviderID = providerID.value
   const requestID = ++concurrencyIndexRequestID
   const observationID = ++capacityObservationID
+  pendingCapacityReads++
   concurrencyIndexLoading.value = true
   concurrencyIndexError.value = ''
   try {
@@ -381,22 +400,19 @@ async function loadConcurrencyIndex() {
       observationID,
       asOf: payload?.as_of ?? '',
       accounts: (payload?.accounts ?? []).map(account => {
-        const newer = indexCapacityObservations.get(account.account_id)
+        const newer = detailCapacities.get(account.account_id)
         return newer && newer.id > observationID
           ? { ...account, concurrency: newer.capacity }
           : account
       }),
     }
-    for (const [accountID, observed] of indexCapacityObservations) {
-      if (observed.id <= observationID) indexCapacityObservations.delete(accountID)
-    }
   } catch (err: any) {
     if (requestID !== concurrencyIndexRequestID || requestProviderID !== providerID.value) return
     // A failed read never filters rows and never pretends it was applied.
     concurrencyIndex.value = null
-    indexCapacityObservations.clear()
     concurrencyIndexError.value = err.response?.data?.message || err.message || ''
   } finally {
+    finishCapacityRead()
     if (requestID === concurrencyIndexRequestID) concurrencyIndexLoading.value = false
   }
 }
@@ -429,11 +445,11 @@ function clearConcurrencyFilter() {
   concurrencyFilter.value = null
 }
 
-function patchConcurrencyIndexEntry(groupID: number, accountID: number, concurrency: number) {
-  indexCapacityObservations.set(accountID, { id: ++capacityObservationID, capacity: concurrency })
+function patchConcurrencyIndexEntry(groupID: number, accountID: number, concurrency: number, observationID: number) {
+  if (pendingCapacityReads) detailCapacities.set(accountID, { id: observationID, capacity: concurrency })
   const index = concurrencyIndex.value
   if (!index || index.providerID !== providerID.value) return
-  const entry = index.accounts.find((account) => account.account_id === accountID)
+  const entry = indexedAccounts.value.get(accountID)
   if (entry) {
     entry.concurrency = concurrency
     return
@@ -442,22 +458,37 @@ function patchConcurrencyIndexEntry(groupID: number, accountID: number, concurre
   index.accounts.push({ account_id: accountID, concurrency, group_ids: [groupID] })
 }
 
-function reconcileIndexCapacity(accounts: OpsMonitoringAccount[], observationID: number) {
-  const index = concurrencyIndex.value
-  if ((!index && !concurrencyIndexLoading.value) || (index && index.observationID >= observationID)) return
+function reconcileDetailCapacities(accounts: OpsMonitoringAccount[], observationID: number) {
   const capacityByID = new Map<number, number>()
   for (const account of accounts) {
     const capacity = finiteNumber(account.concurrency)
-    const previous = indexCapacityObservations.get(account.account_id)
-    if (capacity === null || (previous && previous.id > observationID)) continue
-    indexCapacityObservations.set(account.account_id, { id: observationID, capacity })
+    const previous = detailCapacities.get(account.account_id)
+    if (previous && previous.id > observationID) {
+      if (capacity !== null) account.concurrency = previous.capacity
+      continue
+    }
+    const save = concurrencyStates[account.account_id]
+    if (save?.readBack && capacity !== save.readBack.concurrency) save.saved = false
+    if (capacity === null) continue
+    if (pendingCapacityReads > 1) detailCapacities.set(account.account_id, { id: observationID, capacity })
     capacityByID.set(account.account_id, capacity)
   }
+  // Share configured limits only. Each expansion keeps its own live count,
+  // observation time and missing fields, even when the account is shared.
+  for (const state of Object.values(accountStates)) {
+    if (state.accounts === accounts) continue
+    for (const peer of state.accounts) {
+      const capacity = capacityByID.get(peer.account_id)
+      if (capacity !== undefined && peer.concurrency != null) peer.concurrency = capacity
+    }
+  }
+  const index = concurrencyIndex.value
+  if (!index || index.observationID >= observationID) return
   // The index remains authoritative for membership. An account read can
   // refresh known capacities, even when an earlier index read is still pending.
-  for (const entry of index?.accounts ?? []) {
-    const capacity = capacityByID.get(entry.account_id)
-    if (capacity !== undefined) entry.concurrency = capacity
+  for (const [id, capacity] of capacityByID) {
+    const entry = indexedAccounts.value.get(id)
+    if (entry) entry.concurrency = capacity
   }
 }
 
@@ -506,6 +537,7 @@ async function ensureAccounts(groupID: number) {
   const observationID = ++capacityObservationID
   const ownsSession = captureSessionOwner()
   const isCurrent = () => !disposed && ownsSession() && providerID.value === provider && accountStates[groupID] === state
+  pendingCapacityReads++
   state.loading = true
   state.error = ''
   try {
@@ -520,15 +552,14 @@ async function ensureAccounts(groupID: number) {
       if (readBack && readBack.observationID > observationID) {
         account.concurrency = readBack.concurrency
         account.current_concurrency = readBack.currentConcurrency
-      } else if (save && readBack && account.concurrency !== readBack.concurrency) {
-        save.saved = false
       }
       if (account.proxy) proxyTests[String(account.proxy.proxy_id)] ??= { loading: false, error: '', result: null }
     }
-    reconcileIndexCapacity(state.accounts, observationID)
+    reconcileDetailCapacities(state.accounts, observationID)
   } catch (err: any) {
     if (isCurrent()) state.error = err.response?.data?.message || err.message || t('opsMonitoring.accountsFailed')
   } finally {
+    finishCapacityRead()
     if (isCurrent()) state.loading = false
   }
 }
@@ -621,7 +652,7 @@ async function setAccountConcurrency(groupID: number, accountID: number, concurr
     }
     // Keep an active filter honest: the verified read-back immediately moves
     // the account in or out of the filtered set without refetching the index.
-    patchConcurrencyIndexEntry(groupID, accountID, readBack.concurrency)
+    patchConcurrencyIndexEntry(groupID, accountID, readBack.concurrency, readBack.observationID)
     state.saved = true
   } catch (err: any) {
     // No automatic retry: keep the previous capacity and report the failure.
@@ -784,6 +815,7 @@ onBeforeUnmount(() => {
                   :accounts-as-of="accountState(scope.row.group_id).asOf"
                   :proxy-tests="proxyTests"
                   :concurrency-states="concurrencyStates"
+                  :is-stale-capacity="isStaleCapacity"
                   @test-proxy="refreshProxy"
                   @set-concurrency="(accountID, concurrency) => setAccountConcurrency(asGroup(scope.row).group_id, accountID, concurrency)"
                 />
@@ -862,6 +894,7 @@ onBeforeUnmount(() => {
               :accounts-as-of="accountState(group.group_id).asOf"
               :proxy-tests="proxyTests"
               :concurrency-states="concurrencyStates"
+              :is-stale-capacity="isStaleCapacity"
               @test-proxy="refreshProxy"
               @set-concurrency="(accountID, concurrency) => setAccountConcurrency(group.group_id, accountID, concurrency)"
             />

@@ -283,7 +283,11 @@ Page loading follows these rules:
   not trigger recovery. See the [pool aggregation rules](usage-and-quota.md#pool-overview).
 - Department Management waits for role discovery before requesting
   representative data. The overview and organization account section use
-  the same scope. A manager opening the team route directly reuses the
+  the same scope. Changing the date window or timezone, losing access, or
+  leaving the overview aborts its summary, trend, member, Credits and
+  organization requests, including expanded branches. A section retry
+  for the same dates leaves other reads and the account list alone.
+  A manager opening the team route directly reuses the
   visibility check's list on that entry only. See the [session and account
   refresh rules](team-accounts.md#session-changes-in-the-usage-center).
   Concurrent cold reads of the same Relay directory
@@ -293,6 +297,20 @@ Page loading follows these rules:
   sync, load with the account UI.
 - Chart and other heavy modules load behind async boundaries when their data is
   usable. Hidden Settings sections and unopened queues do not issue requests.
+- Credential selectors reuse the five-minute settings list. A confirmed code
+  platform or notification credential binding change invalidates its usage
+  counts for the same session. Advanced Credentials refreshes those counts
+  when visible or on next entry. A read started before the change cannot
+  satisfy that refresh, and retrying a failed read does not repeat a write.
+- When a directory source save finishes after leaving Organization & Login,
+  the same session refreshes the source list on the next visit or immediately
+  if the section has reopened. The form keeps locally edited fields and
+  updates the others without restarting run tracking. A failed read keeps
+  the draft and offers a read-only retry before saving again.
+  After a first creation, an untouched form opens the source identified by
+  the receipt. An edited new draft stays separate. The administrator can
+  review its changes against that source or continue as new before saving.
+  Viewing another source retains this draft only for the current visit.
 - Work Items shows cards or an empty state after the current session has a
   confirmed profile and a successful count response. The sidebar count also
   waits for the profile. A profile failure offers a profile retry and a count

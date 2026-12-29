@@ -289,6 +289,8 @@ export interface PRSyncJob {
   created_prs: number
   changed_prs: number
   unchanged_prs: number
+  upsert_failed_prs?: number
+  label_failed_prs?: number
   usage_total_prs: number
   usage_refreshed_prs: number
   usage_skipped_prs: number
