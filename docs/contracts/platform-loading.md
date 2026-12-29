@@ -98,7 +98,10 @@ on a recent cache hit. A one-second admission check runs off the request
 path. With healthy Redis, at most one preparation runs per deployment
 namespace. Each binding can start one preparation per hour, including
 unsuccessful attempts. A fresh result, an existing refresh or a busy
-slot skips the hint. There is no queue, scheduled refresh or directory scan.
+slot skips the hint. The visible personal page checks hourly and coalesces
+missed checks when it becomes visible. No server timer, queue or directory
+scan retains user credentials. A snapshot check can also request preparation
+after a successful recent read under the same limits.
 
 All-time reads use the current provider ID and version, actor, Relay user
 and binding version for the Redis entry and the in-process refresh. Manual
@@ -124,9 +127,21 @@ for up to 20 seconds, including when Redis is unavailable. Successful values
 use the ordinary freshness contract. Errors are never written to Redis.
 
 A successful all-time refresh also stores only the average duration and its
-completion time for 24 hours under the same identity and version key with
+completion time for seven days under the same identity and version key with
 an `:average` suffix. Cache hits, previews and failed refreshes never renew
-that lifetime. During an authenticated refresh the service can reuse the
+that lifetime. Existing shorter-lived entries expire on their original
+schedule. A `snapshot=true` check reuses the authenticated, fresh-only
+five-minute read for this exact binding. It can return the stored average
+as a completed snapshot alongside current rates, even while another
+replica is computing a replacement. The page can check once after 195
+seconds to pick up a background result if the snapshot was at least
+five minutes old. There is no continuous polling of a saved value.
+
+A manual `refresh_after` request only bypasses the displayed generation.
+All lease and flight checks accept a newer result, so retries and peer
+waiters share the replacement. A failed manual refresh reports failure
+without extending the stored lifetime or returning stale data as a success.
+During an authenticated refresh the service can reuse the
 average in an eligible full entry, including entries from before the upgrade,
 or read the compact entry. It rejects expired or future previews. Neither
 the preview nor its lifetime changes the five-minute fresh window or the

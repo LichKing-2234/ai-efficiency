@@ -38,6 +38,7 @@ export async function getUserUsageStats(
   signal?: AbortSignal,
   onPending?: (previous?: PreviousUsageAverage) => void,
   scope: UsageStatsScope = 'all',
+  refreshAfter?: string,
 ) {
   if (scope === 'recent') {
     signal?.throwIfAborted()
@@ -51,7 +52,12 @@ export async function getUserUsageStats(
   for (let attempt = 0; attempt < 25 && Date.now() < deadline; attempt++) {
     signal?.throwIfAborted()
     const response = await client.get<ApiResponse<UserUsageStatsResponse>>('/user/usage/stats', {
-      params: { start_date, end_date, granularity, timezone, ...(attempt === 0 ? { prefer_previous: true } : {}) },
+      params: {
+        start_date, end_date, granularity, timezone,
+        ...(attempt === 0 ? { prefer_previous: true } : {}),
+        // Keep the exact timestamp, including sub-millisecond precision, across replicas.
+        ...(refreshAfter ? { refresh_after: refreshAfter } : attempt === 0 ? { snapshot: true } : {}),
+      },
       signal,
     })
     if (!response.data.data?.pending) return response

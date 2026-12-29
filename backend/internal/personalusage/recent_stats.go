@@ -29,6 +29,10 @@ func (s *Service) RecentStats(ctx context.Context, actorID int, prepareHistory b
 	if !subject.configured {
 		return &RecentStatsResponse{Error: "not_configured"}, nil
 	}
+	return s.recentStats(ctx, subject, prepareHistory)
+}
+
+func (s *Service) recentStats(ctx context.Context, subject *resolvedSubject, prepareHistory bool) (*RecentStatsResponse, error) {
 	reader, ok := subject.provider.(relay.UserRecentStatsReader)
 	if !ok {
 		return &RecentStatsResponse{Error: "unsupported"}, nil
@@ -50,6 +54,7 @@ func (s *Service) RecentStats(ctx context.Context, actorID int, prepareHistory b
 		return recentSample{AsOf: asOf, Stats: *stats}, nil
 	}
 	var result auxCacheResult[recentSample]
+	var err error
 	if s.recentCache != nil {
 		result, err = s.recentCache.GetOrLoad(ctx, statsDimensions(subject), load)
 	} else {

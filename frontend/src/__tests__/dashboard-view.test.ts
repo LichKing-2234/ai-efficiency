@@ -1,5 +1,5 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { flushPromises, mount } from '@vue/test-utils'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import { createRouter, createMemoryHistory } from 'vue-router'
 import { ElMessage } from 'element-plus'
@@ -200,6 +200,8 @@ function createTestRouter() {
   })
 }
 
+enableAutoUnmount(afterEach)
+
 describe('DashboardView', () => {
   beforeEach(() => {
     setActivePinia(createPinia())
@@ -283,6 +285,120 @@ describe('DashboardView', () => {
     expect(wrapper.text()).toContain('Usage service is temporarily busy')
     expect(wrapper.text()).not.toContain('1.55K')
     expect(wrapper.text()).not.toContain('example-model')
+  })
+
+  it('retains the dated all-time snapshot through manual refresh, timeout and retry', async () => {
+    const change = deferred<any>()
+    const asOf = '2026-07-15T10:00:00.123456789Z'
+    const stats = vi.mocked(getUserUsageStats)
+    const saved = { average_duration_ms: 1250, as_of: asOf, rpm: 7, tpm: 500, rates_as_of: '2026-07-15T12:00:00Z' }
+    ;(stats as any).mockResolvedValueOnce({ data: { data: { available: true, stats: { average_duration_ms: 120, rpm: 2, tpm: 80 } } } })
+      .mockResolvedValueOnce({ data: { data: { available: true, stats: null, snapshot: saved, as_of: asOf, cache_status: 'snapshot' } } })
+      .mockImplementationOnce((_: unknown, _signal: AbortSignal, pending: () => void) => {
+        pending()
+        return change.promise
+      })
+      .mockResolvedValueOnce({ data: { data: { available: true, stats: usageSnapshot.stats, as_of: '2026-07-15T12:01:00Z' } } })
+    const router = createTestRouter()
+    await router.push('/usage')
+    const wrapper = mount(DashboardView, { global: { plugins: [createPinia(), router] } })
+    await vi.dynamicImportSettled()
+    await flushPromises()
+    const status = () => wrapper.get('[data-testid="personal-stats-status"]')
+    const card = () => wrapper.get('[data-testid="usage-stats-duration"]').text()
+    expect(card()).toContain('120ms')
+    await status().findAll('input[type="radio"]')[1].setValue()
+    await flushPromises()
+    expect(card()).toContain('1.25s')
+    expect(card()).toContain('RPM 7')
+    expect(status().text()).toContain('snapshot')
+    expect(status().get('time').attributes('datetime')).toBe(asOf)
+    expect(status().get('button').attributes('disabled')).toBeUndefined()
+    await status().get('button').trigger('click')
+    expect(stats.mock.calls[2][4]).toBe(asOf)
+    expect(card()).toContain('1.25s')
+    expect(status().get('button').attributes('disabled')).toBeDefined()
+    change.resolve({ data: { data: { available: false, error: 'timeout' } } })
+    await flushPromises()
+    expect(status().text()).toContain('Update failed')
+    expect(status().get('time').attributes('datetime')).toBe(asOf)
+    expect(card()).toContain('1.25s')
+    await status().get('button').trigger('click')
+    await flushPromises()
+    expect(stats.mock.calls[3][4]).toBe(asOf)
+    expect(card()).toContain('850ms')
+    expect(status().get('time').attributes('datetime')).toBe('2026-07-15T12:01:00Z')
+    wrapper.unmount()
+  })
+
+  it('collects an older snapshot once, keeps the range independent and clears the result on denial', async () => {
+    const router = createTestRouter()
+    await router.push('/usage')
+    const stats = vi.mocked(getUserUsageStats)
+    const snapshot = (average: number) => ({
+      data: { data: { available: true, stats: null, snapshot: {
+        average_duration_ms: average, as_of: '2026-07-15T10:00:00Z', rpm: 2, tpm: 50, rates_as_of: '2026-07-15T11:00:00Z',
+      } } },
+    })
+    ;(stats as any).mockResolvedValueOnce({ data: { data: { available: true, stats: { average_duration_ms: 120, rpm: 2, tpm: 80 } } } })
+      .mockResolvedValueOnce(snapshot(0))
+      .mockResolvedValueOnce(snapshot(560))
+      .mockRejectedValueOnce({ response: { status: 403 } })
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] })
+    const wrapper = mount(DashboardView, { global: { plugins: [createPinia(), router] } })
+    try {
+      await vi.dynamicImportSettled()
+      await flushPromises()
+      const status = () => wrapper.get('[data-testid="personal-stats-status"]')
+      await status().findAll('input[type="radio"]')[1].setValue()
+      await flushPromises()
+      expect(wrapper.get('[data-testid="usage-stats-duration"]').text()).toContain('0ms')
+      await vi.advanceTimersByTimeAsync(195_000)
+      expect(wrapper.get('[data-testid="usage-stats-duration"]').text()).toContain('560ms')
+      await vi.advanceTimersByTimeAsync(195_000)
+      expect(stats).toHaveBeenCalledTimes(3)
+      expect(getUserUsageDashboard).toHaveBeenCalledTimes(1)
+      await status().get('button').trigger('click')
+      await flushPromises()
+      expect(wrapper.text()).not.toContain('560ms')
+      await vi.advanceTimersByTimeAsync(3600_000)
+      expect(stats).toHaveBeenCalledTimes(4)
+    } finally {
+      wrapper.unmount()
+      vi.useRealTimers()
+    }
+  })
+
+  it('checks hourly only on a visible personal page, resumes once, and stops on unmount', async () => {
+    const router = createTestRouter()
+    await router.push('/usage')
+    const stats = vi.mocked(getUserUsageStats)
+    ;(stats as any).mockResolvedValue({ data: { data: { available: true, stats: { average_duration_ms: 120, rpm: 2, tpm: 80 } } } })
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] })
+    const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(false)
+    const wrapper = mount(DashboardView, { global: { plugins: [createPinia(), router] } })
+    try {
+      await flushPromises()
+      expect(stats).toHaveBeenCalledTimes(1)
+      await vi.advanceTimersByTimeAsync(3600_000)
+      expect(stats).toHaveBeenCalledTimes(2)
+      hidden.mockReturnValue(true)
+      await vi.advanceTimersByTimeAsync(2 * 3600_000)
+      expect(stats).toHaveBeenCalledTimes(2)
+      hidden.mockReturnValue(false)
+      document.dispatchEvent(new Event('visibilitychange'))
+      document.dispatchEvent(new Event('visibilitychange'))
+      await flushPromises()
+      expect(stats.mock.calls.map(args => args[3])).toEqual(['recent', 'recent', 'recent'])
+      wrapper.unmount()
+      await vi.advanceTimersByTimeAsync(3600_000)
+      expect(stats).toHaveBeenCalledTimes(3)
+    } finally {
+      if (wrapper.exists()) wrapper.unmount()
+      hidden.mockRestore()
+      vi.useRealTimers()
+      stats.mockReset()
+    }
   })
 
   it('shows the timestamped previous all-time average while refreshing without reviving old rates', async () => {

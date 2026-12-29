@@ -594,3 +594,35 @@ func TestPersonalUsagePagePreparesHistoryForTheCurrentUser(t *testing.T) {
 		t.Fatalf("invalid history %+v, reads = %d, recent = %d", history, f.stub.allReads, f.stub.recentReads)
 	}
 }
+
+func TestUserUsageStatsSnapshotAndConditionalRefresh(t *testing.T) {
+	f := newUserUsageHTTPFixture(t, true)
+	const path = "/api/v1/user/usage/stats"
+	for _, query := range []string{"?refresh_after=", "?refresh_after=bad", "?snapshot=true&refresh_after=2026-07-01T10:00:00Z"} {
+		if got := f.get(path + query); got.Code != http.StatusBadRequest {
+			t.Fatalf("invalid mode returned %d", got.Code)
+		}
+	}
+	initial := decodeUserUsageData[personalusage.StatsResponse](t, f.get(path))
+	if initial.AsOf == nil || initial.Stats == nil || initial.Snapshot != nil {
+		t.Fatal("missing initial stats")
+	}
+	f.now = f.now.Add(time.Second)
+	got := decodeUserUsageData[personalusage.StatsResponse](t, f.get(path+"?snapshot=true&user_id=9"))
+	if got.Snapshot == nil || got.CacheStatus != "snapshot" || got.Stats != nil || !got.Available || got.Pending || !got.Snapshot.AsOf.Equal(*initial.AsOf) || got.Snapshot.AverageDurationMs != 800 || got.Snapshot.Rpm != 1 || got.Snapshot.Tpm != 220 || !got.Snapshot.RatesAsOf.Equal(f.now) || f.stub.allReads != 1 {
+		t.Fatalf("unexpected snapshot = %+v", got)
+	}
+	query := "?refresh_after=" + initial.AsOf.UTC().Format(time.RFC3339Nano)
+	for range 2 {
+		refreshed := decodeUserUsageData[personalusage.StatsResponse](t, f.get(path+query))
+		if refreshed.AsOf == nil || !refreshed.AsOf.Equal(f.now) || refreshed.Stats == nil || f.stub.allReads != 2 {
+			t.Fatalf("unexpected manual read = %+v, calls=%d", refreshed, f.stub.allReads)
+		}
+	}
+	if err := f.env.client.User.UpdateOneID(f.env.userID).SetRelayUserID(99).Exec(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.get(path + "?snapshot=true"); got.Code != http.StatusForbidden {
+		t.Fatalf("changed binding returned %d", got.Code)
+	}
+}

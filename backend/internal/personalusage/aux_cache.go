@@ -129,19 +129,19 @@ func (c *auxCache[T]) GetOrLoad(ctx context.Context, dimensions any, load func(c
 	if c == nil || c.store == nil {
 		return auxCacheResult[T]{}, errors.New("aux cache is not configured")
 	}
-	return c.getOrLoad(ctx, dimensions, load, c.store.Set)
+	return c.getOrLoad(ctx, dimensions, load, c.store.Set, time.Time{})
 }
 
 // The stats owner supplies a lease-checked writer. A nil writer allows
 // authoritative reads during a coordination outage without publishing.
-func (c *auxCache[T]) getOrLoad(ctx context.Context, dimensions any, load func(context.Context) (T, error), set auxSet) (auxCacheResult[T], error) {
+func (c *auxCache[T]) getOrLoad(ctx context.Context, dimensions any, load func(context.Context) (T, error), set auxSet, refreshAfter time.Time) (auxCacheResult[T], error) {
 	var zero auxCacheResult[T]
 	key, err := c.cacheKey(dimensions)
 	if err != nil {
 		return zero, err
 	}
 	now := c.now()
-	if current := c.read(ctx, key); c.isFresh(current, now) {
+	if current := c.read(ctx, key); c.isFresh(current, now, refreshAfter) {
 		c.record("fresh")
 		return auxCacheResult[T]{Value: current.Value, AsOf: current.GeneratedAt, CacheStatus: "fresh"}, nil
 	}
@@ -149,13 +149,13 @@ func (c *auxCache[T]) getOrLoad(ctx context.Context, dimensions any, load func(c
 	result, err := c.flights.Do(ctx, key, c.refresh, func(flightCtx context.Context) (auxFlightResult[T], error) {
 		now := c.now()
 		stale := c.read(flightCtx, key)
-		if c.isFresh(stale, now) {
+		if c.isFresh(stale, now, refreshAfter) {
 			return auxFlightResult[T]{envelope: stale}, nil
 		}
 		value, loadErr := load(flightCtx)
 		if loadErr != nil {
 			c.record("error")
-			if c.usable(stale, c.now()) && canServeStale(flightCtx, loadErr) {
+			if refreshAfter.IsZero() && c.usable(stale, c.now()) && canServeStale(flightCtx, loadErr) {
 				c.record("stale")
 				return auxFlightResult[T]{envelope: stale, stale: true}, nil
 			}
@@ -224,8 +224,11 @@ func (c *auxCache[T]) write(ctx context.Context, key string, envelope *auxValueE
 	_ = set(commandCtx, key, raw, envelope.StaleUntil.Sub(c.now()))
 }
 
-func (c *auxCache[T]) isFresh(envelope *auxValueEnvelope[T], now time.Time) bool {
-	return envelope != nil && now.Before(envelope.FreshUntil)
+// A manual refresh bypasses exactly the displayed generation. A repeated
+// poll or a peer waiting for the lease accepts the newer value immediately.
+func (c *auxCache[T]) isFresh(envelope *auxValueEnvelope[T], now, refreshAfter time.Time) bool {
+	return envelope != nil && now.Before(envelope.FreshUntil) &&
+		(refreshAfter.IsZero() || !envelope.GeneratedAt.Equal(refreshAfter))
 }
 
 func (c *auxCache[T]) usable(envelope *auxValueEnvelope[T], now time.Time) bool {

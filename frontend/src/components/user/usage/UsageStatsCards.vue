@@ -1,12 +1,12 @@
 <script setup lang="ts">
 import { computed } from 'vue'
-import type { UserUsageDashboardStats, UserUsageTrendPoint, UserRecentStats, UsageStatsScope } from '@/types'
+import type { UserUsageDashboardStats, UserUsageTrendPoint, UserRecentStats, UserUsageHistorySnapshot, UsageStatsScope } from '@/types'
 import { useI18n } from '@/i18n'
 import { formatCredits, formatTokenCount } from '@/utils/formatters'
 import UsagePairInfo from '@/components/usage/UsagePairInfo.vue'
 
 const props = withDefaults(defineProps<{
-  stats: UserUsageDashboardStats | UserRecentStats | null
+  stats: UserUsageDashboardStats | UserRecentStats | UserUsageHistorySnapshot | null
   statsScope?: UsageStatsScope
   trend: UserUsageTrendPoint[]
   rangeLabel: string
@@ -132,9 +132,9 @@ function formatDuration(ms: number): string {
       <p class="text-xs font-medium uppercase text-gray-500">
         {{ t('usageDashboard.avgResponse') }}<span v-if="durationLabel"> · {{ durationLabel }}</span>
       </p>
-      <template v-if="statsScope === 'all' && statsPending && previousAverage != null">
+      <template v-if="statsScope === 'all' && previousAverage != null && (statsPending || !stats)">
         <p class="mt-2 text-xl font-semibold text-gray-900 sm:text-2xl">{{ formatDuration(previousAverage) }}</p>
-        <p class="mt-1 text-xs text-gray-500" role="status">{{ t('usageDashboard.previousAverage') }}</p>
+        <p v-if="statsPending" class="mt-1 text-xs text-gray-500" role="status">{{ t('usageDashboard.previousAverage') }}</p>
       </template>
       <template v-else-if="stats">
         <p v-if="stats.average_duration_ms != null" class="mt-2 text-xl font-semibold text-gray-900 sm:text-2xl">

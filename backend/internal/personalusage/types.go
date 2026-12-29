@@ -51,6 +51,7 @@ type StatsResponse = statsResponse[relay.UserUsageDashboardStats]
 type RecentStatsResponse = statsResponse[relay.UserRecentStats]
 
 type statsResponse[T any] struct {
+	Snapshot    *HistorySnapshot `json:"snapshot,omitempty"`
 	Previous    *PreviousAverage `json:"previous,omitempty"`
 	Stats       *T               `json:"stats"`
 	Available   bool             `json:"available"`
@@ -75,6 +76,8 @@ type Request struct {
 	Params             relay.UserUsageDashboardParams
 	IncludeGroupQuotas bool
 	PreferPrevious     bool
+	Snapshot           bool
+	RefreshAfter       time.Time
 }
 
 type CacheKey struct {

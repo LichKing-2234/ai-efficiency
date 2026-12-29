@@ -130,11 +130,11 @@
           :partial="snapshotPartial" :retained="true" :stale="usageIsStale"
           :action="usageErrorKind || snapshotPartial ? t('usageRead.retryPersonal') : t('usageRead.refreshPersonal')"
           @refresh="refreshSnapshot" />
-        <UsageReadStatus data-testid="personal-stats-status" :label="t('usageRead.personalStats')"
+        <UsageReadStatus data-testid="personal-stats-status" :label="t(statsScope === 'all' ? 'usageRead.historySnapshot' : 'usageRead.personalStats')"
           :as-of="previousAverage?.as_of ?? statsAsOf" :pending="statsLoading" :failed="!!statsError"
-          :retained="!!usageStats" :stale="statsStale"
-          :action="statsError ? t('usageRead.retryStats') : t('usageRead.refreshStats')"
-          @refresh="loadStats(buildParams(rangeSelection))">
+          :retained="!!usageStats || !!previousAverage" :stale="statsStale"
+          :action="t(statsError ? 'usageRead.retryStats' : statsScope === 'all' ? 'usageRead.refreshHistory' : 'usageRead.refreshStats')"
+          @refresh="loadStats(buildParams(rangeSelection), 'manual')">
           <ElSegmented
             data-testid="personal-stats-scope"
             class="max-w-full !min-h-11 md:!min-h-8"
@@ -143,6 +143,7 @@
             :options="statsOptions"
             @change="changeStatsScope"
           />
+          <span v-if="statsScope === 'all'" class="text-xs text-slate-500">{{ t('usageRead.snapshotHint') }}</span>
         </UsageReadStatus>
       </section>
       <UsageStatsCards
@@ -203,6 +204,7 @@ import type {
   UserUsageDashboardSnapshot,
   UserUsageDashboardStats,
   UserRecentStats,
+  UserUsageHistorySnapshot,
   PreviousUsageAverage,
   UsageStatsScope,
   UserUsageGroupPoolUsageState,
@@ -264,7 +266,7 @@ const statsOptions = computed(() => [
   { label: t('usageDashboard.recentStats'), value: 'recent' },
   { label: t('usageDashboard.allStats'), value: 'all' },
 ])
-const usageStats = ref<UserUsageDashboardStats | UserRecentStats | null>(null)
+const usageStats = ref<UserUsageDashboardStats | UserRecentStats | UserUsageHistorySnapshot | null>(null)
 const poolLoading = ref(false)
 const statsError = ref('')
 const statsLoading = ref(false)
@@ -379,6 +381,7 @@ function handleUsageFailure(error: unknown, requestedRange: UsageRangeSelection)
 
 // Pending side reads must not restore data once access is lost.
 function clearPersonalReads() {
+  stopStatsClock()
   abortRangeRequests()
   statsController?.abort()
   poolController?.abort()
@@ -485,36 +488,87 @@ function changeStatsScope(value: string | number | boolean) {
   void loadStats(buildParams(rangeSelection.value))
 }
 
-// These current-state reads are independent of the date range. Let an
-// in-flight request finish across range changes instead of restarting it.
-async function loadStats(params: UserUsageDashboardParams) {
-  if (statsController) return
+// Hidden pages do no work. On return, coalesce any missed intervals into
+// one check and let the server arbitrate across tabs and replicas.
+const hour = 60 * 60_000
+let statsTimer: ReturnType<typeof setTimeout> | undefined
+let nextHourlyRead = 0
+let collectSnapshot = false
+
+function stopStatsClock() {
+  clearTimeout(statsTimer)
+  nextHourlyRead = 0
+  collectSnapshot = false
+}
+
+function checkActiveStats() {
+  if (!nextHourlyRead || document.hidden || !pageCurrent() || accessDenied.value || setupRequired.value) return
+  const due = Date.now() >= nextHourlyRead
+  if (due || collectSnapshot) void loadStats(buildParams(rangeSelection.value), due ? 'read' : 'collect')
+}
+
+function scheduleStatsCheck(collect: boolean, hourlyRead: number) {
+  nextHourlyRead = hourlyRead
+  const delay = Math.max(0, hourlyRead - Date.now())
+  // One follow-up after the bounded background job, never a polling loop.
+  statsTimer = setTimeout(() => {
+    collectSnapshot = collect
+    checkActiveStats()
+  }, collect ? Math.min(195_000, delay) : delay)
+}
+
+// Date range changes leave this independent read alone.
+async function loadStats(params: UserUsageDashboardParams, mode: 'read' | 'manual' | 'collect' = 'read') {
+  if (statsController || !pageCurrent() || props.memberRoute) return
+  const hourlyRead = nextHourlyRead
+  stopStatsClock()
+  const refreshAfter = mode === 'manual' && statsScope.value === 'all'
+    ? previousAverage.value?.as_of ?? statsAsOf.value ?? undefined
+    : undefined
+  let collect = false
   const controller = new AbortController()
   statsController = controller
   statsLoading.value = true
   statsError.value = ''
   try {
     const { data } = (await getUserUsageStats(params, controller.signal, (previous) => {
-      if (controller.signal.aborted) return
+      if (controller.signal.aborted || !pageCurrent()) return
       statsPending.value = true
-      previousAverage.value = previous
-    }, statsScope.value)).data
-    if (controller.signal.aborted) return
-    if (data?.available && data.stats) {
-      usageStats.value = data.stats
-      statsAsOf.value = data.as_of ?? null
+      if (previous && previous.as_of !== statsAsOf.value) {
+        // A newer preview may arrive from a peer. Don't pair its timestamp
+        // with rates or an average from the previous generation on failure.
+        previousAverage.value = previous
+        usageStats.value = null
+        statsAsOf.value = null
+      }
+    }, statsScope.value, refreshAfter)).data
+    if (controller.signal.aborted || !pageCurrent()) return
+    if (data?.available && (data.snapshot || data.stats)) {
+      usageStats.value = data.snapshot ?? data.stats
+      statsAsOf.value = data.snapshot?.as_of ?? data.as_of ?? null
       statsStale.value = data.cache_status === 'stale'
+      previousAverage.value = undefined
+      if (mode !== 'collect' && data.snapshot) {
+        collect = Date.parse(data.snapshot.rates_as_of) - Date.parse(data.snapshot.as_of) >= 5 * 60_000
+      }
     } else {
+      if (data?.error === 'not_configured' || data?.error === 'unsupported') {
+        usageStats.value = null
+        statsAsOf.value = null
+        previousAverage.value = undefined
+      }
       statsError.value = data?.error || 'unavailable'
     }
   } catch (error) {
-    if (!controller.signal.aborted && !handleDeniedRead(error)) statsError.value = 'unavailable'
+    if (!controller.signal.aborted && pageCurrent() && !handleDeniedRead(error)) statsError.value = 'unavailable'
   } finally {
     if (statsController === controller) {
       statsController = null
       statsLoading.value = false
       statsPending.value = false
-      previousAverage.value = undefined
+      if (!controller.signal.aborted && pageCurrent() && !accessDenied.value && !setupRequired.value) {
+        scheduleStatsCheck(collect, mode === 'collect' ? hourlyRead : Date.now() + hour)
+      }
     }
   }
 }
@@ -638,10 +692,13 @@ onMounted(() => {
     snapshotSelection.value = rangeSelection.value
     return
   }
+  if (!props.memberRoute) document.addEventListener('visibilitychange', checkActiveStats)
   void loadDashboard()
 })
 
 onBeforeUnmount(() => {
+  document.removeEventListener('visibilitychange', checkActiveStats)
+  stopStatsClock()
   requestGeneration++
   abortRangeRequests()
   statsController?.abort()

@@ -90,7 +90,19 @@ func (h *UserUsageHandler) Stats(c *gin.Context) {
 		pkg.Error(c, http.StatusUnprocessableEntity, "personal usage service is unavailable")
 		return
 	}
+	snapshot := c.Query("snapshot") == "true"
+	var refreshAfter time.Time
+	if raw, present := c.GetQuery("refresh_after"); present {
+		parsed, err := time.Parse(time.RFC3339Nano, raw)
+		if err != nil || parsed.IsZero() || snapshot {
+			pkg.Error(c, http.StatusBadRequest, "invalid refresh_after")
+			return
+		}
+		refreshAfter = parsed
+	}
 	response, err := h.service.Stats(c.Request.Context(), personalusage.Request{
+		Snapshot:       snapshot,
+		RefreshAfter:   refreshAfter,
 		PreferPrevious: c.Query("prefer_previous") == "true",
 		UserID:         userContext.UserID,
 		Params:         params,

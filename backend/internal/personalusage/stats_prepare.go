@@ -30,7 +30,7 @@ func (s *Service) prepareStats(subject *resolvedSubject) {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 		defer cancel()
 		key := statsDimensions(subject)
-		_, owner := s.claimStats(ctx, key, nil)
+		_, owner := s.claimStats(ctx, key, nil, time.Time{})
 		if owner == nil {
 			return
 		}
@@ -46,8 +46,8 @@ func (s *Service) prepareStats(subject *resolvedSubject) {
 		if err != nil || !ok || ctx.Err() != nil {
 			return
 		}
-		job := g.start(context.Background(), key, true, func(refreshCtx context.Context, publish func(PreviousAverage)) (*StatsResponse, error) {
-			return s.refreshStats(refreshCtx, subject, reader, publish, owner)
+		job := g.start(context.Background(), key, true, time.Time{}, func(refreshCtx context.Context, publish func(PreviousAverage)) (*StatsResponse, error) {
+			return s.refreshStats(refreshCtx, subject, reader, publish, owner, time.Time{})
 		})
 		if job != nil {
 			<-job.done
@@ -63,7 +63,7 @@ type statsLease struct {
 
 // Only foreground jobs supply a preview callback and wait for another
 // replica. They can still refresh uncached if Redis is unavailable.
-func (s *Service) claimStats(ctx context.Context, key poolCacheDimensions, publish func(PreviousAverage)) (*StatsResponse, *statsLease) {
+func (s *Service) claimStats(ctx context.Context, key poolCacheDimensions, publish func(PreviousAverage), refreshAfter time.Time) (*StatsResponse, *statsLease) {
 	c := s.statsCache
 	base, err := c.cacheKey(key)
 	if err != nil {
@@ -86,7 +86,7 @@ func (s *Service) claimStats(ctx context.Context, key poolCacheDimensions, publi
 			c.record("lease_failed")
 			return nil, nil
 		}
-		if full := c.decode(values[0]); c.isFresh(full, c.now()) {
+		if full := c.decode(values[0]); c.isFresh(full, c.now(), refreshAfter) {
 			if !wait {
 				return nil, nil
 			}

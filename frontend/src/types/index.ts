@@ -1005,7 +1005,14 @@ export interface PreviousUsageAverage {
   as_of: string
 }
 
+export interface UserUsageHistorySnapshot extends PreviousUsageAverage {
+  rpm: number
+  tpm: number
+  rates_as_of: string
+}
+
 export interface UserUsageStatsResponse<T = UserUsageDashboardStats> {
+  snapshot?: UserUsageHistorySnapshot
   previous?: PreviousUsageAverage
   pending?: boolean
   stats: T | null

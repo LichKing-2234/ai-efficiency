@@ -6,9 +6,9 @@ import (
 	"time"
 )
 
-// Only this optional, timestamped scalar outlives the ordinary stats cache.
-// It cannot satisfy a fresh read or extend the stale-if-error deadline.
-const previousAverageTTL = 24 * time.Hour
+// Keep only the exact average and its completion time across weekends.
+// Neither a snapshot read nor a failed refresh renews this deadline.
+const previousAverageTTL = 7 * 24 * time.Hour
 
 type PreviousAverage struct {
 	AverageDurationMs float64   `json:"average_duration_ms"`
@@ -37,8 +37,8 @@ func (s *Service) rememberAverage(ctx context.Context, key poolCacheDimensions, 
 	_ = set(cmd, base+":average", raw, a.AsOf.Add(previousAverageTTL).Sub(c.now()))
 }
 
-// Called only after Relay authenticates the current binding. Prefer the
-// ordinary entry, including a successful read made before this feature.
+// Called only for a verified binding, including a fresh authenticated recent
+// sample. Prefer the ordinary entry when its compact write is missing.
 func (s *Service) previousAverage(ctx context.Context, key poolCacheDimensions) (PreviousAverage, bool) {
 	c := s.statsCache
 	if c == nil || c.store == nil {
