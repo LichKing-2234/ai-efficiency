@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
-import { listRepresentativeRelayGroups } from '@/api/representativeRelayAccounts'
+import { computed, onMounted } from 'vue'
+import type { RepresentativeRelayNavigation } from '@/api/representativeRelayAccounts'
 import { usePageOwner } from '@/composables/usePageSession'
 import { useAuthStore } from '@/stores/auth'
 import { useWorkItemsStore } from '@/stores/workItems'
@@ -22,6 +22,7 @@ import {
 
 const props = defineProps<{
   mobile?: boolean
+  representativeRelayNavigation?: Partial<RepresentativeRelayNavigation> & { actorId: number }
 }>()
 
 const emit = defineEmits<{
@@ -45,21 +46,12 @@ const workItemsLinkClass = computed(() => [
   router.currentRoute.value.path.startsWith('/work-items') ? activeNavigationClass.value : '',
 ])
 
-const hasRelayGroups = ref(false)
 const ownsPage = usePageOwner()
-
-watch(() => auth.user, async (user, _previous, onCleanup) => {
-  let current = true
-  onCleanup(() => { current = false })
-  hasRelayGroups.value = false
-  if (!user || user.role === 'admin' || !ownsPage()) return
-  try {
-    const groups = await listRepresentativeRelayGroups()
-    if (current && ownsPage()) hasRelayGroups.value = groups.length > 0
-  } catch {
-    // The link is only shown when the current scope can be confirmed.
-  }
-}, { immediate: true })
+const pageNavigation = computed(() => props.representativeRelayNavigation?.actorId === auth.user?.id
+  ? props.representativeRelayNavigation
+  : undefined)
+const hasRelayGroups = computed(() => Boolean(auth.user && !auth.isAdmin && ownsPage() && pageNavigation.value?.has_groups))
+const hasPendingPoolOperations = computed(() => Boolean(auth.user && ownsPage() && pageNavigation.value?.has_pending_operations))
 
 onMounted(() => {
   void workItems.loadCounts()
@@ -138,14 +130,14 @@ function handleNavigate() {
       </RouterLink>
 
       <RouterLink
-        v-if="hasRelayGroups"
+        v-if="hasRelayGroups || hasPendingPoolOperations"
         to="/relay-accounts"
         class="flex min-h-11 items-center rounded-md px-3 py-2 text-sm font-medium hover:bg-gray-800"
         :active-class="activeNavigationClass"
         @click="handleNavigate"
       >
         <el-icon class="mr-3"><CopyDocument /></el-icon>
-        {{ t('nav.relayAccounts') }}
+        {{ t(hasRelayGroups ? 'nav.relayAccounts' : 'nav.relayPoolReceipts') }}
       </RouterLink>
 
       <RouterLink

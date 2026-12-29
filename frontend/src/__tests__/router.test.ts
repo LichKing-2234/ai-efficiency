@@ -57,6 +57,8 @@ function createGuardedRouter() {
       { path: '/', name: 'Dashboard', component: { template: '<div>Dashboard</div>' } },
       { path: '/repos', name: 'RepoList', component: { template: '<div>Repos</div>' } },
       { path: '/admin/users', name: 'AdminUsers', component: adminLoader, meta: { requireAdmin: true } },
+      router.options.routes.find((route) => route.name === 'WorkItems')!,
+      router.options.routes.find((route) => route.name === 'RepresentativeRelayAccounts')!,
     ],
   })
   const disposeGuards = installAuthNavigationGuards(localRouter)
@@ -169,6 +171,18 @@ describe('Router Guards', () => {
     const route = router.getRoutes().find((candidate) => candidate.name === 'WorkItems')
     expect(route?.path).toBe('/work-items')
     expect(route?.meta.requireAdmin).toBeUndefined()
+  })
+
+  it('allows an authenticated ordinary user to return to the Relay receipt page', async () => {
+    replaceBrowserSession({ accessToken: 'token-receipts', refreshToken: 'refresh-receipts' })
+    const harness = createGuardedRouter()
+    useAuthStore(harness.pinia).user = bob
+    await harness.router.push('/work-items')
+    await harness.router.push('/relay-accounts')
+    await harness.router.push('/work-items')
+    await harness.router.push('/relay-accounts')
+    expect(harness.router.currentRoute.value.name).toBe('RepresentativeRelayAccounts')
+    expect(harness.router.currentRoute.value.meta.requireAdmin).toBeUndefined()
   })
 
   it('does not expose user usage as a separate page route', () => {

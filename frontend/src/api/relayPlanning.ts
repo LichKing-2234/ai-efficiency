@@ -171,6 +171,8 @@ export interface RelayPlanningOperation {
 	supported_directions: Array<'resume' | 'restore'>
 	affected_mapping_ids: number[]
 	attempt_count: number
+	pool_receipt_recovery?: boolean
+	pool_receipt_evidence_missing?: boolean
 	steps: RelayPlanningOperationStep[]
 	external_blocker?: { resource_type: string; resource_id: number; relationship: string }
 }
@@ -458,6 +460,12 @@ export function getRelayPlanningOperation(operationId: number) {
 
 export function previewRelayPlanningRecovery(operationId: number, direction: 'resume' | 'restore') {
 	return client.post<ApiResponse<RelayPlanningRecoveryPreview>>(`/admin/relay-planning/operations/${operationId}/recovery/preview`, { direction })
+}
+
+export function recoverRelayPlanningPoolReceipt(operationId: number) {
+	return client.post<ApiResponse<{ status: 'committed' | 'rejected' | 'unknown' }>>(
+		`/admin/relay-planning/operations/${operationId}/recovery/pool-receipt`,
+	)
 }
 
 export function confirmRelayPlanningRecovery(operationId: number, data: { direction: 'resume' | 'restore'; expected_baseline_revisions: Record<string, number>; expected_relationship_fingerprint: string }, repair = false) {

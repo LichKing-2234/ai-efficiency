@@ -27,6 +27,8 @@ function createTestRouter(initialPath = '/') {
       { path: '/user', component: { template: '<div>User</div>' } },
       { path: '/usage', component: { template: '<div>Usage</div>' } },
       { path: '/usage/team', component: { template: '<div>Team Usage</div>' } },
+      { path: '/relay-accounts', component: { template: '<div>Relay Accounts</div>' } },
+      { path: '/relay-planning', component: { template: '<div>Relay Planning</div>' } },
       { path: '/sessions', component: { template: '<div>Sessions</div>' } },
       { path: '/admin/users', component: { template: '<div>Admin Users</div>' } },
       { path: '/admin/directory/offboarding', component: { template: '<div>Offboarding</div>' } },
@@ -57,6 +59,54 @@ describe('AppSidebar', () => {
         },
       },
     })
+  })
+
+  it.each([false, true])('opens the receipt view without a Relay assignment and hides the link after resolution (mobile: %s)', async (mobile) => {
+    const router = createTestRouter()
+    await router.push('/usage')
+    await router.isReady()
+    const pinia = createPinia()
+    useAuthStore(pinia).user = { id: 2, username: 'alice', email: 'alice@example.com', role: 'user', auth_source: 'ldap' }
+    const wrapper = mount(AppSidebar, {
+      props: { mobile, representativeRelayNavigation: { actorId: 2, has_groups: false, has_pending_operations: true } },
+      global: { plugins: [pinia, router] },
+    })
+    try {
+      await flushPromises()
+      const link = wrapper.get('a[href="/relay-accounts"]')
+      expect(link.text()).toContain('Check account pool results')
+      expect(wrapper.find('a[href="/relay-planning"]').exists()).toBe(false)
+      await link.trigger('click')
+      await flushPromises()
+      expect(router.currentRoute.value.path).toBe('/relay-accounts')
+
+      await wrapper.setProps({ representativeRelayNavigation: { actorId: 2, has_groups: false, has_pending_operations: false } })
+      expect(wrapper.find('a[href="/relay-accounts"]').exists()).toBe(false)
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('discards a navigation hint from a previous user', async () => {
+    const router = createTestRouter()
+    await router.push('/usage')
+    await router.isReady()
+    const pinia = createPinia()
+    const auth = useAuthStore(pinia)
+    auth.user = { id: 2, username: 'alice', email: 'alice@example.com', role: 'user', auth_source: 'ldap' }
+    const wrapper = mount(AppSidebar, {
+      props: { representativeRelayNavigation: { actorId: 2, has_groups: false, has_pending_operations: true } },
+      global: { plugins: [pinia, router] },
+    })
+    try {
+      expect(wrapper.get('a[href="/relay-accounts"]').text()).toContain('Check account pool results')
+      auth.user = { id: 3, username: 'bob', email: 'bob@example.org', role: 'user', auth_source: 'ldap' }
+      await flushPromises()
+      expect(wrapper.find('a[href="/relay-accounts"]').exists()).toBe(false)
+      expect(wrapper.find('a[href="/relay-planning"]').exists()).toBe(false)
+    } finally {
+      wrapper.unmount()
+    }
   })
 
   it('renders app title', async () => {

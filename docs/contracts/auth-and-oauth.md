@@ -238,6 +238,11 @@ boundary. Refresh performs the same revocation check. Directory offboarding or
 another authorized revocation therefore invalidates both existing access and
 refresh tokens without maintaining a token denylist.
 
+Representative Relay account pool admission rechecks the authenticated access
+token's expiry and the user's persisted revocation boundary inside the local
+transaction that admits the reviewed operation. The Relay receipt flow
+reconciles that admitted operation without admitting a second write.
+
 The browser owns one generation-aware session:
 
 - Login replaces the token pair and starts a new generation.

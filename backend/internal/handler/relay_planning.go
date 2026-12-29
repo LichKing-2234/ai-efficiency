@@ -242,6 +242,26 @@ func (h *RelayPlanningHandler) GetOperation(c *gin.Context) {
 	pkg.Success(c, result)
 }
 
+func (h *RelayPlanningHandler) RecoverPoolReceipt(c *gin.Context) {
+	admin := appauth.GetUserContext(c)
+	if admin == nil || admin.Role != "admin" {
+		pkg.Error(c, http.StatusForbidden, "administrator access required")
+		return
+	}
+	id, err := strconv.Atoi(c.Param("operation_id"))
+	if err != nil || id <= 0 {
+		pkg.Error(c, http.StatusBadRequest, "invalid operation id")
+		return
+	}
+	status, err := h.service.RecoverRepresentativePoolReceipt(c.Request.Context(), id, admin.UserID)
+	if err != nil {
+		writeRepresentativePoolError(c, err)
+		return
+	}
+	c.Header("Cache-Control", "no-store")
+	pkg.Success(c, gin.H{"status": status})
+}
+
 func (h *RelayPlanningHandler) PreviewRecovery(c *gin.Context) {
 	id, err := strconv.Atoi(c.Param("operation_id"))
 	if err != nil || id <= 0 {

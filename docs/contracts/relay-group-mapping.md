@@ -1284,11 +1284,13 @@ until administrator recovery. That recovery checks the original Provider
 configuration, the reviewed group and both names. It leaves every account,
 assignment, subscription and API Key in place.
 
-The page also saves account pool drafts for administrator review. The current
-Relay account-binding interface updates the account's full group ordering,
-so this page does not confirm pool drafts directly. Department changes,
-membership migrations and administrator recovery stay in the administrator
-workbench.
+The page can preview changes to account bindings and their relationship
+priorities when the Provider exposes the restricted account pool capability.
+It saves account pool drafts for administrator review. Direct confirmation
+also requires an explicitly enabled enrollment and identity-bound Relay
+reads, writes and receipts.
+Department changes, membership migrations and administrator recovery stay in
+the administrator workbench.
 
 ## Representative account drafts
 
@@ -1318,9 +1320,74 @@ existing reviewed priority of 1. Later edits preserve all other saved pools.
 An active Relationship Operation, a stale draft revision, an unavailable mapped
 target or an inaccessible account in the saved selection prevents an edit.
 Successful saves log the actor, provider, group and selected account IDs and
-reload through the scoped read. Relay Planning administrator Confirm still
-owns the actual Relay write.
+reload through the scoped read. Administrators apply saved drafts in Relay
+Planning.
 
+### Account pool change preview
+
+Both representative pages offer a preview when a dedicated restricted
+pool key covers the selected group and Relay answers the capability check
+with version 1. A preview can cover multiple active groups on the same
+Provider and native platform. An account must have a current binding in an
+active group the representative can manage. The preview only shows explicit
+changes in authorized groups.
+
+AE verifies current direct grants before showing the review and again on
+Confirm. The review binds the actor, Provider configuration, Mapping
+revisions, required existing account bindings, exact changed relationships
+and their old priorities. The review expires after five minutes. An explicit
+group that loses authorization can be named by the ID from the request. The
+error contains no names or relationship facts about unauthorized groups.
+Clearing a group's pool requires current evidence that it has no planned
+members or active subscriptions. A change that would leave the account
+entirely ungrouped is outside the representative scope.
+
+With submission enabled, AE binds the preview and the reviewed Relay reads to
+one persisted Relay authority identity. AE rechecks the signed access token's
+expiry and the actor's persisted revocation boundary, current Directory grants,
+Mapping and Provider facts in the same local transaction that admits one
+dispatch and acquires ownership of the affected Mappings. A revocation that
+commits before admission rejects the operation. An admitted operation can send
+its one reviewed batch even if the actor's grants later change. AE sends only
+the edited relationships with the pinned Relay authority and operation key.
+Relay checks the authority and the actual edited relationships, account counts
+and active subscriptions in its write transaction.
+
+A committed Relay receipt or authoritative evidence of non-commit settles
+the AE operation and releases its affected Mapping ownership. Relay binds
+durable evidence to the original data source, operation key, scoped key ID
+and exact request digest. A generic timeout or error alone leaves the
+outcome unknown.
+
+The requesting actor can find pending operation keys after refresh even
+when their grants no longer include the edited groups. This status list
+exposes no old group or account facts. The account navigation offers a
+receipt link when that actor has pending status and no representative
+groups. Resolving the last pending operation removes that link. Navigation
+checks use the authenticated actor and do not read Relay. The application
+layout shares its one lookup between desktop and mobile navigation. The
+representative pages use their own group and pending-operation reads for
+navigation. They declare this source as soon as their route mounts and start
+both reads after the current session's profile has been verified. A failed
+profile can be retried in place. They refresh the pending list after a terminal receipt and
+discard earlier list results. A check uses the original Provider
+configuration and scoped enrollment. An administrator can check durable
+evidence through the current Provider configuration after credential
+rotation, with the source and operation identity pinned to the accepted
+request. The recovery calls only a read endpoint in Relay. Missing evidence
+leaves the original operation and Mapping ownership open, including for
+legacy operations whose admission lacks the durable receipt fields.
+
+Operators register a separate `pool_key` in the same server-only writer file
+used for representative account operations. The Relay capability check
+accepts the restricted `accounts.group_relationships.write` permission.
+The enrollment must cover the explicitly edited groups and one currently
+authorized binding for each account. Pool and creation enrollments can cover
+the same group using different keys. A pool-only enrollment needs no
+`create_key`. The `pool_submit_enabled` option is off by default. Confirmation
+without an enabled enrollment returns `administrator_review_required` before
+dispatch. Older Relay versions continue to expose the administrator draft
+workflow.
 
 ### Direct creation with a restricted Relay key
 

@@ -3291,7 +3291,23 @@ func (s *sub2apiRelay) getAccountRelationshipSnapshot(ctx context.Context, accou
 }
 
 func safeAccountFromSub2API(item sub2apiAccountSummary) Account {
-	return item.safeAccount(item.Credentials.PlanType)
+	account := item.safeAccount(item.Credentials.PlanType)
+	// Relay omits both collections for unbound Accounts. An explicit nonempty
+	// group_ids without account_groups only supplies a positional fallback.
+	account.RelationshipPrioritiesKnown = item.GroupIDs == nil || len(item.GroupIDs) == len(item.AccountGroups)
+	seen := make(map[int64]bool, len(item.AccountGroups))
+	for _, relationship := range item.AccountGroups {
+		if relationship.GroupID <= 0 || seen[relationship.GroupID] {
+			account.RelationshipPrioritiesKnown = false
+		}
+		seen[relationship.GroupID] = true
+	}
+	for _, groupID := range item.GroupIDs {
+		if !seen[groupID] {
+			account.RelationshipPrioritiesKnown = false
+		}
+	}
+	return account
 }
 
 func (item sub2apiAccountMetadata) safeAccount(planType string) Account {
@@ -4116,6 +4132,20 @@ func (s *sub2apiRelay) doAdminRequestWithOperationKey(ctx context.Context, metho
 	}
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
+	}
+	if authorityID, _ := ctx.Value(accountPoolAuthorityContextKey{}).(string); authorityID != "" {
+		req.Header.Set(accountPoolAuthorityHeader, authorityID)
+		client := *s.client
+		client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+		resp, err := client.Do(req)
+		if err != nil {
+			return nil, err
+		}
+		if resp.StatusCode != http.StatusOK || resp.Header.Get(accountPoolAuthorityHeader) != authorityID {
+			resp.Body.Close()
+			return nil, ErrAccountPoolAuthority
+		}
+		return resp, nil
 	}
 	return s.client.Do(req)
 }

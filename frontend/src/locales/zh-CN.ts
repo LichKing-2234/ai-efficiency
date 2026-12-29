@@ -19,6 +19,7 @@ const zhCN = {
   'nav.relayPlanning': 'Relay 分组规划',
   'nav.opsMonitoring': 'Relay 监控',
   'nav.relayAccounts': 'Relay 账号',
+  'nav.relayPoolReceipts': '核对账号池结果',
   'nav.adminConsole': '管理后台',
   'nav.adminSection': '管理',
   'nav.relayAccountManagementSection': 'Relay 管理',

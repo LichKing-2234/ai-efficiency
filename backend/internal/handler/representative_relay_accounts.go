@@ -17,6 +17,33 @@ import (
 )
 
 func registerRepresentativeAccountRoutes(routes *gin.RouterGroup, service *relayplanning.Service, logger *zap.Logger) {
+	routes.GET("/navigation", func(c *gin.Context) {
+		actor := auth.GetUserContext(c)
+		if actor == nil {
+			pkg.Error(c, http.StatusUnauthorized, "authentication required")
+			return
+		}
+		c.Header("Cache-Control", "no-store")
+		var groupsErr error
+		if actor.Role != "admin" {
+			groups, err := service.RepresentativeAccountGroups(c.Request.Context(), actor.UserID)
+			groupsErr = err
+			if err == nil && len(groups) > 0 {
+				pkg.Success(c, gin.H{"has_groups": true})
+				return
+			}
+		}
+		pending, err := service.HasPendingRepresentativePoolOperations(c.Request.Context(), actor.UserID)
+		if err != nil {
+			writeRepresentativeAccountError(c, err)
+			return
+		}
+		if !pending && groupsErr != nil {
+			writeRepresentativeAccountError(c, groupsErr)
+			return
+		}
+		pkg.Success(c, gin.H{"has_groups": false, "has_pending_operations": pending})
+	})
 	routes.GET("/options", func(c *gin.Context) {
 		actor := auth.GetUserContext(c)
 		if actor == nil {
@@ -189,6 +216,114 @@ func registerRepresentativeAccountRoutes(routes *gin.RouterGroup, service *relay
 			zap.Int64("group_id", req.GroupID), zap.Int64s("account_ids", draft.AccountIDs))
 		c.Status(http.StatusNoContent)
 	})
+	routes.POST("/groups/:group_id/pool/preview", func(c *gin.Context) {
+		req, ok := representativeAccountPoolRequest(c)
+		if !ok {
+			return
+		}
+		var input struct {
+			Changes []relayplanning.RepresentativePoolChange `json:"changes"`
+		}
+		if !decodeRepresentativeAccountJSONBounded(c, &input, 64<<10) {
+			return
+		}
+		preview, err := service.PreviewRepresentativePoolChange(c.Request.Context(), req, input.Changes)
+		if err != nil {
+			writeRepresentativePoolError(c, err)
+			return
+		}
+		c.Header("Cache-Control", "no-store")
+		pkg.Success(c, preview)
+	})
+	routes.POST("/groups/:group_id/pool/confirm", func(c *gin.Context) {
+		req, ok := representativeAccountPoolRequest(c)
+		if !ok {
+			return
+		}
+		var input struct {
+			Changes []relayplanning.RepresentativePoolChange `json:"changes"`
+			Review  relayplanning.RepresentativePoolReview   `json:"review"`
+		}
+		if !decodeRepresentativeAccountJSONBounded(c, &input, 64<<10) {
+			return
+		}
+		err := service.ConfirmRepresentativePoolChange(c.Request.Context(), req, input.Changes, input.Review)
+		logger.Info("representative requested confirmation of a Relay account pool review",
+			zap.Int("actor_id", req.ActorID), zap.Int("provider_id", req.ProviderID),
+			zap.Int64("group_id", req.GroupID), zap.String("result", representativeWriteResult(err)))
+		if err != nil {
+			writeRepresentativePoolError(c, err)
+			return
+		}
+		c.Header("Cache-Control", "no-store")
+		c.Status(http.StatusNoContent)
+	})
+	routes.GET("/pool/operations", func(c *gin.Context) {
+		actor := auth.GetUserContext(c)
+		if actor == nil {
+			pkg.Error(c, http.StatusUnauthorized, "authentication required")
+			return
+		}
+		operations, err := service.ListPendingRepresentativePoolOperations(c.Request.Context(), actor.UserID)
+		if err != nil {
+			writeRepresentativePoolError(c, err)
+			return
+		}
+		c.Header("Cache-Control", "no-store")
+		pkg.Success(c, operations)
+	})
+	poolOperationStatus := func(c *gin.Context) {
+		actor := auth.GetUserContext(c)
+		if actor == nil {
+			pkg.Error(c, http.StatusUnauthorized, "authentication required")
+			return
+		}
+		status, err := service.RepresentativePoolOperationStatus(c.Request.Context(), actor.UserID, c.Param("operation_key"))
+		if err != nil {
+			writeRepresentativePoolError(c, err)
+			return
+		}
+		c.Header("Cache-Control", "no-store")
+		pkg.Success(c, gin.H{"status": status})
+	}
+	routes.GET("/pool/operations/:operation_key", poolOperationStatus)
+	routes.GET("/groups/:group_id/pool/operations/:operation_key", poolOperationStatus)
+}
+
+func writeRepresentativePoolError(c *gin.Context, err error) {
+	var scope *relayplanning.RepresentativePoolScopeError
+	switch {
+	case errors.As(err, &scope):
+		ids := make([]string, 0, len(scope.GroupIDs))
+		for _, id := range scope.GroupIDs {
+			ids = append(ids, strconv.FormatInt(id, 10))
+		}
+		pkg.ErrorWithDetails(c, http.StatusForbidden, scope.Error(), gin.H{"reason": "group_scope", "group_ids": ids})
+	case errors.Is(err, relay.ErrScopedPoolRejected), errors.Is(err, relayplanning.ErrRepresentativeAccountScope):
+		pkg.ErrorWithDetails(c, http.StatusForbidden, "Relay account pool is outside your representative scope", gin.H{"reason": "scope"})
+	case errors.Is(err, relay.ErrScopedPoolStale), errors.Is(err, relayplanning.ErrRepresentativePoolStale):
+		pkg.ErrorWithDetails(c, http.StatusConflict, relayplanning.ErrRepresentativePoolStale.Error(), gin.H{"reason": "stale"})
+	case errors.Is(err, relayplanning.ErrRepresentativePoolImpact):
+		pkg.ErrorWithDetails(c, http.StatusConflict, relayplanning.ErrRepresentativePoolImpact.Error(), gin.H{"reason": "impact"})
+	case errors.Is(err, relay.ErrScopedPoolSubscriptions), errors.Is(err, relayplanning.ErrRepresentativePoolMembers):
+		pkg.ErrorWithDetails(c, http.StatusConflict, relayplanning.ErrRepresentativePoolMembers.Error(), gin.H{"reason": "last_account"})
+	case errors.Is(err, relayplanning.ErrRepresentativePoolDelegation):
+		pkg.ErrorWithDetails(c, http.StatusServiceUnavailable, err.Error(), gin.H{"reason": "administrator_review_required"})
+	case errors.Is(err, relayplanning.ErrRepresentativePoolSession):
+		pkg.ErrorWithDetails(c, http.StatusForbidden, err.Error(), gin.H{"reason": "session_revoked"})
+	case errors.Is(err, relay.ErrAccountPoolAuthority):
+		pkg.ErrorWithDetails(c, http.StatusServiceUnavailable, relay.ErrAccountPoolAuthority.Error(), gin.H{"reason": "authority"})
+	case errors.Is(err, relay.ErrScopedAccountPoolUnavailable):
+		pkg.ErrorWithDetails(c, http.StatusServiceUnavailable, relay.ErrScopedAccountPoolUnavailable.Error(), gin.H{"reason": "unavailable"})
+	case errors.Is(err, relayplanning.ErrRepresentativePoolPending):
+		pkg.ErrorWithDetails(c, http.StatusConflict, err.Error(), gin.H{"reason": "pending"})
+	case errors.Is(err, relay.ErrScopedPoolNotCommitted):
+		pkg.ErrorWithDetails(c, http.StatusServiceUnavailable, err.Error(), gin.H{"reason": "not_committed"})
+	case errors.Is(err, relay.ErrUpstreamOutcomeUnknown):
+		pkg.ErrorWithDetails(c, http.StatusBadGateway, "Relay account pool result is unverified", gin.H{"reason": "unverified"})
+	default:
+		writeRepresentativeAccountError(c, err)
+	}
 }
 
 func decodeRepresentativeAccountJSON(c *gin.Context, dest any) bool {
@@ -228,7 +363,10 @@ func representativeAccountPoolRequest(c *gin.Context) (relayplanning.Representat
 		pkg.Error(c, http.StatusBadRequest, "valid Relay provider and group are required")
 		return relayplanning.RepresentativeAccountPoolRequest{}, false
 	}
-	return relayplanning.RepresentativeAccountPoolRequest{ActorID: actor.UserID, ProviderID: provider, GroupID: group}, true
+	return relayplanning.RepresentativeAccountPoolRequest{
+		ActorID: actor.UserID, ProviderID: provider, GroupID: group,
+		AccessTokenIssuedAt: actor.AccessTokenIssuedAt, AccessTokenExpiresAt: actor.AccessTokenExpiresAt,
+	}, true
 }
 
 func writeRepresentativeAccountError(c *gin.Context, err error) {

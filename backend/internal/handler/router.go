@@ -681,6 +681,7 @@ func setupRouter(
 			relayPlanningGroup.GET("/legacy-migration/audit", relayPlanningHandler.AuditLegacyMigration)
 			relayPlanningGroup.POST("/legacy-migration/apply", relayPlanningHandler.ApplyLegacyMigration)
 			relayPlanningGroup.GET("/operations/:operation_id", relayPlanningHandler.GetOperation)
+			relayPlanningGroup.POST("/operations/:operation_id/recovery/pool-receipt", relayPlanningHandler.RecoverPoolReceipt)
 			relayPlanningGroup.POST("/operations/:operation_id/recovery/preview", relayPlanningHandler.PreviewRecovery)
 			relayPlanningGroup.POST("/operations/:operation_id/recovery/confirm", relayPlanningHandler.ConfirmRecovery)
 			relayPlanningGroup.POST("/mappings/:id/repair/preview", relayPlanningHandler.PreviewMappingRepair)

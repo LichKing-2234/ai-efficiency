@@ -17,6 +17,7 @@ vi.mock('@/api/relayPlanning', async (importOriginal) => ({
 	...(await importOriginal<typeof import('@/api/relayPlanning')>()),
 	adoptCurrentRelayAccounts: vi.fn(),
 	confirmRelayPlanningRecovery: vi.fn(),
+	recoverRelayPlanningPoolReceipt: vi.fn(),
 	executeRelayPlan: vi.fn(),
   executeRelayMappingRenewal: vi.fn(),
   executeRelayReplan: vi.fn(),
@@ -3162,6 +3163,21 @@ describe('RelayPlanningView', () => {
 		expect(wrapper.find('[data-testid="resume-operation-9"]').exists()).toBe(false)
 		expect(wrapper.find('[data-testid="restore-operation-9"]').exists()).toBe(false)
 		expect(wrapper.text()).not.toContain('Retry')
+	})
+
+	it('reconciles a pool receipt without starting a resume or restore', async () => {
+		const operation = { ...interruptedOperation, supported_directions: [], pool_receipt_recovery: true }
+		const mapping = { ...existingMapping, alignment: 'operating', active_operation: operation }
+		const { wrapper, relayPlanning } = await mountView([mapping], false)
+		relayPlanning.recoverRelayPlanningPoolReceipt.mockResolvedValueOnce({ data: { data: { status: 'unknown' } } })
+		expect(wrapper.find('[data-testid="resume-operation-9"]').exists()).toBe(false)
+		expect(wrapper.find('[data-testid="restore-operation-9"]').exists()).toBe(false)
+		const receiptButton = wrapper.findAll('button').find(button => button.text() === 'Check account pool receipt')!
+		await receiptButton.trigger('click')
+		await flushPromises()
+		expect(relayPlanning.recoverRelayPlanningPoolReceipt).toHaveBeenCalledExactlyOnceWith(77)
+		expect(relayPlanning.confirmRelayPlanningRecovery).not.toHaveBeenCalled()
+		expect(wrapper.get('[data-testid="replan-mapping-9"]').attributes('disabled')).toBeDefined()
 	})
 
 	it('renders the tree workbench as the only relay planning surface', async () => {
