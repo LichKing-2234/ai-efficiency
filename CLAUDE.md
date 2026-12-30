@@ -19,6 +19,7 @@
   - `cd frontend && npm run test:e2e:role`
 - Primary remote: `https://github.com/LichKing-2234/ai-efficiency.git`
 - Release units:
+  - For staging, production or a blocked rollout, follow [release authorization and coordination](deploy/ae-delivery.md#发布授权与协调). AE has no default email approval step.
   - Platform: `v*` tags publish backend/frontend/deploy, GHCR image, and Helm inputs.
   - CLI: `ae-cli/v*` tags publish only `ae-cli`; no GHCR image and no Helm rollout.
   - Repository `/releases/latest` stays platform-owned.
