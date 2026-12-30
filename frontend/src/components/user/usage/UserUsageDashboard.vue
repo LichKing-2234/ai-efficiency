@@ -11,7 +11,8 @@
       </RouterLink>
     </div>
 
-    <div class="mb-6 flex flex-col gap-4 md:flex-row md:items-center md:justify-between">
+    <div class="flex flex-col gap-4 md:flex-row md:items-center md:justify-between"
+      :class="props.memberRoute ? 'mb-6' : 'mb-3 md:mb-6'">
       <div v-if="!props.embedded || props.memberRoute" class="min-w-0">
         <h1 class="text-2xl font-semibold text-gray-900">
           {{ dashboardTitle }}
@@ -35,18 +36,18 @@
     </div>
 
     <div v-if="!props.memberRoute" data-testid="compact-usage-summary"
-      class="rounded-lg border border-slate-200 bg-white [overflow-wrap:anywhere] md:hidden">
-      <!-- Allow two lines in each row, plus the recent row's rate line. -->
-      <div ref="requestsSummary" data-testid="compact-usage-requests-slot" class="min-h-[3.5rem]">
+      class="!mt-3 rounded-lg border border-slate-200 bg-white [overflow-wrap:anywhere] md:hidden">
+      <!-- Reserve two text lines and the recent rate line with compact padding. -->
+      <div ref="requestsSummary" data-testid="compact-usage-requests-slot" class="min-h-12">
         <div v-if="!desktopLayout && !compactRequestsTarget" data-testid="compact-usage-requests-state"
-          class="grid grid-cols-2 items-baseline gap-x-3 px-3 py-2 text-sm leading-5">
+          class="grid grid-cols-2 items-baseline gap-x-3 px-3 py-1 text-sm leading-5">
           <p class="font-medium text-slate-700">{{ t('usageDashboard.rangeRequests', { range: selectedRangeLabel }) }}</p>
           <p class="text-right text-slate-600">{{ t(usageLoading && !accessDenied ? 'usageRead.progress' : 'usageRead.failed') }}</p>
         </div>
       </div>
-      <div ref="recentSummary" data-testid="compact-usage-recent-slot" class="min-h-[4.5rem]">
+      <div ref="recentSummary" data-testid="compact-usage-recent-slot" class="min-h-16">
         <div v-if="!desktopLayout && !compactRecentTarget && statsScope === 'recent'" data-testid="compact-usage-recent-state"
-          class="grid grid-cols-2 items-baseline gap-x-3 px-3 py-2 text-sm leading-5">
+          class="grid grid-cols-2 items-baseline gap-x-3 px-3 py-1 text-sm leading-5">
           <p class="font-medium text-slate-700">{{ t('usageDashboard.avgResponse') }} · {{ t('usageDashboard.recentStats') }}</p>
           <p class="text-right text-slate-600">{{ compactRecentStateLabel }}</p>
         </div>
@@ -71,6 +72,7 @@
       </Suspense>
       <Suspense>
         <UsageGroupQuotaSection
+          :class="!props.memberRoute && 'max-md:!mt-3'"
           :quotas="currentGroupQuotas"
           :member-route="props.memberRoute"
           :pool-loading="poolLoading"
@@ -84,7 +86,8 @@
           :show-reset-request="canRequestQuotaReset"
         />
         <template #fallback>
-          <div class="rounded-lg border border-gray-200 bg-white p-4 text-sm text-gray-500" data-testid="usage-group-quotas-loading">
+          <div class="rounded-lg border border-gray-200 bg-white p-4 text-sm text-gray-500"
+            :class="!props.memberRoute && 'max-md:!mt-3'" data-testid="usage-group-quotas-loading">
             {{ t('usageDashboard.loading') }}
           </div>
         </template>

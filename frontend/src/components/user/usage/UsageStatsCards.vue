@@ -108,7 +108,7 @@ function formatDuration(ms: number): string {
 
         <Teleport :to="props.requestsTarget ?? 'body'" :disabled="!props.requestsTarget">
           <section data-testid="usage-range-requests" :class="props.requestsTarget
-            ? 'grid grid-cols-2 items-baseline gap-x-3 px-3 py-2'
+            ? 'grid grid-cols-2 items-baseline gap-x-3 px-3 py-1'
             : 'rounded-lg border border-gray-200 bg-white p-4 shadow-sm'">
             <p :class="props.requestsTarget ? 'text-sm font-medium leading-5 text-slate-700' : 'text-xs font-medium uppercase text-gray-500'">
               {{ t('usageDashboard.rangeRequests', { range: rangeLabel }) }}
@@ -139,7 +139,7 @@ function formatDuration(ms: number): string {
     </template>
     <Teleport :to="props.recentTarget ?? 'body'" :disabled="!props.recentTarget">
       <section v-if="!props.hideRecentErrorCard && (!props.loading || props.statsScope)" :class="props.recentTarget
-        ? 'grid grid-cols-2 items-baseline gap-x-3 px-3 py-2'
+        ? 'grid grid-cols-2 items-baseline gap-x-3 px-3 py-1'
         : 'rounded-lg border border-gray-200 bg-white p-4 shadow-sm'" data-testid="usage-stats-duration">
         <p :class="props.recentTarget ? 'text-sm font-medium leading-5 text-slate-700' : 'text-xs font-medium uppercase text-gray-500'">
           {{ t('usageDashboard.avgResponse') }}<span v-if="durationLabel"> · {{ durationLabel }}</span>
