@@ -853,7 +853,7 @@ describe('DirectoryOffboardingView', () => {
     expect(api.listDirectoryOffboardingCandidates).toHaveBeenLastCalledWith({ q: 'alice', page: 1, page_size: 20 })
   })
 
-  it('clamps the last page and waits for one generation-safe count refresh after disable', async () => {
+  it('clamps the last page and waits for candidates independently of the count refresh after disable', async () => {
     const firstPage = candidate(7, 'bob', 'bob@example.org')
     const lastCandidate = candidate(8, 'carol', 'carol@example.com')
     const reloadedPage = deferred<any>()
@@ -891,11 +891,15 @@ describe('DirectoryOffboardingView', () => {
     await previousLoad
     expect(workItems.totalCount).toBe(1)
     expect(workItems.loading).toBe(true)
+    expect(wrapper.get('[data-testid="confirm-disable-relay-user-8"]').attributes('disabled')).toBeDefined()
 
     reloadedPage.resolve(candidatePage([firstPage], 1, 20))
     await flushPromises()
     expect(wrapper.text()).toContain('bob@example.org')
     expect(workItems.loading).toBe(true)
+    expect(wrapper.find('[data-testid="offboarding-disable-dialog"]').exists()).toBe(false)
+    expect(wrapper.get('[data-testid="disable-relay-user-7"]').attributes('disabled')).toBeUndefined()
+    expect(api.disableDirectoryRelayUser).toHaveBeenCalledTimes(1)
 
     freshCounts.resolve(countsResponse(0))
     await flushPromises()
@@ -903,6 +907,85 @@ describe('DirectoryOffboardingView', () => {
     expect(workItemsApi.getWorkItemCounts).toHaveBeenCalledTimes(3)
     expect(workItems.totalCount).toBe(0)
     expect(workItems.loading).toBe(false)
+  })
+
+  it.each(['remove', 'restore'])('waits for the %s list but never holds another row for the badge', async action => {
+    const { getWorkItemCounts } = await import('@/api/workItems')
+    const badge = deferred<any>()
+    const readback = deferred<any>()
+    vi.mocked(getWorkItemCounts).mockReturnValueOnce(badge.promise)
+    const removing = action === 'remove'
+    const tab = removing ? 'whitelist' : 'disabled'
+    const button = removing ? 'remove-whitelist-' : 'restore-relay-user-'
+    const { wrapper, api, workItems } = await mountOffboarding(undefined, '/admin/directory/offboarding?tab=' + tab)
+    const list = removing ? api.listDirectoryOffboardingWhitelist : api.listDirectoryDisabledOffboarding
+    const write = removing ? api.removeDirectoryOffboardingWhitelist : api.restoreDirectoryOffboardingCandidate
+    list.mockReturnValueOnce(readback.promise)
+    await wrapper.get('[data-testid="' + button + (removing ? 11 : 9) + '"]').trigger('click')
+    await flushPromises()
+    if (!removing) await wrapper.get('[data-testid="confirm-restore-9"]').trigger('click')
+    await flushPromises()
+    expect(write).toHaveBeenCalledTimes(1)
+    expect(list).toHaveBeenCalledTimes(2)
+    expect(getWorkItemCounts).toHaveBeenCalledTimes(1)
+    expect(wrapper.find('[data-testid="' + button + '8"]').exists()).toBe(false)
+    readback.resolve(removing
+      ? whitelistPage([whitelistEntry(8, 'alice', 'alice@example.com')])
+      : disabledPage([disabledEntry(8, 'alice', 'alice@example.com')]))
+    await flushPromises()
+    expect(workItems.loading).toBe(true)
+    expect(wrapper.get('[data-testid="' + button + '8"]').attributes('disabled')).toBeUndefined()
+    badge.resolve(countsResponse(1))
+    await flushPromises()
+    expect(workItems.loading).toBe(false)
+    expect(write).toHaveBeenCalledTimes(1)
+    expect(list).toHaveBeenCalledTimes(2)
+  })
+
+  it('allows the same person after whitelist removal without letting an old badge unlock a new submission', async () => {
+    const { getWorkItemCounts } = await import('@/api/workItems')
+    const firstBadge = deferred<any>()
+    const secondWrite = deferred<any>()
+    vi.mocked(getWorkItemCounts).mockReturnValueOnce(firstBadge.promise).mockResolvedValue(countsResponse(1) as any)
+    let listed = false
+    const { wrapper, api, router } = await mountOffboarding(api => {
+      api.listDirectoryOffboardingCandidates.mockImplementation(async () =>
+        candidatePage(listed ? [] : [candidate(7, 'bob', 'bob@example.org')]))
+      api.listDirectoryOffboardingWhitelist.mockImplementation(async () =>
+        whitelistPage(listed ? [whitelistEntry(7, 'bob', 'bob@example.org')] : []))
+      api.addDirectoryOffboardingWhitelist.mockImplementationOnce(async () => { listed = true })
+        .mockReturnValueOnce(secondWrite.promise)
+      api.removeDirectoryOffboardingWhitelist.mockImplementationOnce(async () => { listed = false })
+    })
+    async function submit(reason: string) {
+      await wrapper.get('[data-testid="add-whitelist-7"]').trigger('click')
+      await flushPromises()
+      await wrapper.get('[data-testid="offboarding-whitelist-reason"]').setValue(reason)
+      await wrapper.get('[data-testid="offboarding-whitelist-submit"]').trigger('click')
+      await flushPromises()
+    }
+    await submit('First exception')
+    await router.push({ query: { tab: 'whitelist' } })
+    await flushPromises()
+    await wrapper.get('[data-testid="remove-whitelist-7"]').trigger('click')
+    await flushPromises()
+    await router.push({ query: {} })
+    await flushPromises()
+    expect(api.removeDirectoryOffboardingWhitelist).toHaveBeenCalledTimes(1)
+    expect(wrapper.get('[data-testid="add-whitelist-7"]').attributes('disabled')).toBeUndefined()
+    await submit('Second exception')
+    firstBadge.resolve(countsResponse(9))
+    await flushPromises()
+    const confirm = wrapper.get('[data-testid="offboarding-whitelist-submit"]')
+    expect(confirm.attributes('disabled')).toBeDefined()
+    await confirm.trigger('click')
+    expect(api.addDirectoryOffboardingWhitelist).toHaveBeenCalledTimes(2)
+    listed = true
+    secondWrite.resolve({ data: { data: { user_id: 7 } } })
+    await flushPromises()
+    expect(getWorkItemCounts).toHaveBeenCalledTimes(3)
+    expect(api.disableDirectoryRelayUser).not.toHaveBeenCalled()
+    expect(wrapper.find('[data-testid="add-whitelist-7"]').exists()).toBe(false)
   })
 
   it('prevents duplicate offboarding actions while disable is in flight', async () => {

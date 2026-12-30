@@ -165,13 +165,13 @@ async function confirmRestore(entry: DirectoryOffboardingDisabledEntry) {
     await restoreDirectoryOffboardingCandidate(entry.user_id)
     if (!session()) return
     workItems.invalidateCounts()
-    const counts = workItems.loadCounts({ force: true })
+    void workItems.loadCounts({ force: true })
     if (!active()) return reconcileChangedLists('disabled', 'candidates')
     disabledMessage.value = t('directoryOffboarding.restored', { email: entry.email })
     restoreDialogOpen.value = false
     restoreTarget.value = null
     lists.candidates.invalidate()
-    await Promise.all([lists.disabled.refresh(true), counts])
+    await lists.disabled.refresh(true)
   } catch (e: any) {
     if (!active() || !session()) return
     restoreError.value = e?.response?.data?.message || e?.message || t('directoryOffboarding.restoreFailed')
@@ -210,7 +210,7 @@ async function submitWhitelist() {
     await addDirectoryOffboardingWhitelist(candidate.user_id, { reason: whitelistReason.value.trim() })
     if (!session()) return
     workItems.invalidateCounts()
-    const counts = workItems.loadCounts({ force: true })
+    void workItems.loadCounts({ force: true })
     if (!active()) return reconcileChangedLists('candidates', 'whitelist')
     whitelistDialogOpen.value = false
     whitelistCandidate.value = null
@@ -219,7 +219,6 @@ async function submitWhitelist() {
       lists.candidates.refresh(true),
       // Refresh the whitelist badge after an addition from the candidate list.
       lists.whitelist.refresh(),
-      counts,
     ])
   } catch (e: any) {
     if (!active() || !session()) return
@@ -243,11 +242,11 @@ async function removeWhitelistEntry(entry: DirectoryOffboardingWhitelistEntry) {
     await removeDirectoryOffboardingWhitelist(entry.user_id)
     if (!session()) return
     workItems.invalidateCounts()
-    const counts = workItems.loadCounts({ force: true })
+    void workItems.loadCounts({ force: true })
     if (!active()) return reconcileChangedLists('whitelist', 'candidates')
     whitelistMessage.value = t('directoryOffboarding.removedFromWhitelist', { email: entry.email })
     lists.candidates.invalidate()
-    await Promise.all([lists.whitelist.refresh(true), counts])
+    await lists.whitelist.refresh(true)
   } catch (e: any) {
     if (!session() || !active()) return
     whitelistError.value = e?.response?.data?.message || e?.message || t('directoryOffboarding.removeWhitelistFailed')
@@ -344,11 +343,11 @@ async function disableCandidate(candidate: DirectoryOffboardingCandidate) {
     })
     if (!session()) return
     workItems.invalidateCounts()
-    const counts = workItems.loadCounts({ force: true })
+    void workItems.loadCounts({ force: true })
     if (!active()) return reconcileChangedLists('candidates', 'disabled')
     message.value = t('directoryOffboarding.disabled', { email: candidate.email })
     lists.disabled.invalidate()
-    await Promise.all([lists.candidates.refresh(true), counts])
+    await lists.candidates.refresh(true)
     disableDialogOpen.value = false
     selectedCandidate.value = null
   } catch (e: any) {
