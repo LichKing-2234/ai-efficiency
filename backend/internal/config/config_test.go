@@ -43,6 +43,27 @@ func TestLoadDefaults(t *testing.T) {
 	}
 }
 
+func TestLoadAgoraConnectorPilot(t *testing.T) {
+	cfg, err := Load("")
+	if err != nil || cfg.AgoraConnector.Enabled {
+		t.Fatalf("Agora Connector must default off: %v", err)
+	}
+	t.Setenv("AE_AGORA_CONNECTOR_ENABLED", "true")
+	if _, err := Load(""); err == nil {
+		t.Fatal("missing directory source was accepted")
+	}
+	t.Setenv("AE_AGORA_CONNECTOR_DIRECTORY_SOURCE_ID", "13")
+	t.Setenv("AE_AGORA_CONNECTOR_PILOT_USER_IDS", "101,102")
+	cfg, err = Load("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.AgoraConnector.Enabled || cfg.AgoraConnector.DirectorySourceID != 13 ||
+		!reflect.DeepEqual(cfg.AgoraConnector.PilotUserIDs, []int{101, 102}) {
+		t.Fatalf("unexpected Agora Connector configuration: %+v", cfg.AgoraConnector)
+	}
+}
+
 func TestLoadDirectoryAutoDisableDefaultsOffAndBindsEnvironment(t *testing.T) {
 	cfg, err := Load("")
 	if err != nil {

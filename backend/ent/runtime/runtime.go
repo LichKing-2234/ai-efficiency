@@ -8,6 +8,7 @@ import (
 	"github.com/ai-efficiency/backend/ent/accountquotaobservation"
 	"github.com/ai-efficiency/backend/ent/accountquotasweep"
 	"github.com/ai-efficiency/backend/ent/adminsubscriptionjob"
+	"github.com/ai-efficiency/backend/ent/agoraconnectorgrant"
 	"github.com/ai-efficiency/backend/ent/attributionclaimgroup"
 	"github.com/ai-efficiency/backend/ent/attributionrequestclaim"
 	"github.com/ai-efficiency/backend/ent/attributionusagepool"
@@ -142,6 +143,20 @@ func init() {
 	adminsubscriptionjob.DefaultUpdatedAt = adminsubscriptionjobDescUpdatedAt.Default.(func() time.Time)
 	// adminsubscriptionjob.UpdateDefaultUpdatedAt holds the default value on update for the updated_at field.
 	adminsubscriptionjob.UpdateDefaultUpdatedAt = adminsubscriptionjobDescUpdatedAt.UpdateDefault.(func() time.Time)
+	agoraconnectorgrantFields := schema.AgoraConnectorGrant{}.Fields()
+	_ = agoraconnectorgrantFields
+	// agoraconnectorgrantDescUserID is the schema descriptor for user_id field.
+	agoraconnectorgrantDescUserID := agoraconnectorgrantFields[0].Descriptor()
+	// agoraconnectorgrant.UserIDValidator is a validator for the "user_id" field. It is called by the builders before save.
+	agoraconnectorgrant.UserIDValidator = agoraconnectorgrantDescUserID.Validators[0].(func(int) error)
+	// agoraconnectorgrantDescSubject is the schema descriptor for subject field.
+	agoraconnectorgrantDescSubject := agoraconnectorgrantFields[1].Descriptor()
+	// agoraconnectorgrant.SubjectValidator is a validator for the "subject" field. It is called by the builders before save.
+	agoraconnectorgrant.SubjectValidator = agoraconnectorgrantDescSubject.Validators[0].(func(string) error)
+	// agoraconnectorgrantDescEmployeeEmail is the schema descriptor for employee_email field.
+	agoraconnectorgrantDescEmployeeEmail := agoraconnectorgrantFields[2].Descriptor()
+	// agoraconnectorgrant.EmployeeEmailValidator is a validator for the "employee_email" field. It is called by the builders before save.
+	agoraconnectorgrant.EmployeeEmailValidator = agoraconnectorgrantDescEmployeeEmail.Validators[0].(func(string) error)
 	attributionclaimgroupFields := schema.AttributionClaimGroup{}.Fields()
 	_ = attributionclaimgroupFields
 	// attributionclaimgroupDescGroupID is the schema descriptor for group_id field.

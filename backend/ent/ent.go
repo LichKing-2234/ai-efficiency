@@ -15,6 +15,7 @@ import (
 	"github.com/ai-efficiency/backend/ent/accountquotaobservation"
 	"github.com/ai-efficiency/backend/ent/accountquotasweep"
 	"github.com/ai-efficiency/backend/ent/adminsubscriptionjob"
+	"github.com/ai-efficiency/backend/ent/agoraconnectorgrant"
 	"github.com/ai-efficiency/backend/ent/attributionclaimgroup"
 	"github.com/ai-efficiency/backend/ent/attributionrequestclaim"
 	"github.com/ai-efficiency/backend/ent/attributionusagepool"
@@ -121,6 +122,7 @@ func checkColumn(table, column string) error {
 			accountquotaobservation.Table:       accountquotaobservation.ValidColumn,
 			accountquotasweep.Table:             accountquotasweep.ValidColumn,
 			adminsubscriptionjob.Table:          adminsubscriptionjob.ValidColumn,
+			agoraconnectorgrant.Table:           agoraconnectorgrant.ValidColumn,
 			attributionclaimgroup.Table:         attributionclaimgroup.ValidColumn,
 			attributionrequestclaim.Table:       attributionrequestclaim.ValidColumn,
 			attributionusagepool.Table:          attributionusagepool.ValidColumn,

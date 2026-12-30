@@ -246,6 +246,7 @@ type quotaCacheDimensions struct {
 	EndDate         string `json:"end_date"`
 	Granularity     string `json:"granularity"`
 	Timezone        string `json:"timezone"`
+	Window          string `json:"window,omitempty"`
 }
 
 // poolCacheDimensions identify one OAuth pool usage read. The pool state is

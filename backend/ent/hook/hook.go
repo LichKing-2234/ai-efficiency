@@ -45,6 +45,18 @@ func (f AdminSubscriptionJobFunc) Mutate(ctx context.Context, m ent.Mutation) (e
 	return nil, fmt.Errorf("unexpected mutation type %T. expect *ent.AdminSubscriptionJobMutation", m)
 }
 
+// The AgoraConnectorGrantFunc type is an adapter to allow the use of ordinary
+// function as AgoraConnectorGrant mutator.
+type AgoraConnectorGrantFunc func(context.Context, *ent.AgoraConnectorGrantMutation) (ent.Value, error)
+
+// Mutate calls f(ctx, m).
+func (f AgoraConnectorGrantFunc) Mutate(ctx context.Context, m ent.Mutation) (ent.Value, error) {
+	if mv, ok := m.(*ent.AgoraConnectorGrantMutation); ok {
+		return f(ctx, mv)
+	}
+	return nil, fmt.Errorf("unexpected mutation type %T. expect *ent.AgoraConnectorGrantMutation", m)
+}
+
 // The AttributionClaimGroupFunc type is an adapter to allow the use of ordinary
 // function as AttributionClaimGroup mutator.
 type AttributionClaimGroupFunc func(context.Context, *ent.AttributionClaimGroupMutation) (ent.Value, error)

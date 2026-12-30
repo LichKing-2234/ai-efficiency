@@ -23,6 +23,7 @@ import (
 	"github.com/ai-efficiency/backend/ent/relayprovider"
 	entteamaccount "github.com/ai-efficiency/backend/ent/teamaccount"
 	entuser "github.com/ai-efficiency/backend/ent/user"
+	"github.com/ai-efficiency/backend/internal/connectoraccess"
 	"github.com/ai-efficiency/backend/internal/directoryfacts"
 	"github.com/ai-efficiency/backend/internal/relay"
 )
@@ -1220,6 +1221,9 @@ func (s *Service) finalizeOffboarding(ctx context.Context, req DisableCandidateR
 		return recordPartialFailure(cause)
 	}
 	if err := s.tokenRevoker.RevokeUserTokensTx(finalizeCtx, tx, userID, revokedAt); err != nil {
+		return fail(err)
+	}
+	if err := connectoraccess.RevokeForUser(finalizeCtx, tx.Client(), userID, revokedAt); err != nil {
 		return fail(err)
 	}
 	action, err := s.upsertOffboardingActionTx(finalizeCtx, tx, req, relayUserID, runID, directoryoffboardingaction.StatusSucceeded, nil)

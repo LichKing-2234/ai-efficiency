@@ -715,6 +715,7 @@ func main() {
 		healthHandler,
 		handler.RouterOptions{
 			AutoWonderTasks:              autoWonderTasks,
+			AgoraConnector:               cfg.AgoraConnector,
 			TeamAccounts:                 teamaccount.New(entClient, providerHandler, representativescope.NewWithCache(entClient, representativeScopeCache), cfg.Encryption.Key, logger),
 			DirectoryService:             directoryService,
 			PersonalUsageCache:           personalUsageCache,

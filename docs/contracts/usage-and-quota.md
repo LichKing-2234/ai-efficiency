@@ -98,6 +98,32 @@ flight and never persists a session token. Login rate limits return HTTP
 invalid credentials return 409. The browser does not automatically retry
 these responses or describe every 5xx as a timeout.
 
+## Agora Connector personal reads
+
+`GET /api/v1/connectors/agora/me/usage` and `GET /api/v1/connectors/agora/me/quotas`
+accept only `window=today|7d|30d|month`, defaulting to `7d`. Boundaries use
+`Asia/Shanghai` and include both dates. `month` means the first calendar day
+of the current month through today, and selects the monthly quota window even
+early in the month. The response includes `window`, `start_date`, `end_date`
+and `timezone`.
+
+Both results include `as_of` (nullable), `freshness` (`fresh`, `stale`,
+`unknown`) and `status` (`ok`, `unconfigured`, `unavailable`). Quotas also
+return `empty` for an observed absence of visible quota groups. Usage sums the
+verified range trend into `totals.requests`, `totals.total_tokens` and
+`totals.actual_cost_usd`. An unavailable trend leaves `totals` null.
+Quota readout adds `unit` and `groups` with display name, platform, window,
+nullable used and limit amounts, unlimited flag and window or reset timestamps.
+Key quotas are marked `api_key`. Other quota windows use `daily`,
+`weekly`, `monthly` or `unknown`. Group IDs and upstream artifacts are omitted.
+Use the displayed quota-window amounts for remaining quota.
+
+HTTP errors use a stable `message` code in the AE error envelope: 400
+`invalid_request` for invalid or extra parameters, 401 `invalid_credential`
+for missing, expired or revoked credentials, 403 `access_denied` for disabled
+or disallowed users, 429 `rate_limited` and 503 `temporarily_unavailable`.
+An unavailable quota observation can also appear as a section state on HTTP 200.
+
 ## Personal Quota Presentation
 
 Each visible quota row is based on an active personal key and its Access Group.

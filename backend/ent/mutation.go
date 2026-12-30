@@ -14,6 +14,7 @@ import (
 	"github.com/ai-efficiency/backend/ent/accountquotaobservation"
 	"github.com/ai-efficiency/backend/ent/accountquotasweep"
 	"github.com/ai-efficiency/backend/ent/adminsubscriptionjob"
+	"github.com/ai-efficiency/backend/ent/agoraconnectorgrant"
 	"github.com/ai-efficiency/backend/ent/attributionclaimgroup"
 	"github.com/ai-efficiency/backend/ent/attributionrequestclaim"
 	"github.com/ai-efficiency/backend/ent/attributionusagepool"
@@ -72,6 +73,7 @@ const (
 	TypeAccountQuotaObservation       = "AccountQuotaObservation"
 	TypeAccountQuotaSweep             = "AccountQuotaSweep"
 	TypeAdminSubscriptionJob          = "AdminSubscriptionJob"
+	TypeAgoraConnectorGrant           = "AgoraConnectorGrant"
 	TypeAttributionClaimGroup         = "AttributionClaimGroup"
 	TypeAttributionRequestClaim       = "AttributionRequestClaim"
 	TypeAttributionUsagePool          = "AttributionUsagePool"
@@ -4602,6 +4604,700 @@ func (m *AdminSubscriptionJobMutation) ClearEdge(name string) error {
 // It returns an error if the edge is not defined in the schema.
 func (m *AdminSubscriptionJobMutation) ResetEdge(name string) error {
 	return fmt.Errorf("unknown AdminSubscriptionJob edge %s", name)
+}
+
+// AgoraConnectorGrantMutation represents an operation that mutates the AgoraConnectorGrant nodes in the graph.
+type AgoraConnectorGrantMutation struct {
+	config
+	op             Op
+	typ            string
+	id             *int
+	subject        *string
+	employee_email *string
+	token_digest   *string
+	expires_at     *time.Time
+	revoked_at     *time.Time
+	clearedFields  map[string]struct{}
+	user           *int
+	cleareduser    bool
+	done           bool
+	oldValue       func(context.Context) (*AgoraConnectorGrant, error)
+	predicates     []predicate.AgoraConnectorGrant
+}
+
+var _ ent.Mutation = (*AgoraConnectorGrantMutation)(nil)
+
+// agoraconnectorgrantOption allows management of the mutation configuration using functional options.
+type agoraconnectorgrantOption func(*AgoraConnectorGrantMutation)
+
+// newAgoraConnectorGrantMutation creates new mutation for the AgoraConnectorGrant entity.
+func newAgoraConnectorGrantMutation(c config, op Op, opts ...agoraconnectorgrantOption) *AgoraConnectorGrantMutation {
+	m := &AgoraConnectorGrantMutation{
+		config:        c,
+		op:            op,
+		typ:           TypeAgoraConnectorGrant,
+		clearedFields: make(map[string]struct{}),
+	}
+	for _, opt := range opts {
+		opt(m)
+	}
+	return m
+}
+
+// withAgoraConnectorGrantID sets the ID field of the mutation.
+func withAgoraConnectorGrantID(id int) agoraconnectorgrantOption {
+	return func(m *AgoraConnectorGrantMutation) {
+		var (
+			err   error
+			once  sync.Once
+			value *AgoraConnectorGrant
+		)
+		m.oldValue = func(ctx context.Context) (*AgoraConnectorGrant, error) {
+			once.Do(func() {
+				if m.done {
+					err = errors.New("querying old values post mutation is not allowed")
+				} else {
+					value, err = m.Client().AgoraConnectorGrant.Get(ctx, id)
+				}
+			})
+			return value, err
+		}
+		m.id = &id
+	}
+}
+
+// withAgoraConnectorGrant sets the old AgoraConnectorGrant of the mutation.
+func withAgoraConnectorGrant(node *AgoraConnectorGrant) agoraconnectorgrantOption {
+	return func(m *AgoraConnectorGrantMutation) {
+		m.oldValue = func(context.Context) (*AgoraConnectorGrant, error) {
+			return node, nil
+		}
+		m.id = &node.ID
+	}
+}
+
+// Client returns a new `ent.Client` from the mutation. If the mutation was
+// executed in a transaction (ent.Tx), a transactional client is returned.
+func (m AgoraConnectorGrantMutation) Client() *Client {
+	client := &Client{config: m.config}
+	client.init()
+	return client
+}
+
+// Tx returns an `ent.Tx` for mutations that were executed in transactions;
+// it returns an error otherwise.
+func (m AgoraConnectorGrantMutation) Tx() (*Tx, error) {
+	if _, ok := m.driver.(*txDriver); !ok {
+		return nil, errors.New("ent: mutation is not running in a transaction")
+	}
+	tx := &Tx{config: m.config}
+	tx.init()
+	return tx, nil
+}
+
+// ID returns the ID value in the mutation. Note that the ID is only available
+// if it was provided to the builder or after it was returned from the database.
+func (m *AgoraConnectorGrantMutation) ID() (id int, exists bool) {
+	if m.id == nil {
+		return
+	}
+	return *m.id, true
+}
+
+// IDs queries the database and returns the entity ids that match the mutation's predicate.
+// That means, if the mutation is applied within a transaction with an isolation level such
+// as sql.LevelSerializable, the returned ids match the ids of the rows that will be updated
+// or updated by the mutation.
+func (m *AgoraConnectorGrantMutation) IDs(ctx context.Context) ([]int, error) {
+	switch {
+	case m.op.Is(OpUpdateOne | OpDeleteOne):
+		id, exists := m.ID()
+		if exists {
+			return []int{id}, nil
+		}
+		fallthrough
+	case m.op.Is(OpUpdate | OpDelete):
+		return m.Client().AgoraConnectorGrant.Query().Where(m.predicates...).IDs(ctx)
+	default:
+		return nil, fmt.Errorf("IDs is not allowed on %s operations", m.op)
+	}
+}
+
+// SetUserID sets the "user_id" field.
+func (m *AgoraConnectorGrantMutation) SetUserID(i int) {
+	m.user = &i
+}
+
+// UserID returns the value of the "user_id" field in the mutation.
+func (m *AgoraConnectorGrantMutation) UserID() (r int, exists bool) {
+	v := m.user
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldUserID returns the old "user_id" field's value of the AgoraConnectorGrant entity.
+// If the AgoraConnectorGrant object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *AgoraConnectorGrantMutation) OldUserID(ctx context.Context) (v int, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldUserID is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldUserID requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldUserID: %w", err)
+	}
+	return oldValue.UserID, nil
+}
+
+// ResetUserID resets all changes to the "user_id" field.
+func (m *AgoraConnectorGrantMutation) ResetUserID() {
+	m.user = nil
+}
+
+// SetSubject sets the "subject" field.
+func (m *AgoraConnectorGrantMutation) SetSubject(s string) {
+	m.subject = &s
+}
+
+// Subject returns the value of the "subject" field in the mutation.
+func (m *AgoraConnectorGrantMutation) Subject() (r string, exists bool) {
+	v := m.subject
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldSubject returns the old "subject" field's value of the AgoraConnectorGrant entity.
+// If the AgoraConnectorGrant object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *AgoraConnectorGrantMutation) OldSubject(ctx context.Context) (v string, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldSubject is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldSubject requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldSubject: %w", err)
+	}
+	return oldValue.Subject, nil
+}
+
+// ResetSubject resets all changes to the "subject" field.
+func (m *AgoraConnectorGrantMutation) ResetSubject() {
+	m.subject = nil
+}
+
+// SetEmployeeEmail sets the "employee_email" field.
+func (m *AgoraConnectorGrantMutation) SetEmployeeEmail(s string) {
+	m.employee_email = &s
+}
+
+// EmployeeEmail returns the value of the "employee_email" field in the mutation.
+func (m *AgoraConnectorGrantMutation) EmployeeEmail() (r string, exists bool) {
+	v := m.employee_email
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldEmployeeEmail returns the old "employee_email" field's value of the AgoraConnectorGrant entity.
+// If the AgoraConnectorGrant object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *AgoraConnectorGrantMutation) OldEmployeeEmail(ctx context.Context) (v string, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldEmployeeEmail is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldEmployeeEmail requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldEmployeeEmail: %w", err)
+	}
+	return oldValue.EmployeeEmail, nil
+}
+
+// ResetEmployeeEmail resets all changes to the "employee_email" field.
+func (m *AgoraConnectorGrantMutation) ResetEmployeeEmail() {
+	m.employee_email = nil
+}
+
+// SetTokenDigest sets the "token_digest" field.
+func (m *AgoraConnectorGrantMutation) SetTokenDigest(s string) {
+	m.token_digest = &s
+}
+
+// TokenDigest returns the value of the "token_digest" field in the mutation.
+func (m *AgoraConnectorGrantMutation) TokenDigest() (r string, exists bool) {
+	v := m.token_digest
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldTokenDigest returns the old "token_digest" field's value of the AgoraConnectorGrant entity.
+// If the AgoraConnectorGrant object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *AgoraConnectorGrantMutation) OldTokenDigest(ctx context.Context) (v *string, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldTokenDigest is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldTokenDigest requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldTokenDigest: %w", err)
+	}
+	return oldValue.TokenDigest, nil
+}
+
+// ClearTokenDigest clears the value of the "token_digest" field.
+func (m *AgoraConnectorGrantMutation) ClearTokenDigest() {
+	m.token_digest = nil
+	m.clearedFields[agoraconnectorgrant.FieldTokenDigest] = struct{}{}
+}
+
+// TokenDigestCleared returns if the "token_digest" field was cleared in this mutation.
+func (m *AgoraConnectorGrantMutation) TokenDigestCleared() bool {
+	_, ok := m.clearedFields[agoraconnectorgrant.FieldTokenDigest]
+	return ok
+}
+
+// ResetTokenDigest resets all changes to the "token_digest" field.
+func (m *AgoraConnectorGrantMutation) ResetTokenDigest() {
+	m.token_digest = nil
+	delete(m.clearedFields, agoraconnectorgrant.FieldTokenDigest)
+}
+
+// SetExpiresAt sets the "expires_at" field.
+func (m *AgoraConnectorGrantMutation) SetExpiresAt(t time.Time) {
+	m.expires_at = &t
+}
+
+// ExpiresAt returns the value of the "expires_at" field in the mutation.
+func (m *AgoraConnectorGrantMutation) ExpiresAt() (r time.Time, exists bool) {
+	v := m.expires_at
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldExpiresAt returns the old "expires_at" field's value of the AgoraConnectorGrant entity.
+// If the AgoraConnectorGrant object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *AgoraConnectorGrantMutation) OldExpiresAt(ctx context.Context) (v time.Time, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldExpiresAt is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldExpiresAt requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldExpiresAt: %w", err)
+	}
+	return oldValue.ExpiresAt, nil
+}
+
+// ResetExpiresAt resets all changes to the "expires_at" field.
+func (m *AgoraConnectorGrantMutation) ResetExpiresAt() {
+	m.expires_at = nil
+}
+
+// SetRevokedAt sets the "revoked_at" field.
+func (m *AgoraConnectorGrantMutation) SetRevokedAt(t time.Time) {
+	m.revoked_at = &t
+}
+
+// RevokedAt returns the value of the "revoked_at" field in the mutation.
+func (m *AgoraConnectorGrantMutation) RevokedAt() (r time.Time, exists bool) {
+	v := m.revoked_at
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldRevokedAt returns the old "revoked_at" field's value of the AgoraConnectorGrant entity.
+// If the AgoraConnectorGrant object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *AgoraConnectorGrantMutation) OldRevokedAt(ctx context.Context) (v *time.Time, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldRevokedAt is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldRevokedAt requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldRevokedAt: %w", err)
+	}
+	return oldValue.RevokedAt, nil
+}
+
+// ClearRevokedAt clears the value of the "revoked_at" field.
+func (m *AgoraConnectorGrantMutation) ClearRevokedAt() {
+	m.revoked_at = nil
+	m.clearedFields[agoraconnectorgrant.FieldRevokedAt] = struct{}{}
+}
+
+// RevokedAtCleared returns if the "revoked_at" field was cleared in this mutation.
+func (m *AgoraConnectorGrantMutation) RevokedAtCleared() bool {
+	_, ok := m.clearedFields[agoraconnectorgrant.FieldRevokedAt]
+	return ok
+}
+
+// ResetRevokedAt resets all changes to the "revoked_at" field.
+func (m *AgoraConnectorGrantMutation) ResetRevokedAt() {
+	m.revoked_at = nil
+	delete(m.clearedFields, agoraconnectorgrant.FieldRevokedAt)
+}
+
+// ClearUser clears the "user" edge to the User entity.
+func (m *AgoraConnectorGrantMutation) ClearUser() {
+	m.cleareduser = true
+	m.clearedFields[agoraconnectorgrant.FieldUserID] = struct{}{}
+}
+
+// UserCleared reports if the "user" edge to the User entity was cleared.
+func (m *AgoraConnectorGrantMutation) UserCleared() bool {
+	return m.cleareduser
+}
+
+// UserIDs returns the "user" edge IDs in the mutation.
+// Note that IDs always returns len(IDs) <= 1 for unique edges, and you should use
+// UserID instead. It exists only for internal usage by the builders.
+func (m *AgoraConnectorGrantMutation) UserIDs() (ids []int) {
+	if id := m.user; id != nil {
+		ids = append(ids, *id)
+	}
+	return
+}
+
+// ResetUser resets all changes to the "user" edge.
+func (m *AgoraConnectorGrantMutation) ResetUser() {
+	m.user = nil
+	m.cleareduser = false
+}
+
+// Where appends a list predicates to the AgoraConnectorGrantMutation builder.
+func (m *AgoraConnectorGrantMutation) Where(ps ...predicate.AgoraConnectorGrant) {
+	m.predicates = append(m.predicates, ps...)
+}
+
+// WhereP appends storage-level predicates to the AgoraConnectorGrantMutation builder. Using this method,
+// users can use type-assertion to append predicates that do not depend on any generated package.
+func (m *AgoraConnectorGrantMutation) WhereP(ps ...func(*sql.Selector)) {
+	p := make([]predicate.AgoraConnectorGrant, len(ps))
+	for i := range ps {
+		p[i] = ps[i]
+	}
+	m.Where(p...)
+}
+
+// Op returns the operation name.
+func (m *AgoraConnectorGrantMutation) Op() Op {
+	return m.op
+}
+
+// SetOp allows setting the mutation operation.
+func (m *AgoraConnectorGrantMutation) SetOp(op Op) {
+	m.op = op
+}
+
+// Type returns the node type of this mutation (AgoraConnectorGrant).
+func (m *AgoraConnectorGrantMutation) Type() string {
+	return m.typ
+}
+
+// Fields returns all fields that were changed during this mutation. Note that in
+// order to get all numeric fields that were incremented/decremented, call
+// AddedFields().
+func (m *AgoraConnectorGrantMutation) Fields() []string {
+	fields := make([]string, 0, 6)
+	if m.user != nil {
+		fields = append(fields, agoraconnectorgrant.FieldUserID)
+	}
+	if m.subject != nil {
+		fields = append(fields, agoraconnectorgrant.FieldSubject)
+	}
+	if m.employee_email != nil {
+		fields = append(fields, agoraconnectorgrant.FieldEmployeeEmail)
+	}
+	if m.token_digest != nil {
+		fields = append(fields, agoraconnectorgrant.FieldTokenDigest)
+	}
+	if m.expires_at != nil {
+		fields = append(fields, agoraconnectorgrant.FieldExpiresAt)
+	}
+	if m.revoked_at != nil {
+		fields = append(fields, agoraconnectorgrant.FieldRevokedAt)
+	}
+	return fields
+}
+
+// Field returns the value of a field with the given name. The second boolean
+// return value indicates that this field was not set, or was not defined in the
+// schema.
+func (m *AgoraConnectorGrantMutation) Field(name string) (ent.Value, bool) {
+	switch name {
+	case agoraconnectorgrant.FieldUserID:
+		return m.UserID()
+	case agoraconnectorgrant.FieldSubject:
+		return m.Subject()
+	case agoraconnectorgrant.FieldEmployeeEmail:
+		return m.EmployeeEmail()
+	case agoraconnectorgrant.FieldTokenDigest:
+		return m.TokenDigest()
+	case agoraconnectorgrant.FieldExpiresAt:
+		return m.ExpiresAt()
+	case agoraconnectorgrant.FieldRevokedAt:
+		return m.RevokedAt()
+	}
+	return nil, false
+}
+
+// OldField returns the old value of the field from the database. An error is
+// returned if the mutation operation is not UpdateOne, or the query to the
+// database failed.
+func (m *AgoraConnectorGrantMutation) OldField(ctx context.Context, name string) (ent.Value, error) {
+	switch name {
+	case agoraconnectorgrant.FieldUserID:
+		return m.OldUserID(ctx)
+	case agoraconnectorgrant.FieldSubject:
+		return m.OldSubject(ctx)
+	case agoraconnectorgrant.FieldEmployeeEmail:
+		return m.OldEmployeeEmail(ctx)
+	case agoraconnectorgrant.FieldTokenDigest:
+		return m.OldTokenDigest(ctx)
+	case agoraconnectorgrant.FieldExpiresAt:
+		return m.OldExpiresAt(ctx)
+	case agoraconnectorgrant.FieldRevokedAt:
+		return m.OldRevokedAt(ctx)
+	}
+	return nil, fmt.Errorf("unknown AgoraConnectorGrant field %s", name)
+}
+
+// SetField sets the value of a field with the given name. It returns an error if
+// the field is not defined in the schema, or if the type mismatched the field
+// type.
+func (m *AgoraConnectorGrantMutation) SetField(name string, value ent.Value) error {
+	switch name {
+	case agoraconnectorgrant.FieldUserID:
+		v, ok := value.(int)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetUserID(v)
+		return nil
+	case agoraconnectorgrant.FieldSubject:
+		v, ok := value.(string)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetSubject(v)
+		return nil
+	case agoraconnectorgrant.FieldEmployeeEmail:
+		v, ok := value.(string)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetEmployeeEmail(v)
+		return nil
+	case agoraconnectorgrant.FieldTokenDigest:
+		v, ok := value.(string)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetTokenDigest(v)
+		return nil
+	case agoraconnectorgrant.FieldExpiresAt:
+		v, ok := value.(time.Time)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetExpiresAt(v)
+		return nil
+	case agoraconnectorgrant.FieldRevokedAt:
+		v, ok := value.(time.Time)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetRevokedAt(v)
+		return nil
+	}
+	return fmt.Errorf("unknown AgoraConnectorGrant field %s", name)
+}
+
+// AddedFields returns all numeric fields that were incremented/decremented during
+// this mutation.
+func (m *AgoraConnectorGrantMutation) AddedFields() []string {
+	var fields []string
+	return fields
+}
+
+// AddedField returns the numeric value that was incremented/decremented on a field
+// with the given name. The second boolean return value indicates that this field
+// was not set, or was not defined in the schema.
+func (m *AgoraConnectorGrantMutation) AddedField(name string) (ent.Value, bool) {
+	switch name {
+	}
+	return nil, false
+}
+
+// AddField adds the value to the field with the given name. It returns an error if
+// the field is not defined in the schema, or if the type mismatched the field
+// type.
+func (m *AgoraConnectorGrantMutation) AddField(name string, value ent.Value) error {
+	switch name {
+	}
+	return fmt.Errorf("unknown AgoraConnectorGrant numeric field %s", name)
+}
+
+// ClearedFields returns all nullable fields that were cleared during this
+// mutation.
+func (m *AgoraConnectorGrantMutation) ClearedFields() []string {
+	var fields []string
+	if m.FieldCleared(agoraconnectorgrant.FieldTokenDigest) {
+		fields = append(fields, agoraconnectorgrant.FieldTokenDigest)
+	}
+	if m.FieldCleared(agoraconnectorgrant.FieldRevokedAt) {
+		fields = append(fields, agoraconnectorgrant.FieldRevokedAt)
+	}
+	return fields
+}
+
+// FieldCleared returns a boolean indicating if a field with the given name was
+// cleared in this mutation.
+func (m *AgoraConnectorGrantMutation) FieldCleared(name string) bool {
+	_, ok := m.clearedFields[name]
+	return ok
+}
+
+// ClearField clears the value of the field with the given name. It returns an
+// error if the field is not defined in the schema.
+func (m *AgoraConnectorGrantMutation) ClearField(name string) error {
+	switch name {
+	case agoraconnectorgrant.FieldTokenDigest:
+		m.ClearTokenDigest()
+		return nil
+	case agoraconnectorgrant.FieldRevokedAt:
+		m.ClearRevokedAt()
+		return nil
+	}
+	return fmt.Errorf("unknown AgoraConnectorGrant nullable field %s", name)
+}
+
+// ResetField resets all changes in the mutation for the field with the given name.
+// It returns an error if the field is not defined in the schema.
+func (m *AgoraConnectorGrantMutation) ResetField(name string) error {
+	switch name {
+	case agoraconnectorgrant.FieldUserID:
+		m.ResetUserID()
+		return nil
+	case agoraconnectorgrant.FieldSubject:
+		m.ResetSubject()
+		return nil
+	case agoraconnectorgrant.FieldEmployeeEmail:
+		m.ResetEmployeeEmail()
+		return nil
+	case agoraconnectorgrant.FieldTokenDigest:
+		m.ResetTokenDigest()
+		return nil
+	case agoraconnectorgrant.FieldExpiresAt:
+		m.ResetExpiresAt()
+		return nil
+	case agoraconnectorgrant.FieldRevokedAt:
+		m.ResetRevokedAt()
+		return nil
+	}
+	return fmt.Errorf("unknown AgoraConnectorGrant field %s", name)
+}
+
+// AddedEdges returns all edge names that were set/added in this mutation.
+func (m *AgoraConnectorGrantMutation) AddedEdges() []string {
+	edges := make([]string, 0, 1)
+	if m.user != nil {
+		edges = append(edges, agoraconnectorgrant.EdgeUser)
+	}
+	return edges
+}
+
+// AddedIDs returns all IDs (to other nodes) that were added for the given edge
+// name in this mutation.
+func (m *AgoraConnectorGrantMutation) AddedIDs(name string) []ent.Value {
+	switch name {
+	case agoraconnectorgrant.EdgeUser:
+		if id := m.user; id != nil {
+			return []ent.Value{*id}
+		}
+	}
+	return nil
+}
+
+// RemovedEdges returns all edge names that were removed in this mutation.
+func (m *AgoraConnectorGrantMutation) RemovedEdges() []string {
+	edges := make([]string, 0, 1)
+	return edges
+}
+
+// RemovedIDs returns all IDs (to other nodes) that were removed for the edge with
+// the given name in this mutation.
+func (m *AgoraConnectorGrantMutation) RemovedIDs(name string) []ent.Value {
+	return nil
+}
+
+// ClearedEdges returns all edge names that were cleared in this mutation.
+func (m *AgoraConnectorGrantMutation) ClearedEdges() []string {
+	edges := make([]string, 0, 1)
+	if m.cleareduser {
+		edges = append(edges, agoraconnectorgrant.EdgeUser)
+	}
+	return edges
+}
+
+// EdgeCleared returns a boolean which indicates if the edge with the given name
+// was cleared in this mutation.
+func (m *AgoraConnectorGrantMutation) EdgeCleared(name string) bool {
+	switch name {
+	case agoraconnectorgrant.EdgeUser:
+		return m.cleareduser
+	}
+	return false
+}
+
+// ClearEdge clears the value of the edge with the given name. It returns an error
+// if that edge is not defined in the schema.
+func (m *AgoraConnectorGrantMutation) ClearEdge(name string) error {
+	switch name {
+	case agoraconnectorgrant.EdgeUser:
+		m.ClearUser()
+		return nil
+	}
+	return fmt.Errorf("unknown AgoraConnectorGrant unique edge %s", name)
+}
+
+// ResetEdge resets all changes to the edge with the given name in this mutation.
+// It returns an error if the edge is not defined in the schema.
+func (m *AgoraConnectorGrantMutation) ResetEdge(name string) error {
+	switch name {
+	case agoraconnectorgrant.EdgeUser:
+		m.ResetUser()
+		return nil
+	}
+	return fmt.Errorf("unknown AgoraConnectorGrant edge %s", name)
 }
 
 // AttributionClaimGroupMutation represents an operation that mutates the AttributionClaimGroup nodes in the graph.

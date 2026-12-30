@@ -5,6 +5,7 @@ import { useClientSetupProgress } from '@/composables/useClientSetupProgress'
 import { createFeatureTranslator } from '@/utils/featureI18n'
 import { onboardingMessages } from '@/locales/onboarding'
 import AppLayout from '@/components/AppLayout.vue'
+import AgoraConnectorGrant from '@/components/user/AgoraConnectorGrant.vue'
 import { createGroupCredential, getUserProviderModels, getUserProviders, regenerateGroupCredential, testUserProvider } from '@/api/user'
 import {
   isGroupAvailable,
@@ -623,6 +624,7 @@ onBeforeUnmount(disposeOnboardingWorkflow)
               <div class="flex flex-col gap-1 sm:flex-row sm:justify-between sm:gap-4"><dt class="text-gray-500">{{ t('user.authSource') }}</dt><dd class="break-all font-medium text-gray-900">{{ authSourceLabel(auth.user?.auth_source, t) }}</dd></div>
             </dl>
           </section>
+          <AgoraConnectorGrant v-if="auth.user?.agora_connector_enabled" :key="auth.user.id" />
         </div>
 
         <div data-testid="user-onboarding-column" class="order-1 min-w-0 space-y-6">

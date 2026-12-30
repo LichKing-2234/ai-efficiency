@@ -208,6 +208,13 @@ service supplies the verified caller's account IDs for the optional Probe read.
 The public AE router and the existing owner-account mutation controls are
 independent of this listener.
 
+The optional Agora Connector integration uses a dedicated personal grant
+stored in PostgreSQL. The AE browser session manages the grant, and the
+Connector reads authenticate only on the three self-read routes under
+`/api/v1/connectors/agora/me`. The routes verify the active employee against
+current directory facts. The usage and quota routes project the existing
+personal usage service. See the [auth contract](./contracts/auth-and-oauth.md#agora-connector-personal-access).
+
 ## Work Items Read Model
 
 PostgreSQL owns the authoritative facts used by `/api/v1/work-items/counts`. The

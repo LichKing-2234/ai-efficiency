@@ -17,6 +17,7 @@ declare module 'vue' {
     AdminSubscriptionResults: typeof import('./components/admin/AdminSubscriptionResults.vue')['default']
     AdminSubscriptionReview: typeof import('./components/admin/AdminSubscriptionReview.vue')['default']
     AdvancedCredentialSettings: typeof import('./components/settings/AdvancedCredentialSettings.vue')['default']
+    AgoraConnectorGrant: typeof import('./components/user/AgoraConnectorGrant.vue')['default']
     AIServiceSettings: typeof import('./components/settings/AIServiceSettings.vue')['default']
     AppLayout: typeof import('./components/AppLayout.vue')['default']
     AppPageHeader: typeof import('./components/AppPageHeader.vue')['default']

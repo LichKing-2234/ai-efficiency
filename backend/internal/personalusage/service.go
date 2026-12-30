@@ -292,9 +292,12 @@ func (s *Service) GroupQuotas(ctx context.Context, request Request) (*GroupQuota
 			QuotaFreshness: QuotaFreshness{CacheStatus: "uncached", SourceStatus: "error"},
 		}, nil
 	}
+	window := firstNonEmpty(request.QuotaWindow, quotaWindow(request.Params))
 	if s.quotaCache != nil {
-		result, cacheErr := s.quotaCache.GetOrLoad(ctx, quotaDimensions(subject, request.Params), func(loadCtx context.Context) (relay.UserUsageGroupQuotaState, error) {
-			return s.loadQuotaAuthoritative(loadCtx, subject, request.Params)
+		dimensions := quotaDimensions(subject, request.Params)
+		dimensions.Window = request.QuotaWindow
+		result, cacheErr := s.quotaCache.GetOrLoad(ctx, dimensions, func(loadCtx context.Context) (relay.UserUsageGroupQuotaState, error) {
+			return s.loadQuotaAuthoritative(loadCtx, subject, request.Params, window)
 		})
 		if cacheErr != nil {
 			// Keep the panel up with an explicit unavailable state instead of
@@ -311,17 +314,22 @@ func (s *Service) GroupQuotas(ctx context.Context, request Request) (*GroupQuota
 			QuotaFreshness: QuotaFreshness{AsOf: &asOf, CacheStatus: result.CacheStatus, SourceStatus: "ok"},
 		}, nil
 	}
-	quota, freshness, err := s.loadQuota(ctx, subject, request.Params)
-	if err != nil {
-		return nil, err
+	quota, err := s.loadQuotaAuthoritative(ctx, subject, request.Params, window)
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
 	}
+	if err != nil {
+		return &GroupQuotaResponse{GroupQuotas: unavailableGroupQuotas(), QuotaFreshness: QuotaFreshness{CacheStatus: "uncached", SourceStatus: "error"}}, nil
+	}
+	asOf := time.Now().UTC()
+	freshness := QuotaFreshness{AsOf: &asOf, CacheStatus: "uncached", SourceStatus: "ok"}
 	return &GroupQuotaResponse{GroupQuotas: quota, QuotaFreshness: freshness}, nil
 }
 
 // loadQuotaAuthoritative performs the quota read the cache stores. Unlike
 // loadQuota it surfaces origin failures so the cache can serve a fresh-enough
 // stale generation instead of caching an "unavailable" placeholder.
-func (s *Service) loadQuotaAuthoritative(ctx context.Context, subject *resolvedSubject, params relay.UserUsageDashboardParams) (relay.UserUsageGroupQuotaState, error) {
+func (s *Service) loadQuotaAuthoritative(ctx context.Context, subject *resolvedSubject, params relay.UserUsageDashboardParams, window string) (relay.UserUsageGroupQuotaState, error) {
 	result, err := subject.origin.ReadUserUsageOrigin(ctx, relay.UserUsageOriginRequest{
 		Login:       subject.login,
 		Password:    subject.password,
@@ -338,7 +346,7 @@ func (s *Service) loadQuotaAuthoritative(ctx context.Context, subject *resolvedS
 	if result.QuotaErr != nil {
 		return relay.UserUsageGroupQuotaState{}, result.QuotaErr
 	}
-	return mergeGroupQuotas(result.APIKeys, result.Subscriptions, quotaWindow(params), result.GroupRangeUsage), nil
+	return mergeGroupQuotas(result.APIKeys, result.Subscriptions, window, result.GroupRangeUsage), nil
 }
 
 func (s *Service) GroupPoolUsage(ctx context.Context, request Request) (*GroupPoolUsageResponse, error) {
