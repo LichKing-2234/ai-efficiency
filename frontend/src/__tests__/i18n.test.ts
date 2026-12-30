@@ -253,10 +253,11 @@ describe('i18n locale loading', () => {
       ...Object.keys(poolUsageMessages['zh-CN']).map(key => 'poolUsage.' + key),
     ].sort()
 
-    expect(englishKeys).toHaveLength(2305)
-    expect(chineseKeys).toHaveLength(2305)
+    expect(englishKeys).toHaveLength(2306)
+    expect(chineseKeys).toHaveLength(2306)
     expect(englishKeys).toContain('onboarding.copyNext')
     expect(englishKeys).toContain('usageRead.retryMembers')
+    expect(englishKeys).toContain('usageRead.retryStatsBelow')
     expect(englishKeys).toContain('usageRead.historySnapshot')
     expect(englishKeys).toContain('usageRead.snapshotHint')
     expect(englishKeys).toContain('usageRead.refreshHistory')

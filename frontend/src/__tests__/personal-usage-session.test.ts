@@ -18,6 +18,7 @@ const writes: string[] = []
 const profile = '/auth/me'
 const quota = '/user/usage/group-quotas'
 const dashboard = '/user/usage/dashboard'
+const recent = '/user/usage/recent-stats'
 const options = '/user/quota-reset/options'
 const openAction = '[data-testid="open-quota-reset-request"]'
 const selector = '[data-testid="quota-reset-group-select"]'
@@ -26,6 +27,7 @@ const card = '[data-testid="usage-group-quotas"]'
 const pending = new Map<string, Promise<void>>()
 let countsFail = false
 let profileFails = false
+let compactFixture = false
 
 function hold(read: string) {
   let finish!: () => void
@@ -48,6 +50,7 @@ async function settle() {
 beforeEach(() => {
   calls.length = writes.length = 0
   profileFails = countsFail = false
+  compactFixture = false
   pending.clear()
   replaceBrowserSession({ accessToken: 'fixture-alice', refreshToken: null })
   client.defaults.adapter = async config => {
@@ -73,6 +76,14 @@ beforeEach(() => {
     }
     if (url === quota) data = { group_quotas: { status: 'ok', unit_label: 'USD', groups: [{ ...group, used_amount: alice ? 12 : 34, quota_amount: 100 }] } }
     if (url === dashboard) data = { configured: true, range: {}, trend: [], models: [], stats: {} }
+    if (compactFixture && url === dashboard) data = {
+      configured: true, range: {}, models: [], stats: null,
+      trend: [{ date: '2026-12-29', requests: alice ? 720 : 24, input_tokens: 100, output_tokens: 200,
+        cache_creation_tokens: 0, cache_read_tokens: 0, total_tokens: 300, cost: 0, actual_cost: 0 }],
+    }
+    if (compactFixture && url === recent) data = { available: true, stats: {
+      requests: 5, duration_samples: 5, average_duration_ms: alice ? 345 : 82, rpm: 1, tpm: 60,
+    } }
     if (url === options) data = { provider_id: 1, groups: [group] }
     return { config, status: 200, statusText: 'OK', headers: {}, data: { data } }
   }
@@ -83,6 +94,7 @@ afterEach(() => {
   while (cleanup.length) cleanup.pop()!()
   client.defaults.adapter = adapter
   clearBrowserSession()
+  vi.unstubAllGlobals()
   vi.restoreAllMocks()
 })
 
@@ -158,6 +170,34 @@ it('survives another tab signing out and back in, ignoring late old quota and da
   expect(wrapper.get(card).text()).toContain('Group Beta')
   expect(wrapper.text()).not.toContain('Group Alpha')
   expect(calls.some(read => read.startsWith('unknown '))).toBe(false)
+})
+
+it('withdraws both compact readings on session replacement and ignores the previous recent response', async () => {
+  compactFixture = true
+  vi.stubGlobal('matchMedia', () => ({ matches: false, addEventListener() {}, removeEventListener() {} }))
+  const top = '[data-testid="compact-usage-summary"]'
+  const { wrapper } = await open()
+  expect(wrapper.get(top).text()).toContain('720')
+  expect(wrapper.get(top).text()).toContain('345ms')
+  const oldRecent = hold('alice ' + recent)
+  await wrapper.get('[data-testid="personal-stats-status"] button').trigger('click')
+  await settle()
+  expect(calls.filter(call => call === 'alice ' + recent)).toHaveLength(2)
+  const nextProfile = hold('bob ' + profile)
+  switchTab('bob')
+  await settle()
+  expect(wrapper.find(top).exists()).toBe(false)
+  nextProfile()
+  await settle()
+  expect(wrapper.get(top).text()).toContain('24')
+  expect(wrapper.get(top).text()).toContain('82ms')
+  oldRecent()
+  await settle()
+  expect(wrapper.get(top).text()).not.toContain('720')
+  expect(wrapper.get(top).text()).not.toContain('345ms')
+  expect(wrapper.get(top).text()).toContain('82ms')
+  expect(calls.filter(call => call === 'bob ' + recent)).toHaveLength(1)
+  expect(writes).toEqual([])
 })
 
 it('rejects an old quota reply before storage notification and rechecks only once', async () => {

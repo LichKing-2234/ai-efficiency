@@ -3,12 +3,14 @@ import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import { createRouter, createMemoryHistory } from 'vue-router'
 import { ElMessage } from 'element-plus'
+import { AxiosHeaders, type AxiosResponse } from 'axios'
 import { useAuthStore } from '@/stores/auth'
 import DashboardView from '@/views/DashboardView.vue'
 import { setLocale } from '@/i18n'
 import { getUserUsageDashboard, getUserUsageGroupPoolUsage, getUserUsageGroupQuotas, getUserUsageStats } from '@/api/userUsage'
 import { getTeamUsageScope } from '@/api/teamUsage'
 import { withTeleportedContent } from './helpers/teleport'
+import type { ApiResponse } from '@/types'
 
 vi.mock('@/api/user', () => ({
   getUserProviders: vi.fn(),
@@ -201,6 +203,352 @@ function createTestRouter() {
 }
 
 enableAutoUnmount(afterEach)
+
+describe('compact personal usage summary', () => {
+  const summary = '[data-testid="compact-usage-summary"]'
+  const requests = '[data-testid="usage-range-requests"]'
+  const duration = '[data-testid="usage-stats-duration"]'
+  const requestsSlot = '[data-testid="compact-usage-requests-slot"]'
+  const recentSlot = '[data-testid="compact-usage-recent-slot"]'
+  const requestsState = '[data-testid="compact-usage-requests-state"]'
+  const recentState = '[data-testid="compact-usage-recent-state"]'
+  const statsStatus = '[data-testid="personal-stats-status"]'
+  const reset = '[data-testid="open-quota-reset-request"]'
+  const pool = '[data-testid="usage-group-quotas"]'
+  const dashboard = vi.mocked(getUserUsageDashboard)
+  const stats = vi.mocked(getUserUsageStats)
+  const quota = vi.mocked(getUserUsageGroupQuotas)
+  function response<T>(data: T): AxiosResponse<ApiResponse<T>> {
+    return { data: { code: 0, data }, status: 200, statusText: 'OK', headers: {}, config: { headers: new AxiosHeaders() } }
+  }
+  const rangeResponse = (requests: number) => response({
+    ...usageSnapshot, trend: [{ ...usageSnapshot.trend[0]!, requests }],
+  })
+  const recentResponse = (count = 5, average: number | null = 345) => response({
+    available: true, stats: { requests: count, average_duration_ms: average,
+      duration_samples: average === null ? 0 : count, rpm: count > 0 ? 1 : 0, tpm: count > 0 ? 100 : 0 },
+  })
+
+  function viewport(initial: number) {
+    type Listener = (event: { matches: boolean }) => void
+    let width = initial
+    const queries = new Map<Listener, number>()
+    vi.stubGlobal('matchMedia', (query: string) => {
+      const minimum = Number(query.match(/min-width: (\d+)px/)?.[1] ?? Infinity)
+      return {
+        get matches() { return width >= minimum },
+        addEventListener(_event: string, listener: Listener) { queries.set(listener, minimum) },
+        removeEventListener(_event: string, listener: Listener) { queries.delete(listener) },
+      }
+    })
+    return async (next: number) => {
+      width = next
+      for (const [listener, minimum] of queries) listener({ matches: next >= minimum })
+      await settle()
+    }
+  }
+
+  async function settle() {
+    await flushPromises()
+    await vi.dynamicImportSettled()
+    await flushPromises()
+  }
+
+  async function open(path = '/usage') {
+    const router = createTestRouter()
+    await router.push(path)
+    const wrapper = mount(DashboardView, { global: { plugins: [createPinia(), router] } })
+    await settle()
+    return wrapper
+  }
+
+  beforeEach(async () => {
+    viewport(390)
+    localStorage.setItem('ae.usage.window', '30d')
+    await setLocale('en-US')
+    vi.clearAllMocks()
+    dashboard.mockReset().mockResolvedValue(rangeResponse(720))
+    stats.mockReset().mockResolvedValue(recentResponse())
+    quota.mockReset().mockResolvedValue(response(quotaResponse(usageSnapshotWithQuotas.group_quotas).data.data))
+  })
+
+  afterEach(async () => {
+    vi.unstubAllGlobals()
+    localStorage.removeItem('ae.usage.window')
+    stats.mockReset().mockResolvedValue(response({ stats: null, available: false, error: 'unavailable' }))
+    await setLocale('en-US')
+  })
+
+  it.each(['range', 'recent'] as const)('keeps both slots and the quota action mounted when %s completes first', async first => {
+    const range = deferred<Awaited<ReturnType<typeof getUserUsageDashboard>>>()
+    const recent = deferred<Awaited<ReturnType<typeof getUserUsageStats>>>()
+    dashboard.mockReturnValueOnce(range.promise)
+    stats.mockReturnValueOnce(recent.promise)
+    const page = await open()
+    const top = page.get(summary)
+    const firstSlot = top.get(requestsSlot).element
+    const secondSlot = top.get(recentSlot).element
+    const resetAction = page.get(reset).element
+    expect(top.get(requestsState).text()).toContain('Updating')
+    expect(top.get(recentState).text()).toContain('Updating')
+    expect(top.find('section').exists()).toBe(false)
+    if (first === 'range') range.resolve(rangeResponse(720))
+    else recent.resolve(recentResponse())
+    await settle()
+    expect(top.get(requestsSlot).element).toBe(firstSlot)
+    expect(top.get(recentSlot).element).toBe(secondSlot)
+    expect(page.get(reset).element).toBe(resetAction)
+    expect(top.get(first === 'range' ? recentState : requestsState).text()).toContain('Updating')
+    expect(top.find(first === 'range' ? requestsState : recentState).exists()).toBe(false)
+    expect(top.find(requests).exists()).toBe(first === 'range')
+    expect(top.find(duration).exists()).toBe(first === 'recent')
+    range.resolve(rangeResponse(720))
+    recent.resolve(recentResponse())
+    await settle()
+    expect(top.get(requestsSlot).element).toBe(firstSlot)
+    expect(top.get(recentSlot).element).toBe(secondSlot)
+    expect(page.get(reset).element).toBe(resetAction)
+    expect(top.find(requestsState).exists()).toBe(false)
+    expect(top.find(recentState).exists()).toBe(false)
+    expect(top.get(requests).text()).toContain('720')
+    expect(top.get(duration).text()).toContain('Last 5 min')
+    expect(top.get(duration).text()).toContain('345ms')
+    expect(page.findAll(requests)).toHaveLength(1)
+    expect(page.findAll(duration)).toHaveLength(1)
+    expect(top.find('[role="status"], [aria-live]').exists()).toBe(false)
+    expect(top.find('button, input, a[href], [tabindex]').exists()).toBe(false)
+    expect(page.get('[data-test="range-custom-start"]').attributes('aria-label')).toBe('From')
+    expect(page.get('[data-test="range-custom-end"]').element.compareDocumentPosition(top.element)
+      & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    expect(top.element.compareDocumentPosition(page.get(pool).element) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    expect(page.get(reset).text()).toBeTruthy()
+    expect([dashboard.mock.calls.length, stats.mock.calls.length, quota.mock.calls.length]).toEqual([1, 1, 1])
+  })
+
+  it('reuses the same readouts across 767 and 768 pixels', async () => {
+    const resize = viewport(767)
+    const page = await open()
+    const top = page.get(summary)
+    const range = top.get(requests).element
+    const average = top.get(duration).element
+    await resize(768)
+    expect(top.find('section').exists()).toBe(false)
+    expect(page.get(requests).element).toBe(range)
+    expect(page.get(duration).element).toBe(average)
+    await resize(767)
+    expect(top.get(requests).element).toBe(range)
+    expect(top.get(duration).element).toBe(average)
+    expect([dashboard.mock.calls.length, stats.mock.calls.length]).toEqual([1, 1])
+  })
+
+  it('does not carry either the 30-day total or the late 7-day total into Today', async () => {
+    const seven = deferred<Awaited<ReturnType<typeof getUserUsageDashboard>>>()
+    const today = deferred<Awaited<ReturnType<typeof getUserUsageDashboard>>>()
+    const page = await open()
+    dashboard.mockReturnValueOnce(seven.promise).mockReturnValueOnce(today.promise)
+    await page.get('[data-test="range-7d"]').trigger('click')
+    await settle()
+    const top = page.get(summary)
+    expect(top.find(requests).exists()).toBe(false)
+    expect(top.get(requestsState).text()).toContain('7 Days Requests')
+    expect(top.get(requestsState).text()).toContain('Updating')
+    expect(top.get(requestsState).text()).not.toContain('720')
+    expect(top.get(duration).text()).toContain('345ms')
+    await page.get('[data-test="range-today"]').trigger('click')
+    today.resolve(rangeResponse(9))
+    await settle()
+    seven.resolve(rangeResponse(79))
+    await settle()
+    expect(top.get(requests).text()).toMatch(/Today Requests\s*9$/)
+    expect(top.get(duration).text()).toContain('Last 5 min')
+    expect(dashboard).toHaveBeenCalledTimes(3)
+    expect(stats).toHaveBeenCalledTimes(1)
+  })
+
+  it('shows the completed 7-day total under its selected range in Chinese', async () => {
+    await setLocale('zh-CN')
+    try {
+      const page = await open()
+      dashboard.mockResolvedValueOnce(rangeResponse(70))
+      await page.get('[data-test="range-7d"]').trigger('click')
+      await settle()
+      const top = page.get(summary)
+      expect(top.get(requests).text()).toMatch(/7 天请求\s*70$/)
+      expect(top.get(duration).text()).toContain('近 5 分钟')
+      expect(top.get(duration).text()).toContain('345ms')
+      expect(stats).toHaveBeenCalledTimes(1)
+    } finally {
+      await setLocale('en-US')
+    }
+  })
+
+  it.each([[0, 'No requests'], [3, 'No timing data']] as const)(
+    'distinguishes an empty range and an empty recent timing sample (%s requests)', async (count, message) => {
+      dashboard.mockResolvedValueOnce(response({ ...usageSnapshot, trend: [] }))
+      stats.mockResolvedValueOnce(recentResponse(count, null))
+      const top = (await open()).get(summary)
+      expect(top.get(requests).get('p:nth-child(2)').text()).toBe('No requests')
+      expect(top.get(duration).text()).toContain(message)
+      expect(top.get(duration).text()).not.toContain('0ms')
+    },
+  )
+
+  it.each([
+    ['E1', 'zh-CN', true, '暂无请求', '暂无请求'],
+    ['E2', 'en-US', true, 'No requests', 'No requests'],
+    ['Z1', 'zh-CN', false, '0', '0ms'],
+    ['Z2', 'en-US', false, '0', '0ms'],
+  ] as const)('%s differentiates a successful empty trend from a returned zero', async (_case, locale, empty, total, timing) => {
+    await setLocale(locale)
+    const zero = { date: usageSnapshot.trend[0]!.date, requests: 0, input_tokens: 0, output_tokens: 0,
+      cache_creation_tokens: 0, cache_read_tokens: 0, total_tokens: 0, cost: 0, actual_cost: 0 }
+    dashboard.mockResolvedValueOnce(response({ ...usageSnapshot, stats: null, models: [], trend: empty ? [] : [zero] }))
+    stats.mockResolvedValueOnce(recentResponse(empty ? 0 : 20, empty ? null : 0))
+    const page = await open()
+    const top = page.get(summary)
+    expect(top.get(requests).get('p:nth-child(2)').text()).toBe(total)
+    expect(top.get(duration).get('p:nth-child(2)').text()).toBe(timing)
+    expect(page.findAll(requests)).toHaveLength(1)
+    expect(top.find(requestsState).exists()).toBe(false)
+    expect([dashboard.mock.calls.length, stats.mock.calls.length]).toEqual([1, 1])
+  })
+
+  it.each([
+    ['P1', 'zh-CN', 390, '在下方响应统计中重试', '暂不可用', '只重试统计'],
+    ['P2', 'en-US', 390, 'Retry under Response stats', 'Unavailable', 'Retry stats'],
+  ] as const)('%s keeps one recent failure announcement and recovers in the original slot', async (_case, locale, width, hint, unavailable, retryLabel) => {
+    await setLocale(locale)
+    viewport(width)
+    const retryResult = deferred<Awaited<ReturnType<typeof getUserUsageStats>>>()
+    stats.mockRejectedValueOnce({ response: { status: 503 } }).mockReturnValueOnce(retryResult.promise)
+    const page = await open()
+    const top = page.get(summary)
+    const slot = top.get(recentSlot).element
+    const status = page.get(statsStatus)
+    const retry = status.get('button')
+    expect(top.get(requests).text()).toContain('720')
+    expect(top.get(recentState).text()).toContain(hint)
+    expect(top.get(recentState).text()).not.toContain(unavailable)
+    expect(top.find('[aria-live], [role="status"]').exists()).toBe(false)
+    expect(status.get('[aria-live="polite"]').text()).toContain(unavailable)
+    expect(page.find(duration).exists()).toBe(false)
+    expect(retry.text()).toBe(retryLabel)
+    expect(stats).toHaveBeenCalledTimes(1)
+
+    await retry.trigger('click')
+    await settle()
+    expect(top.get(recentSlot).element).toBe(slot)
+    expect(top.find(duration).exists()).toBe(false)
+    expect(top.get(recentState).text()).not.toContain(hint)
+    expect(retry.attributes('disabled')).toBeDefined()
+    retryResult.resolve(recentResponse())
+    await settle()
+    expect(top.get(recentSlot).element).toBe(slot)
+    expect(top.get(duration).text()).toContain('345ms')
+    expect(top.find(recentState).exists()).toBe(false)
+    expect(status.get('button').element).toBe(retry.element)
+    expect(status.get('[aria-live="polite"]').text()).not.toContain(unavailable)
+    expect([dashboard.mock.calls.length, stats.mock.calls.length]).toEqual([1, 2])
+  })
+
+  it('preserves a specific incomplete-window explanation alongside the retry', async () => {
+    stats.mockResolvedValueOnce(response({ available: false, error: 'incomplete', stats: null }))
+    const page = await open()
+    expect(page.get(recentState).text()).toContain('Retry under Response stats')
+    expect(page.get(duration).text()).toContain('Incomplete 5-minute window')
+    expect(page.get(statsStatus).get('button').text()).toBe('Retry stats')
+  })
+
+  it('preserves the desktop empty total and its original stats error card', async () => {
+    viewport(768)
+    dashboard.mockResolvedValueOnce(response({ ...usageSnapshot, trend: [] }))
+    stats.mockRejectedValueOnce({ response: { status: 503 } })
+    const page = await open()
+    const top = page.get(summary)
+    expect(top.find('section').exists()).toBe(false)
+    expect(top.find(recentState).exists()).toBe(false)
+    expect(page.get(requests).get('p:nth-child(2)').text()).toBe('0')
+    expect(page.get(duration).text()).toContain('Stats are unavailable')
+  })
+
+  it('leaves failed and pending reads in their original status and promotes their successful retries', async () => {
+    dashboard.mockResolvedValueOnce(response({ ...usageSnapshot, trend: [], section_errors: { trend: 'unavailable' } }))
+    stats.mockRejectedValueOnce(new Error('Synthetic timeout'))
+    const page = await open()
+    const top = page.get(summary)
+    expect(top.find('section').exists()).toBe(false)
+    expect(top.get(requestsState).text()).toContain('Unavailable')
+    expect(top.get(recentState).text()).toContain('Retry under Response stats')
+    expect(top.text()).not.toContain('Updating')
+    expect(page.find(duration).exists()).toBe(false)
+    expect(page.get(statsStatus).get('[aria-live="polite"]').text()).toContain('Unavailable')
+    expect(page.find(pool).exists()).toBe(true)
+    const retry = deferred<Awaited<ReturnType<typeof getUserUsageDashboard>>>()
+    dashboard.mockReturnValueOnce(retry.promise)
+    await page.get('[data-testid="personal-trend-status"] button').trigger('click')
+    await settle()
+    expect(top.find(requests).exists()).toBe(false)
+    expect(top.get(requestsState).text()).toContain('Updating')
+    retry.resolve(rangeResponse(720))
+    await settle()
+    expect(top.get(requests).text()).toContain('720')
+    expect(top.find(duration).exists()).toBe(false)
+    await page.get('[data-testid="personal-stats-status"] button').trigger('click')
+    await settle()
+    expect(top.get(duration).text()).toContain('345ms')
+  })
+
+  it('does not present retained failed or stale data as a compact current reading', async () => {
+    const page = await open()
+    const top = page.get(summary)
+    dashboard.mockResolvedValueOnce(response({ ...usageSnapshot,
+      usage_freshness: { ...usageSnapshot.usage_freshness, cache_status: 'stale' } }))
+    stats.mockRejectedValueOnce(new Error('Synthetic timeout'))
+    await page.get('[data-testid="personal-trend-status"] button').trigger('click')
+    await page.get('[data-testid="personal-stats-status"] button').trigger('click')
+    await settle()
+    expect(top.find('section').exists()).toBe(false)
+    expect(top.get(requestsState).text()).toContain('Unavailable')
+    expect(top.get(recentState).text()).toContain('Retry under Response stats')
+    expect(top.text()).not.toContain('345ms')
+    expect(page.find('[data-testid="usage-stale-marker"]').exists()).toBe(true)
+    expect(page.get(duration).text()).toContain('345ms')
+    expect(page.get('[data-testid="personal-stats-status"]').text()).toContain('Update failed')
+  })
+
+  it('keeps all-time data in the original card and restores the recent reading when selected again', async () => {
+    const page = await open()
+    const top = page.get(summary)
+    const scope = () => page.get('[data-testid="personal-stats-scope"]')
+    stats.mockResolvedValueOnce(recentResponse(12, 876))
+    await scope().findAll('input[type="radio"]')[1]!.setValue()
+    await settle()
+    expect(top.get(requests).text()).toContain('720')
+    expect(top.find(duration).exists()).toBe(false)
+    expect(top.find(recentState).exists()).toBe(false)
+    expect(page.get(duration).text()).toContain('All time')
+    expect(page.get(duration).text()).toContain('876ms')
+    await scope().findAll('input[type="radio"]')[0]!.setValue()
+    await settle()
+    expect(top.get(duration).text()).toContain('345ms')
+    expect(stats).toHaveBeenCalledTimes(3)
+  })
+
+  it('retains the distinct member scope and never issues a personal recent read there', async () => {
+    const { getTeamUsageSubjectDashboard } = await import('@/api/teamUsage')
+    vi.mocked(getTeamUsageSubjectDashboard).mockResolvedValueOnce(response({
+      ...usageSnapshot,
+      subject: { user_id: 225, subject_type: 'member', display_name: 'Pat', email: 'pat@example.com', selectable: true },
+      subject_subscription_groups: [],
+    }))
+    const page = await open('/usage/members/225')
+    expect(page.find(summary).exists()).toBe(false)
+    expect(page.get(duration).text()).toContain('850ms')
+    expect(page.get(duration).text()).not.toContain('Last 5 min')
+    expect(page.find('[data-testid="open-quota-reset-request"]').exists()).toBe(false)
+    expect(stats).not.toHaveBeenCalled()
+  })
+})
 
 describe('DashboardView', () => {
   beforeEach(() => {
@@ -761,7 +1109,10 @@ describe('DashboardView', () => {
     if (section === 'trend') {
       expect(wrapper.text()).toContain('Selected range usage is unavailable')
       expect(wrapper.text()).not.toContain('No trend data available')
-      expect(wrapper.text()).not.toContain('30 Days Requests')
+      const requestsState = wrapper.get('[data-testid="compact-usage-requests-state"]')
+      expect(requestsState.get('p:first-child').text()).toBe('30 Days Requests')
+      expect(requestsState.get('p:last-child').text()).toBe('Unavailable')
+      expect(wrapper.find('[data-testid="usage-range-requests"]').exists()).toBe(false)
       expect(wrapper.text()).toContain('example-model')
     } else {
       expect(wrapper.text()).toContain('Model usage is temporarily unavailable')

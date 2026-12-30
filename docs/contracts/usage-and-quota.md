@@ -65,6 +65,22 @@ Usage, group quota, and OAuth pool are independent sections:
 - OAuth pool usage is optional and privacy-safe. Failure or missing snapshots
   hides/degrades only that pool section.
 
+Below the desktop breakpoint, the personal dashboard places the available
+current-range request count and the recent five-minute response summary
+immediately after the range controls. The two rows reserve space from the
+first render so either reply can complete without displacing the quota and
+pool controls below. The rows use the existing independent reads. Only an
+active read shows an updating label. Stale or failed results show no
+current value in the summary and keep their original section status.
+An empty successful trend displays “No requests” in the compact summary;
+returned trend points with a zero total display 0. When the recent retry
+row reports the failure, the compact summary points to that row. The
+retry and any specific error explanation stay in their existing locations.
+The all-time average remains with its controls.
+Quota and pool cards remain reachable below the range controls, including
+when either usage read is unavailable. Member dashboards keep their
+selected-window statistics and do not load the personal recent read.
+
 The combined dashboard remains a compatibility response; dedicated quota and
 pool endpoints own those sections for independent browser loading.
 

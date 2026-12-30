@@ -34,6 +34,25 @@
       </div>
     </div>
 
+    <div v-if="!props.memberRoute" data-testid="compact-usage-summary"
+      class="rounded-lg border border-slate-200 bg-white [overflow-wrap:anywhere] md:hidden">
+      <!-- Allow two lines in each row, plus the recent row's rate line. -->
+      <div ref="requestsSummary" data-testid="compact-usage-requests-slot" class="min-h-[3.5rem]">
+        <div v-if="!desktopLayout && !compactRequestsTarget" data-testid="compact-usage-requests-state"
+          class="grid grid-cols-2 items-baseline gap-x-3 px-3 py-2 text-sm leading-5">
+          <p class="font-medium text-slate-700">{{ t('usageDashboard.rangeRequests', { range: selectedRangeLabel }) }}</p>
+          <p class="text-right text-slate-600">{{ t(usageLoading && !accessDenied ? 'usageRead.progress' : 'usageRead.failed') }}</p>
+        </div>
+      </div>
+      <div ref="recentSummary" data-testid="compact-usage-recent-slot" class="min-h-[4.5rem]">
+        <div v-if="!desktopLayout && !compactRecentTarget && statsScope === 'recent'" data-testid="compact-usage-recent-state"
+          class="grid grid-cols-2 items-baseline gap-x-3 px-3 py-2 text-sm leading-5">
+          <p class="font-medium text-slate-700">{{ t('usageDashboard.avgResponse') }} · {{ t('usageDashboard.recentStats') }}</p>
+          <p class="text-right text-slate-600">{{ compactRecentStateLabel }}</p>
+        </div>
+      </div>
+    </div>
+
     <template v-if="!setupRequired && !accessDenied">
       <Suspense v-if="selectedMemberSubject && selectedSubjectSubscriptions.length > 0">
         <SelectedSubjectSubscriptionRows
@@ -129,7 +148,7 @@
         show-icon
         :title="t('usageDashboard.staleSnapshot')"
       />
-      <section v-if="!props.memberRoute && (currentSnapshot?.configured || showIndependentStats)" class="divide-y divide-slate-100 rounded-lg border border-gray-200 bg-white px-3 py-1 sm:px-4">
+      <section v-if="showPersonalReadStatus" class="divide-y divide-slate-100 rounded-lg border border-gray-200 bg-white px-3 py-1 sm:px-4">
         <p v-if="currentSnapshot?.configured" class="py-2 text-xs text-slate-500">
           {{ t('usageRead.window', { start: snapshotSelection.startDate, end: snapshotSelection.endDate }) }}
         </p>
@@ -166,6 +185,9 @@
         :stats-pending="statsPending"
         :previous-average="previousAverage?.average_duration_ms"
         :credits="creditsForCard"
+        :requests-target="compactRequestsTarget"
+        :recent-target="compactRecentTarget"
+        :hide-recent-error-card="recentFailureInStatus && statsError === 'unavailable' && !usageStats"
       />
       <div v-if="hasUsableUsage || showRangePlaceholders" class="grid min-w-0 grid-cols-1 gap-6 xl:grid-cols-[minmax(0,1.35fr)_minmax(0,1fr)]">
         <UsageTrendChart
@@ -193,6 +215,7 @@
 <script setup lang="ts">
 import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, ref } from 'vue'
 import { usePersonalPool } from '@/composables/usePersonalPool'
+import { useDesktopLayout } from '@/composables/useMediaQuery'
 import { usePageOwner } from '@/composables/usePageSession'
 import { useRoute } from 'vue-router'
 import { getUserKiroUsage, getUserUsageDashboard, getUserUsageStats, getUserUsageGroupQuotas } from '@/api/userUsage'
@@ -296,6 +319,29 @@ const currentGroupQuotas = computed(() => props.memberRoute ? currentSnapshot.va
 const setupRequired = computed(() => !props.homeMode && currentSnapshot.value?.configured === false)
 const accessDenied = computed(() => usageErrorKind.value === 'credential' || usageErrorKind.value === 'forbidden')
 const usageIsStale = computed(() => currentSnapshot.value?.usage_freshness?.cache_status === 'stale')
+const desktopLayout = useDesktopLayout()
+const requestsSummary = ref<HTMLElement | null>(null)
+const recentSummary = ref<HTMLElement | null>(null)
+const compactRequestsTarget = computed(() => {
+  if (desktopLayout.value || props.memberRoute || usageLoading.value || usageErrorKind.value || usageIsStale.value) return null
+  const current = currentSnapshot.value
+  return current?.configured && Array.isArray(current.trend) && !current.section_errors?.trend ? requestsSummary.value : null
+})
+const compactRecentTarget = computed(() => {
+  if (desktopLayout.value || props.memberRoute || accessDenied.value || setupRequired.value
+    || statsScope.value !== 'recent' || statsLoading.value || statsPending.value || statsError.value || statsStale.value) return null
+  return usageStats.value ? recentSummary.value : null
+})
+const showPersonalReadStatus = computed(() => !props.memberRoute && (currentSnapshot.value?.configured || showIndependentStats.value))
+// When the retry row already reports the recent failure, keep it as the
+// announcement source and leave the summary slot in place.
+const recentFailureInStatus = computed(() => !desktopLayout.value && showPersonalReadStatus.value
+  && !accessDenied.value && !setupRequired.value && statsScope.value === 'recent'
+  && !statsLoading.value && !statsPending.value && !!statsError.value)
+const compactRecentStateLabel = computed(() => {
+  if (recentFailureInStatus.value) return t('usageRead.retryStatsBelow')
+  return t(!accessDenied.value && (statsLoading.value || statsPending.value) ? 'usageRead.progress' : 'usageRead.failed')
+})
 const hasUsableUsage = computed(() => {
   const snapshot = currentSnapshot.value
   if (snapshot?.configured !== true) return false
