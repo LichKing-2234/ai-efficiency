@@ -28,7 +28,8 @@ const controller = new AbortController()
 const ownsSession = captureSessionOwner()
 const preview = shallowRef<RelayMappingRepairPreview | null>(null)
 const selected = ref<string[]>([])
-const checking = ref(false)
+const activeRepairCheck = shallowRef<AbortController | null>(null)
+const checking = computed(() => activeRepairCheck.value !== null)
 const reviewing = ref(false)
 const submitting = ref(false)
 const error = ref('')
@@ -73,22 +74,28 @@ const visible = computed(() => reviewing.value ? chosen.value : items.value)
 const canReview = computed(() => !props.unavailable && !props.draftPending && !checking.value
   && !submitting.value && !uncertainTargetID.value && chosen.value.length > 0)
 
-async function check() {
-  if (!ownsSession() || checking.value || submitting.value) return
-  checking.value = true
+async function check(replacePending = false) {
+  if (controller.signal.aborted || !ownsSession() || submitting.value || (checking.value && !replacePending)) return
+  const previous = activeRepairCheck.value
+  const request = new AbortController()
+  const mappingID = props.mapping.id
+  activeRepairCheck.value = request
+  previous?.abort()
+  const isCurrent = () => activeRepairCheck.value === request && !request.signal.aborted
+    && ownsSession() && props.mapping.id === mappingID
   preview.value = null
   selected.value = []
   reviewing.value = false
   error.value = ''
   try {
-    const data = (await previewRelayMappingRepair(props.mapping.id, controller.signal)).data.data
-    if (controller.signal.aborted || !ownsSession()) return
-    if (!data || data.mapping_id !== props.mapping.id || !data.relationship_fingerprint || !Array.isArray(data.items)) {
+    const data = (await previewRelayMappingRepair(mappingID, request.signal)).data.data
+    if (!isCurrent()) return
+    if (!data || data.mapping_id !== mappingID || !data.relationship_fingerprint || !Array.isArray(data.items)) {
       throw new Error('未能读取完整的修复清单，请重新检查。')
     }
     preview.value = data
   } catch (err) {
-    if (controller.signal.aborted || !ownsSession()) return
+    if (!isCurrent()) return
     const failure = err as { response?: { data?: { message?: string; details?: { error_code?: string } } }; message?: string }
     if (!props.draftPending && failure.response?.data?.details?.error_code === 'active_operation') {
       if (ownershipNotice.value) {
@@ -98,11 +105,10 @@ async function check() {
       }
       return
     }
-    if (controller.signal.aborted || !ownsSession()) return
     error.value = isNetworkInterruption(err) ? '连接中断，请在网络恢复后重新检查。'
       : failure.response?.data?.message || failure.message || '读取 Relay 失败，请重新检查。'
   } finally {
-    checking.value = false
+    if (activeRepairCheck.value === request) activeRepairCheck.value = null
   }
 }
 
@@ -174,7 +180,7 @@ async function saveOwnership() {
     ownershipOpen.value = false
     ownershipNotice.value = `归属已保存到 ${destination.path || destination.name}（#${destination.id}）。`
     emit('ownershipChanged', destination.id, saved)
-    await check()
+    await check(true)
   } catch (err) {
     if (controller.signal.aborted || !ownsSession()) return
     const { response } = err as { response?: { status: number } }
@@ -229,7 +235,10 @@ onMounted(() => {
   void check()
   if (props.departmentIssue) void checkDepartment('', false)
 })
-onBeforeUnmount(() => controller.abort())
+onBeforeUnmount(() => {
+  controller.abort()
+  activeRepairCheck.value?.abort()
+})
 </script>
 
 <template>
@@ -317,7 +326,7 @@ onBeforeUnmount(() => controller.abort())
         <el-button v-else type="primary" :disabled="!canSaveOwnership" @click="saveOwnership">确认保存归属</el-button>
       </template>
       <template v-else>
-        <el-button v-if="error" type="primary" @click="check">{{ ownershipNotice ? '重新检查订阅差异' : '重新检查' }}</el-button>
+        <el-button v-if="error" type="primary" @click="check()">{{ ownershipNotice ? '重新检查订阅差异' : '重新检查' }}</el-button>
         <el-button v-else-if="reviewing" type="primary" :disabled="!canReview" :loading="submitting" @click="$event.detail < 2 && confirm()">
           <span aria-live="polite">{{ submitting ? '正在修复，等待结果…' : '确认修复' }}</span>
         </el-button>

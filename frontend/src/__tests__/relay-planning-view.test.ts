@@ -3992,9 +3992,12 @@ describe('RelayPlanningView', () => {
 		}
 	})
 
-	it.each(['network', 'active_operation', 'aligned'])('keeps saved ownership visible with subscription readback %s', async (readback) => {
+	it.each(['network', 'active_operation', 'aligned', 'pending'])('supersedes a pending subscription check after saving ownership (%s)', async (readback) => {
 		window.history.replaceState({}, '', '/?view=tree')
 		const { mapping, preview } = repairFixture()
+		const originalCheck = deferredValue<{ data: { data: typeof preview } }>()
+		const savedCheck = deferredValue<{ data: { data: typeof preview } }>()
+		const alignedResponse = { data: { data: { ...preview, relationship_fingerprint: 'after-save', items: [] } } }
 		const obsolete = { ...mapping, department_id: 'dept-obsolete',
 			alignment_differences: ['department dept-obsolete (Old Department) is unavailable'] }
 		const { wrapper, relayPlanning } = await mountView([obsolete])
@@ -4007,9 +4010,11 @@ describe('RelayPlanningView', () => {
 					groups: [{ id: '40', name: 'Group Alpha', accounts: [], saved_accounts: [{ id: '9007199254740993', priority: 1 }], subscriptions: [] }] },
 				fingerprint: 'reviewed-department',
 			}))
-			relayPlanning.previewRelayMappingRepair.mockResolvedValueOnce({ data: { data: preview } })
+			relayPlanning.previewRelayMappingRepair.mockReturnValueOnce(originalCheck.promise)
 			await treeButton(wrapper, /^修复$/).trigger('click')
 			await flushPromises()
+			expect(wrapper.get('[data-testid="tree-issue-dialog"]').text()).toContain('正在核对 Relay 当前订阅')
+			expect(relayPlanning.previewRelayMappingRepair).toHaveBeenCalledTimes(1)
 			await treeButton(wrapper, /^更换所属部门$/).trigger('click')
 			await wrapper.get('[data-testid="tree-issue-dialog"] [data-testid="admin-department-picker-trigger"]').trigger('click')
 			await flushPromises()
@@ -4022,24 +4027,50 @@ describe('RelayPlanningView', () => {
 			expect(review).toContain('Relay 当前绑定账号（0）')
 			expect(relayPlanning.saveRelayDepartmentOwnership).not.toHaveBeenCalled()
 			const saved = { ...mapping, department_id: 'dept-alpha', alignment_differences: [],
-				alignment: readback === 'aligned' ? 'aligned' : 'drifted' }
+				alignment: readback === 'aligned' || readback === 'pending' ? 'aligned' : 'drifted' }
 			relayPlanning.saveRelayDepartmentOwnership.mockResolvedValueOnce({ data: { data: { mapping: saved } } })
 			relayPlanning.listRelayGroupMappings.mockResolvedValue({ data: { data: { items: [saved] } } })
 			if (readback === 'network') relayPlanning.previewRelayMappingRepair.mockRejectedValueOnce({ code: 'ERR_NETWORK' })
 			else if (readback === 'active_operation') relayPlanning.previewRelayMappingRepair.mockRejectedValueOnce({
 				response: { status: 409, data: { details: { error_code: 'active_operation' } } },
 			})
-			else relayPlanning.previewRelayMappingRepair.mockResolvedValueOnce({ data: { data: { ...preview, items: [] } } })
+			else if (readback === 'pending') relayPlanning.previewRelayMappingRepair.mockReturnValueOnce(savedCheck.promise)
+			else relayPlanning.previewRelayMappingRepair.mockResolvedValueOnce(alignedResponse)
 			await treeButton(wrapper, /^确认保存归属$/).trigger('click')
+			await flushPromises()
+			expect(relayPlanning.previewRelayMappingRepair).toHaveBeenCalledTimes(2)
+			expect(relayPlanning.previewRelayMappingRepair.mock.calls[0][1].aborted).toBe(true)
+			expect(relayPlanning.previewRelayMappingRepair.mock.calls[1][1].aborted).toBe(false)
+			if (readback === 'pending') {
+				expect(wrapper.get('[data-testid="tree-issue-dialog"]').text()).toContain('正在核对 Relay 当前订阅')
+				originalCheck.reject(Object.assign(new Error('pre-save operation'), {
+					response: { status: 409, data: { details: { error_code: 'active_operation' } } },
+				}))
+				await flushPromises()
+				const pending = wrapper.get('[data-testid="tree-issue-dialog"]').text()
+				expect(pending).toContain('归属已保存到 Engineering / SDK Framework')
+				expect(pending).toContain('正在核对 Relay 当前订阅')
+				expect(pending).not.toContain('此方案已有未完成的操作')
+				savedCheck.resolve(alignedResponse)
+			} else {
+				expect(wrapper.get('[data-testid="tree-issue-dialog"]').text()).not.toContain('正在核对 Relay 当前订阅')
+				originalCheck.resolve({ data: { data: preview } })
+			}
 			await flushPromises()
 			const dialog = wrapper.get('[data-testid="tree-issue-dialog"]').text()
 			expect(dialog).toContain('归属已保存到 Engineering / SDK Framework')
-			if (readback === 'aligned') {
+			expect(dialog).not.toContain('正在核对 Relay 当前订阅')
+			expect(wrapper.find('[data-testid="tree-issue-table"]').exists()).toBe(false)
+			if (readback === 'aligned' || readback === 'pending') {
 				expect(dialog).not.toContain('方案状态已变化')
 				expect(dialog).toContain('当前没有需要修复的订阅差异')
 			} else {
 				expect(dialog).toContain(readback === 'active_operation' ? '此方案已有未完成的操作' : '读取修复清单失败')
-				expect(treeButton(wrapper, /^重新检查订阅差异$/).exists()).toBe(true)
+				relayPlanning.previewRelayMappingRepair.mockResolvedValueOnce(alignedResponse)
+				await treeButton(wrapper, /^重新检查订阅差异$/).trigger('click')
+				await flushPromises()
+				expect(relayPlanning.previewRelayMappingRepair).toHaveBeenCalledTimes(3)
+				expect(wrapper.get('[data-testid="tree-issue-dialog"]').text()).toContain('当前没有需要修复的订阅差异')
 			}
 			expect(relayPlanning.saveRelayDepartmentOwnership).toHaveBeenCalledExactlyOnceWith(mapping.id, 'dept-alpha', 'reviewed-department')
 			expect(relayPlanning.executeRelayMappingRepair).not.toHaveBeenCalled()
