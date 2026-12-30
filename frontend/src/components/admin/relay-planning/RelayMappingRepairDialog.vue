@@ -74,13 +74,18 @@ const visible = computed(() => reviewing.value ? chosen.value : items.value)
 const canReview = computed(() => !props.unavailable && !props.draftPending && !checking.value
   && !submitting.value && !uncertainTargetID.value && chosen.value.length > 0)
 
-async function check(replacePending = false) {
-  if (controller.signal.aborted || !ownsSession() || submitting.value || (checking.value && !replacePending)) return
-  const previous = activeRepairCheck.value
+function cancelRepairCheck() {
+  const pending = activeRepairCheck.value
+  activeRepairCheck.value = null
+  pending?.abort()
+}
+
+async function check(afterOwnershipSave = false) {
+  if (controller.signal.aborted || !ownsSession() || submitting.value || checking.value
+    || (savingOwnership.value && !afterOwnershipSave)) return
   const request = new AbortController()
   const mappingID = props.mapping.id
   activeRepairCheck.value = request
-  previous?.abort()
   const isCurrent = () => activeRepairCheck.value === request && !request.signal.aborted
     && ownsSession() && props.mapping.id === mappingID
   preview.value = null
@@ -165,6 +170,11 @@ async function saveOwnership() {
   const review = ownership.value
   if (!ownsSession() || !canSaveOwnership.value || !review?.target || !review.fingerprint) return
   savingOwnership.value = true
+  cancelRepairCheck()
+  preview.value = null
+  selected.value = []
+  reviewing.value = false
+  error.value = ''
   ownershipError.value = ''
   const destination = review.target
   ownership.value = null
@@ -237,7 +247,7 @@ onMounted(() => {
 })
 onBeforeUnmount(() => {
   controller.abort()
-  activeRepairCheck.value?.abort()
+  cancelRepairCheck()
 })
 </script>
 
@@ -326,7 +336,8 @@ onBeforeUnmount(() => {
         <el-button v-else type="primary" :disabled="!canSaveOwnership" @click="saveOwnership">确认保存归属</el-button>
       </template>
       <template v-else>
-        <el-button v-if="error" type="primary" @click="check()">{{ ownershipNotice ? '重新检查订阅差异' : '重新检查' }}</el-button>
+        <el-button v-if="error || (!preview && !checking)" type="primary" :disabled="savingOwnership || !!uncertainTargetID"
+          @click="check()">{{ error && !ownershipNotice ? '重新检查' : '重新检查订阅差异' }}</el-button>
         <el-button v-else-if="reviewing" type="primary" :disabled="!canReview" :loading="submitting" @click="$event.detail < 2 && confirm()">
           <span aria-live="polite">{{ submitting ? '正在修复，等待结果…' : '确认修复' }}</span>
         </el-button>

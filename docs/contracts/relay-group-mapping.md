@@ -1202,9 +1202,9 @@ transaction updates the same plan's department ID and name, retains its
 department history, and advances its baseline revision. It preserves its
 groups, assignments and account configuration and performs zero Relay writes.
 The group representative endpoints grant their existing group-scoped
-permissions. After saving, the dialog separately reports the outcome of
-rechecking subscriptions. The new read supersedes any subscription check
-started before the save. The dialog keeps the save receipt visible when another
+permissions. Sending the save confirmation invalidates any earlier subscription
+check. After saving, the dialog starts a fresh check and reports its outcome
+separately. The dialog keeps the save receipt visible when another
 operation temporarily blocks that check. A lost save response offers read-only
 reconciliation.
 
