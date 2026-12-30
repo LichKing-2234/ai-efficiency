@@ -109,6 +109,25 @@ func applyCountsCacheDefaults(options *CountsCacheOptions) {
 	}
 }
 
+// peek only uses a complete, still-current response. A miss, invalidation
+// or cache failure falls back to a PostgreSQL-only badge.
+func (c *CountsCache) peek(ctx context.Context, actorID int, role string) (*CountsResponse, bool) {
+	revision, err := c.currentRevision(ctx)
+	if err != nil {
+		return nil, false
+	}
+	counts, hit, err := c.read(ctx, countsCacheKey(c.options.Namespace, revision, actorID, role))
+	if err != nil || !hit {
+		return nil, false
+	}
+	current, err := c.currentRevision(ctx)
+	if err != nil || current != revision {
+		return nil, false
+	}
+	c.record("fresh")
+	return counts, true
+}
+
 func (c *CountsCache) GetOrLoad(ctx context.Context, actorID int, effectiveRole string, loader CountsLoader) (*CountsResponse, error) {
 	if c == nil || c.store == nil || c.revisions == nil {
 		return nil, fmt.Errorf("work item counts cache is not configured")
@@ -309,7 +328,7 @@ func (c *CountsCache) read(ctx context.Context, key string) (*CountsResponse, bo
 }
 
 func validCounts(counts *CountsResponse) bool {
-	return counts != nil &&
+	return counts != nil && !counts.AIAccessPending && !counts.AIAccessUnavailable &&
 		counts.QuotaResetApprovalCount >= 0 &&
 		counts.QuotaResetAdminCount >= 0 &&
 		counts.AIAccessSetupCount >= 0 &&

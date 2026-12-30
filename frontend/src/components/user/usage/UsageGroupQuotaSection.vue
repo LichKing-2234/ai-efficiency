@@ -7,10 +7,13 @@ import type { UserUsageGroupPoolUsageState, UserUsageGroupQuotaState } from '@/t
 
 const UsagePoolSnapshot = defineAsyncComponent(() => import('./UsagePoolSnapshot.vue'))
 
+const emit = defineEmits<{ 'open-pool-details': [] }>()
 const props = defineProps<{
   quotas?: UserUsageGroupQuotaState | null
   memberRoute?: boolean
   poolLoading?: boolean
+  poolStale?: boolean
+  poolDetails?: 'idle' | 'loading' | 'error'
   poolUsage?: UserUsageGroupPoolUsageState | null
   loading?: boolean
   rangeLabel?: string
@@ -184,6 +187,9 @@ onBeforeUnmount(() => {
             </span>
           </template>
         </p>
+        <p v-if="props.poolStale" data-testid="pool-snapshot-status" role="status" class="mt-1 text-xs text-amber-700">
+          {{ t(props.poolLoading ? 'usageDashboard.poolUpdating' : 'usageDashboard.poolPrevious') }}
+        </p>
         <p v-if="!hideQuotas && !props.memberRoute" class="mt-1 text-sm text-gray-500">{{ t('usageDashboard.groupQuotasHelp') }}</p>
       </div>
       <QuotaResetRequestAction v-if="!hideQuotas && props.showResetRequest" plain />
@@ -251,7 +257,11 @@ onBeforeUnmount(() => {
           <span class="ml-1">({{ resetCountdown(group.reset_at) }})</span>
         </div>
         <Suspense v-if="poolItem(group.group_id)">
-          <UsagePoolSnapshot :item="poolItem(group.group_id)!" />
+          <UsagePoolSnapshot
+            :item="poolItem(group.group_id)!"
+            :details="props.poolDetails"
+            @open="emit('open-pool-details')"
+          />
           <template #fallback>
             <div
               class="mt-3 rounded-md border border-dashed border-slate-200 bg-white px-3 py-2 text-xs text-slate-500"

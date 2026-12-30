@@ -82,9 +82,13 @@ export function getUserKiroUsage(params: UserUsageDashboardParams, signal?: Abor
   })
 }
 
-export function getUserUsageGroupPoolUsage(params: UserUsageDashboardParams, signal?: AbortSignal) {
+export function getUserUsageGroupPoolUsage(
+  params: UserUsageDashboardParams,
+  signal?: AbortSignal,
+  view?: 'snapshot' | 'live' | 'details',
+) {
   return client.get<ApiResponse<UserUsageGroupPoolUsageResponse>>('/user/usage/group-pool-usage', {
-    params,
+    params: view ? { ...params, view } : params,
     signal,
   })
 }

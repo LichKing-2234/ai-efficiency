@@ -79,6 +79,16 @@ The dashboard cache validates the range trend and models independently of
 the optional all-time stats. A missing or failed section cannot replace a
 complete generation.
 
+The personal pool panel requests `view=snapshot`. A usable aggregate returns
+immediately with `live_pending`. The panel labels an older snapshot and
+requests `view=live` in the background to refresh the aggregate if needed and
+read the caller's concurrency. A cold snapshot already includes this live
+read. Both responses mark `details_deferred`. Hover, keyboard focus or tap
+loads `view=details` once for the current panel. A failed detail request
+leaves utilization visible and can be retried by reopening. A pending live
+read finishes before a queued detail read. Session changes, denied reads
+and teardown invalidate pending responses.
+
 Recent stats (`/user/usage/recent-stats`) use a separate fresh-only
 `personal_recent_stats` cache for 30 seconds from completion, keyed by the
 same provider and binding dimensions as all-time stats. The cached `as_of`
@@ -164,6 +174,18 @@ Platform-owned writes advance the relevant persisted version or revision in the
 same transaction as the mutation. Best-effort cache eviction or notification
 after commit reduces convergence time; correctness comes from the persisted
 version and bounded cache/client lifetime when that notification is missed.
+
+### Work Items badge
+
+`GET /api/v1/work-items/counts?defer_ai_access=true` checks the existing
+complete actor, role and revision cache without waiting on a full calculation.
+A miss returns local queues and `ai_access_pending` when access needs a
+separate check. A single shared follow-up without the flag replaces all
+counts. The UI retains previously confirmed access while waiting and never
+shows an empty state on an incomplete result. `ai_access_unavailable` allows
+local approvals to remain actionable and offers a retry. Only complete
+counts are eligible for the 20-second browser freshness window. Session and
+invalidation checks apply at both responses.
 
 ### Reset request options
 
@@ -313,7 +335,7 @@ Page loading follows these rules:
   review its changes against that source or continue as new before saving.
   Viewing another source retains this draft only for the current visit.
 - Work Items shows cards or an empty state after the current session has a
-  confirmed profile and a successful count response. The sidebar count also
+  confirmed profile and a successful local or complete count response. The sidebar count also
   waits for the profile. A profile failure offers a profile retry and a count
   failure offers a count retry. Previously loaded cards in the current session
   remain visible after a failed count refresh. A session replacement clears

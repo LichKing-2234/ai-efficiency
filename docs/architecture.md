@@ -175,7 +175,11 @@ Prewarmer Deployment (1 optional Pod) -> Relay HTTP API
 ```
 
 Each Backend Pod attempts an eligible, authorization-first schema-v3 read.
-The worker can publish a separate complete Today result when history fails.
+The worker builds a missing 29-day segment from short, sequential calendar
+ranges. It checks the split boundaries and validates the full union before
+writing a single immutable segment. One timed-out range can be retried once
+within the same budget. The worker can publish a separate complete Today
+result when history fails.
 Only Today uses this key after a full manifest miss. On exact fallback the
 shared Team Overview origin reads stats and trend concurrently. Worker absence, an unpublished or invalid manifest, and Redis failure are
 normal cache misses; the exact Relay-backed fallback remains authoritative for
@@ -210,6 +214,12 @@ PostgreSQL owns the authoritative facts used by `/api/v1/work-items/counts`. The
 `backend/internal/workitems` module accelerates that calculation with a Redis
 read model; it does not move authorization, mutation decisions, or source facts
 into Redis.
+
+The sidebar and Work Items page request `defer_ai_access=true`. A complete
+cache hit satisfies the request immediately. On a miss, local counts can
+render before the Relay access check. The browser then requests the full
+answer once and replaces the local snapshot. A pending or unavailable
+access check never populates the shared cache or starts browser freshness.
 
 An available Access Group with an existing managed credential clears the
 personal setup item across providers. A credential on a paused group cannot
@@ -267,7 +277,7 @@ irrelevant to all of these commits.
 ### Browser Freshness And Mutation Refresh
 
 The Pinia Work Items store starts a 20-second freshness window only when a count
-response succeeds. Protected-route navigation and repeated desktop/mobile
+response confirms all sources. Protected-route navigation and repeated desktop/mobile
 sidebar mounts reuse that completed value. One active request is shared by
 normal callers, and concurrent forced callers share exactly one queued forced
 follow-up.
@@ -440,7 +450,11 @@ mapping.
   response. `include_group_quotas=false` returns usage plus `usage_freshness` and
   omits quota fields. `GET /api/v1/user/usage/group-quotas` returns only
   `group_quotas` and `quota_freshness`; `GET /api/v1/user/usage/group-pool-usage`
-  returns the privacy-safe OAuth pool projection and its freshness metadata.
+  supports a snapshot-first aggregate, a live update and on-demand details.
+  The browser displays cached utilization while the live read runs. On a cold
+  read, the caller's concurrency and aggregate load concurrently. Opening the
+  tooltip checks current group access before reading the managed directory
+  and live account load. The default combined response remains available.
 - Group quota rows map the selected dashboard range to the matching subscription
   window (`today`/hour -> daily, `7d` -> weekly, `30d` -> monthly). A reset row is
   rendered only when that subscription window has a valid reset timestamp. API
@@ -869,9 +883,8 @@ JSONL Token. Both require the same deterministic Git commit proof, are mutually
 exclusive per group, and store the contribution once in epoch-isolated
 long-lived pools. It has no long-lived local daemon. The v1
 bucket/revision/report, legacy Activity, AE OTLP surfaces, and their legacy
-database objects have been removed. Production runs `v0.1.0-preview.90` from
-commit `996c23ea` as Helm revision 90/chart `0.1.76`; both backend and
-prewarmer roles use the same runtime image digest.
+database objects have been removed. The Helm values pin the server and prewarmer independently to
+platform image digests.
 The older sessionless `tool_usage_events` lane remains available for older CLIs
 and non-Codex tools.
 

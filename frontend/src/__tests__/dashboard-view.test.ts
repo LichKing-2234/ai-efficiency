@@ -646,6 +646,85 @@ describe('DashboardView', () => {
     expect(wrapper.find('[data-testid="personal-stats-status"]').exists()).toBe(false)
   })
 
+  it('paints the pool snapshot before live reads and loads member details on demand only', async () => {
+    const live = deferred<any>()
+    const detail = deferred<any>()
+    const pool = (percentage: number, extra: object, freshness: object) => ({
+      data: { data: {
+        group_pool_usage: {
+          status: 'ok', groups: [{ group_id: '42', average_weekly_utilization: percentage, valid_oauth_accounts: 2, total_active_oauth_accounts: 2 }],
+          ...extra,
+        },
+        pool_usage_freshness: { cache_status: 'fresh', details_deferred: true, ...freshness },
+      } },
+    })
+    ;(getUserUsageGroupQuotas as any).mockResolvedValue(quotaResponse(usageSnapshotWithQuotas.group_quotas))
+    const getPool = vi.mocked(getUserUsageGroupPoolUsage)
+    getPool.mockResolvedValueOnce(pool(25, {}, { cache_status: 'stale', live_pending: true }) as any)
+      .mockReturnValueOnce(live.promise).mockReturnValueOnce(detail.promise)
+    const router = createTestRouter()
+    await router.push('/usage')
+    const wrapper = mount(DashboardView, { global: { plugins: [createPinia(), router] } })
+    await vi.dynamicImportSettled()
+    await flushPromises()
+    const badge = () => wrapper.get('[data-testid="usage-pool-42"]')
+    const concurrency = () => wrapper.get('[data-testid="usage-user-concurrency"]')
+    expect(badge().text()).toContain('25.0%')
+    expect(concurrency().text()).toContain('Loading')
+    expect(wrapper.find('[data-testid="pool-snapshot-status"]').exists()).toBe(true)
+    expect(getPool).toHaveBeenCalledTimes(2)
+    live.resolve(pool(30, { user_concurrency: { current_in_use: 3, max_capacity: 8 } }, {}))
+    await flushPromises()
+    expect(badge().text()).toContain('30.0%')
+    expect(concurrency().text()).toContain('3 / 8')
+    expect(wrapper.find('[data-testid="pool-snapshot-status"]').exists()).toBe(false)
+    expect(getPool).toHaveBeenCalledTimes(2)
+    await badge().trigger('focus')
+    await badge().trigger('click')
+    expect(getPool).toHaveBeenCalledTimes(3)
+    const updated = pool(30, {}, { details_deferred: false })
+    Object.assign(updated.data.data.group_pool_usage.groups[0], { members: ['alice@example.com'] })
+    detail.resolve(updated)
+    await flushPromises()
+    expect(wrapper.text()).toContain('alice@example.com')
+    expect(concurrency().text()).toContain('3 / 8')
+    expect(getPool.mock.calls.map(call => Array.from(call)[2])).toEqual(['snapshot', 'live', 'details'])
+  })
+
+  it('retains a failed refresh as previous and ignores delayed pool details after a denial', async () => {
+    const live = deferred<any>()
+    const detail = deferred<any>()
+    const item = { group_id: '42', average_weekly_utilization: 18, valid_oauth_accounts: 1, total_active_oauth_accounts: 2 }
+    ;(getUserUsageGroupQuotas as any).mockResolvedValue(quotaResponse(usageSnapshotWithQuotas.group_quotas))
+    ;(getUserUsageGroupPoolUsage as any).mockResolvedValueOnce({
+      data: { data: {
+        group_pool_usage: { status: 'ok', groups: [item] },
+        pool_usage_freshness: { cache_status: 'stale', details_deferred: true, live_pending: true },
+      } },
+    }).mockReturnValueOnce(live.promise).mockReturnValueOnce(detail.promise)
+    ;(getUserUsageStats as any).mockResolvedValueOnce({
+      data: { data: { stats: usageSnapshot.stats, available: true } },
+    }).mockRejectedValueOnce({ response: { status: 403 } })
+    const router = createTestRouter()
+    await router.push('/usage')
+    const wrapper = mount(DashboardView, { global: { plugins: [createPinia(), router] } })
+    await vi.dynamicImportSettled()
+    await flushPromises()
+    await wrapper.get('[data-testid="usage-pool-42"]').trigger('mouseenter')
+    expect(getUserUsageGroupPoolUsage).toHaveBeenCalledTimes(2)
+    live.reject({ response: { status: 503 } })
+    await flushPromises()
+    expect(wrapper.get('[data-testid="pool-snapshot-status"]').text()).toContain('previous')
+    expect(wrapper.get('[data-testid="usage-pool-42"]').text()).toContain('18.0%')
+    expect(getUserUsageGroupPoolUsage).toHaveBeenCalledTimes(3)
+    await wrapper.get('[data-testid="personal-stats-status"] button').trigger('click')
+    await flushPromises()
+    detail.resolve({ data: { data: { group_pool_usage: { status: 'ok', groups: [{ ...item, members: ['alice@example.org'] }] } } } })
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('alice@example.org')
+    expect(wrapper.find('[data-testid="usage-pool-42"]').exists()).toBe(false)
+  })
+
   it('shows range totals even while standalone stats are pending and reuses in-flight side reads', async () => {
     const stats = deferred<any>()
     const pool = deferred<any>()

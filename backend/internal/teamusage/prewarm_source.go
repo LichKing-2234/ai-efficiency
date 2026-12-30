@@ -241,31 +241,13 @@ func (s *PrewarmSource) FetchSegment(
 		Granularity: coverage.Granularity, Timezone: coverage.Timezone,
 	}
 	var result relay.ProviderWideTrendResult
-	if err := s.limiter.Do(ctx, func(callCtx context.Context) error {
-		var callErr error
-		result, callErr = provider.GetProviderUsageTrend(callCtx, params, PrewarmTrendUserLimit)
-		return callErr
-	}); err != nil {
-		if isPrewarmSourceRejection(err) {
-			return PrewarmTrendSegment{}, wrapPrewarmSourceFailure(prewarmSourceFailureValidation, fmt.Errorf("fetch provider-wide %s trend: %w", class, err))
-		}
-		return PrewarmTrendSegment{}, wrapPrewarmSourceFailure(prewarmSourceFailureRelay, fmt.Errorf("fetch provider-wide %s trend: %w", class, err))
+	if class == SegmentHistory29d {
+		result, err = s.fetchHistory(ctx, provider, params)
+	} else {
+		result, err = s.fetchTrend(ctx, provider, params)
 	}
-	if !result.Complete {
-		return PrewarmTrendSegment{}, wrapPrewarmSourceFailure(prewarmSourceFailureValidation, fmt.Errorf("provider-wide %s trend is incomplete", class))
-	}
-	if result.Coverage != params {
-		return PrewarmTrendSegment{}, wrapPrewarmSourceFailure(prewarmSourceFailureValidation, fmt.Errorf("provider-wide %s trend coverage does not match request", class))
-	}
-	if result.ResponseBytes < 0 || result.ResponseBytes >= PrewarmTrendResponseByteLimit ||
-		result.PointCount < 0 || result.PointCount >= PrewarmTrendPointLimit || len(result.Points) >= PrewarmTrendPointLimit ||
-		result.UniqueUserCount < 0 || result.UniqueUserCount >= PrewarmTrendUserLimit {
-		return PrewarmTrendSegment{}, wrapPrewarmSourceFailure(prewarmSourceFailureValidation, fmt.Errorf("provider-wide %s trend reached a strict limit", class))
-	}
-	points := make([]relay.ProviderWideTrendPoint, len(result.Points))
-	for index, point := range result.Points {
-		points[index] = point
-		points[index].TotalTokens = clonePrewarmInt64Pointer(point.TotalTokens)
+	if err != nil {
+		return PrewarmTrendSegment{}, fmt.Errorf("fetch provider-wide %s trend: %w", class, err)
 	}
 	segment = PrewarmTrendSegment{
 		SchemaVersion: prewarmCacheSchemaVersion, ProviderID: binding.ProviderID, ProviderVersion: binding.ProviderVersion,
@@ -274,7 +256,7 @@ func (s *PrewarmSource) FetchSegment(
 			StartDate: result.Coverage.StartDate, EndDate: result.Coverage.EndDate,
 			Granularity: result.Coverage.Granularity, Timezone: result.Coverage.Timezone,
 		},
-		Points: points, ResponseBytes: result.ResponseBytes, PointCount: result.PointCount,
+		Points: result.Points, ResponseBytes: result.ResponseBytes, PointCount: result.PointCount,
 		UniqueUserCount: result.UniqueUserCount, Complete: result.Complete,
 	}
 	if err := ValidateTrendSegment(segment); err != nil {

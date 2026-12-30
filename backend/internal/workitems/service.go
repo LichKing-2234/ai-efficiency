@@ -12,11 +12,13 @@ import (
 )
 
 type CountsResponse struct {
-	QuotaResetApprovalCount int `json:"quota_reset_approval_count"`
-	QuotaResetAdminCount    int `json:"quota_reset_admin_count"`
-	AIAccessSetupCount      int `json:"ai_access_setup_count"`
-	OffboardingCount        int `json:"offboarding_count"`
-	TotalCount              int `json:"total_count"`
+	AIAccessPending         bool `json:"ai_access_pending,omitempty"`
+	AIAccessUnavailable     bool `json:"ai_access_unavailable,omitempty"`
+	QuotaResetApprovalCount int  `json:"quota_reset_approval_count"`
+	QuotaResetAdminCount    int  `json:"quota_reset_admin_count"`
+	AIAccessSetupCount      int  `json:"ai_access_setup_count"`
+	OffboardingCount        int  `json:"offboarding_count"`
+	TotalCount              int  `json:"total_count"`
 }
 
 type providerLister interface {
@@ -55,53 +57,82 @@ func (s *Service) Counts(ctx context.Context, userID int, admin bool) (*CountsRe
 	}
 	if s.countsCache == nil {
 		result, err := s.loadCounts(ctx, userID, admin)
-		// Without a shared refresh, this deadline belongs to the caller.
+		// Without a shared refresh this deadline belongs to the caller.
 		if err == nil && ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
 		return result.Counts, err
 	}
-	role := "user"
-	if admin {
-		role = "admin"
-	}
-	return s.countsCache.GetOrLoad(ctx, userID, role, func(loadCtx context.Context) (CountsLoadResult, error) {
+	return s.countsCache.GetOrLoad(ctx, userID, countsRole(admin), func(loadCtx context.Context) (CountsLoadResult, error) {
 		return s.loadCounts(loadCtx, userID, admin)
 	})
 }
 
+func countsRole(admin bool) string {
+	if admin {
+		return "admin"
+	}
+	return "user"
+}
+
+// BadgeCounts never waits on a Relay read or joins a cold full-count flight.
+// Pending counts are request-local and cannot replace a complete cached answer.
+func (s *Service) BadgeCounts(ctx context.Context, userID int, admin bool) (*CountsResponse, error) {
+	if s == nil || s.client == nil || userID <= 0 {
+		return nil, fmt.Errorf("invalid work items badge request")
+	}
+	if s.providerLister == nil {
+		return s.Counts(ctx, userID, admin)
+	}
+	if s.countsCache != nil {
+		if counts, ok := s.countsCache.peek(ctx, userID, countsRole(admin)); ok {
+			return counts, nil
+		}
+	}
+	counts, err := s.localCounts(ctx, userID, admin)
+	if err != nil {
+		return nil, err
+	}
+	counts.AIAccessPending = true
+	return counts, nil
+}
+
 func (s *Service) loadCounts(ctx context.Context, userID int, admin bool) (CountsLoadResult, error) {
-	approvalCount, err := s.countAssignedQuotaApprovals(ctx, userID)
+	counts, err := s.localCounts(ctx, userID, admin)
 	if err != nil {
 		return CountsLoadResult{}, err
 	}
-	counts := &CountsResponse{
-		QuotaResetApprovalCount: approvalCount,
-		TotalCount:              approvalCount,
+	access, err := s.countAIAccessSetup(ctx, userID)
+	if err != nil || ctx.Err() != nil {
+		// Local queues stay actionable, but unknown access is not a fresh zero.
+		counts.AIAccessUnavailable = true
+		return CountsLoadResult{Counts: counts}, nil
 	}
+	counts.AIAccessSetupCount = access
+	counts.TotalCount += access
+	return CountsLoadResult{Counts: counts, Cacheable: true}, nil
+}
+
+func (s *Service) localCounts(ctx context.Context, userID int, admin bool) (*CountsResponse, error) {
+	approvalCount, err := s.countAssignedQuotaApprovals(ctx, userID)
+	if err != nil {
+		return nil, err
+	}
+	counts := &CountsResponse{QuotaResetApprovalCount: approvalCount, TotalCount: approvalCount}
 	if admin {
 		adminQuotaCount, err := s.countAdminQuotaApprovals(ctx)
 		if err != nil {
-			return CountsLoadResult{}, err
+			return nil, err
 		}
 		offboardingCount, err := s.countOffboardingCandidates(ctx)
 		if err != nil {
-			return CountsLoadResult{}, err
+			return nil, err
 		}
 		counts.QuotaResetAdminCount = adminQuotaCount
 		counts.OffboardingCount = offboardingCount
 		counts.TotalCount = adminQuotaCount + offboardingCount
 	}
-
-	// Resolve all local queues first. Relay may consume the entire refresh
-	// budget, in which case only the current waiters may use these counts.
-	setupCount, err := s.countAIAccessSetup(ctx, userID)
-	if err != nil || ctx.Err() != nil {
-		return CountsLoadResult{Counts: counts}, nil
-	}
-	counts.AIAccessSetupCount = setupCount
-	counts.TotalCount += setupCount
-	return CountsLoadResult{Counts: counts, Cacheable: true}, nil
+	return counts, nil
 }
 
 func (s *Service) countAIAccessSetup(ctx context.Context, userID int) (int, error) {

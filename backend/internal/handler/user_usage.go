@@ -155,9 +155,17 @@ func (h *UserUsageHandler) GroupPoolUsage(c *gin.Context) {
 		return
 	}
 
+	view := personalusage.PoolView(c.Query("view"))
+	switch view {
+	case "", personalusage.PoolSnapshot, personalusage.PoolLive, personalusage.PoolDetails:
+	default:
+		pkg.Error(c, http.StatusBadRequest, "invalid pool view")
+		return
+	}
 	response, err := h.service.GroupPoolUsage(c.Request.Context(), personalusage.Request{
-		UserID: userContext.UserID,
-		Params: params,
+		PoolView: view,
+		UserID:   userContext.UserID,
+		Params:   params,
 	})
 	if err != nil {
 		writeUserUsageError(c, "get usage group pool usage", err)

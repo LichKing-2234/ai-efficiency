@@ -45,7 +45,9 @@ func TestCountsColdRelayTimeoutPreservesLocalQueuesAndRetries(t *testing.T) {
 					t.Fatalf("counts = %+v, error = %v, want %+v", got, err, want)
 				}
 			}
-			read(tc.want)
+			degraded := tc.want
+			degraded.AIAccessUnavailable = true
+			read(degraded)
 			if store.setCalls != 0 || len(store.leases) != 0 {
 				t.Fatalf("degraded counts: writes=%d leases=%d", store.setCalls, len(store.leases))
 			}
