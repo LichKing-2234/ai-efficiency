@@ -1193,7 +1193,11 @@ The dialog uses the administrator Replan preview and confirmation endpoints
 with `department_ownership_only`. Confirmation requires the reviewed
 fingerprint and rechecks the administrator's persisted role, current directory
 snapshot and exact IDs, source and destination plans, ownership and live Relay
-facts. A changed review receives a stale-plan conflict. The short local
+facts. A changed review receives a stale-plan conflict. Ordinary planning,
+Rebind and ownership recovery use the same Provider row lock for local writes
+that can claim a department. Ownership-only Confirm observes earlier commits
+after taking the lock. Ordinary planning still permits separate plans by
+Platform and keeps its own same-Platform collision or merge rules. The short local
 transaction updates the same plan's department ID and name, retains its
 department history, and advances its baseline revision. It preserves its
 groups, assignments and account configuration and performs zero Relay writes.

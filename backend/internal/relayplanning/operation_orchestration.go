@@ -54,13 +54,18 @@ func (s *Service) beginInitialDurableExecution(ctx context.Context, plan *Plan, 
 	if active := s.activeOperationForKey(ctx, req.OperationKey); active != nil {
 		return nil, nil, active
 	}
-	tx, err := s.client.Tx(ctx)
+	tx, err := s.beginMappingWrite(ctx, plan.ProviderID)
 	if err != nil {
 		return nil, nil, fmt.Errorf("begin relationship operation transaction: %w", err)
 	}
 	rollback := func(cause error) (*durableExecution, *Mapping, error) {
 		_ = tx.Rollback()
 		return nil, nil, cause
+	}
+	if err := (&Service{client: tx.Client()}).rejectExistingInitialMapping(ctx, PreviewRequest{
+		ProviderID: plan.ProviderID, DepartmentID: plan.DepartmentID, Platform: plan.Platform,
+	}); err != nil {
+		return rollback(err)
 	}
 	row, err := tx.RelayGroupMapping.Create().
 		SetProviderID(plan.ProviderID).
@@ -111,7 +116,7 @@ func (s *Service) beginReplanDurableExecution(ctx context.Context, mapping Mappi
 		ids = append(ids, id)
 	}
 	sort.Ints(ids)
-	tx, err := s.client.Tx(ctx)
+	tx, err := s.beginMappingWrite(ctx, mapping.ProviderID)
 	if err != nil {
 		return nil, fmt.Errorf("begin relationship operation transaction: %w", err)
 	}

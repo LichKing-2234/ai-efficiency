@@ -89,6 +89,7 @@ type ownershipFacts struct {
 	conflicts          []*ent.RelayGroupMapping
 	members            map[int]*directoryfacts.User
 	observedIdentities map[int64][2]string
+	snapshot           directoryfacts.Snapshot
 	fingerprint        string
 }
 
@@ -151,7 +152,8 @@ func ownershipRoster(row *ent.RelayGroupMapping, facts *directoryfacts.Facts, in
 	return plan
 }
 
-func (s *Service) readOwnershipFacts(ctx context.Context, client *ent.Client, mappingID, actorID int, targetID string, locking bool) (*ownershipFacts, error) {
+func (s *Service) readOwnershipFacts(ctx context.Context, client *ent.Client, mappingID, actorID int, targetID string, reviewedProviderID int) (*ownershipFacts, error) {
+	locking := reviewedProviderID > 0
 	actorQuery := client.User.Query().Where(user.IDEQ(actorID))
 	if locking {
 		actorQuery.Where(func(q *entsql.Selector) { q.ForUpdate() })
@@ -163,9 +165,14 @@ func (s *Service) readOwnershipFacts(ctx context.Context, client *ent.Client, ma
 	if err != nil {
 		return nil, err
 	}
+	if locking {
+		if err := lockPlanningProvider(ctx, client, reviewedProviderID); err != nil {
+			return nil, err
+		}
+	}
 	rowQuery := client.RelayGroupMapping.Query().Where(relaygroupmapping.IDEQ(mappingID))
 	if locking {
-		rowQuery.Where(func(q *entsql.Selector) { q.ForUpdate() })
+		rowQuery.Where(relaygroupmapping.ProviderIDEQ(reviewedProviderID), func(q *entsql.Selector) { q.ForUpdate() })
 	}
 	row, err := rowQuery.Only(ctx)
 	if err != nil {
@@ -180,6 +187,7 @@ func (s *Service) readOwnershipFacts(ctx context.Context, client *ent.Client, ma
 		return result, nil
 	}
 	snapshot := view.Snapshot()
+	result.snapshot = snapshot
 	if locking {
 		_, err := client.DirectorySource.Query().Where(
 			directorysource.IDEQ(snapshot.SourceID), directorysource.DeletedEQ(false),
@@ -314,7 +322,7 @@ func (s *Service) previewDepartmentOwnership(ctx context.Context, mappingID, act
 		return nil, err
 	}
 	defer tx.Rollback()
-	facts, err := s.readOwnershipFacts(ctx, tx.Client(), mappingID, actorID, targetID, false)
+	facts, err := s.readOwnershipFacts(ctx, tx.Client(), mappingID, actorID, targetID, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -454,12 +462,14 @@ func (s *Service) executeDepartmentOwnership(ctx context.Context, mappingID int,
 	if facts.review.Blocker != "" || facts.review.Fingerprint != req.ExpectedRelationshipFingerprint {
 		return nil, stale
 	}
-	tx, err := s.client.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelSerializable})
+	// Read the target after waiting for authorization and for preceding
+	// planning writers. A transaction-wide snapshot could hide their commits.
+	tx, err := s.client.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
 		return nil, err
 	}
 	defer tx.Rollback()
-	current, err := s.readOwnershipFacts(ctx, tx.Client(), mappingID, req.InitiatedByUserID, targetID, true)
+	current, err := s.readOwnershipFacts(ctx, tx.Client(), mappingID, req.InitiatedByUserID, targetID, facts.source.ProviderID)
 	if err != nil {
 		if ent.IsNotFound(err) || ownershipSerializationError(err) {
 			return nil, stale
@@ -467,6 +477,13 @@ func (s *Service) executeDepartmentOwnership(ctx context.Context, mappingID int,
 		return nil, err
 	}
 	if current.review.Blocker != "" || current.fingerprint != facts.fingerprint {
+		return nil, stale
+	}
+	directory, ok, err := directoryfacts.New(tx.Client()).Current(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if !ok || directory.Snapshot() != current.snapshot {
 		return nil, stale
 	}
 	row := current.source

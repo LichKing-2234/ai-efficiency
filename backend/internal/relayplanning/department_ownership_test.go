@@ -2,28 +2,39 @@ package relayplanning
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"reflect"
 	"testing"
+	"time"
 
 	"github.com/ai-efficiency/backend/ent"
 	"github.com/ai-efficiency/backend/ent/directorymember"
+	"github.com/ai-efficiency/backend/ent/relaygroupmapping"
 	"github.com/ai-efficiency/backend/ent/user"
 	"github.com/ai-efficiency/backend/internal/relay"
+	"github.com/ai-efficiency/backend/internal/testdb"
 )
 
 type ownershipTestProvider struct {
 	*repairProvider
 }
 
-func (p ownershipTestProvider) ListAccountsForPlatform(context.Context, string) ([]relay.Account, error) {
+func (p ownershipTestProvider) ListAccountsForPlatform(_ context.Context, platform string) ([]relay.Account, error) {
+	if platform == "anthropic" {
+		return []relay.Account{{ID: 81, Name: "Account Beta", Platform: platform, GroupRelationships: []relay.AccountGroupRelationship{{GroupID: 203}}}}, nil
+	}
 	return []relay.Account{{ID: 71, Name: "Account Alpha", Platform: "openai", GroupRelationships: []relay.AccountGroupRelationship{{GroupID: 101}}}}, nil
 }
 
 func ownershipFixture(t *testing.T) (*memberSourceFixture, *repairProvider, *ent.User, *ent.DirectoryDepartment) {
+	return seedOwnershipFixture(t, testdb.Open(t))
+}
+
+func seedOwnershipFixture(t *testing.T, client *ent.Client) (*memberSourceFixture, *repairProvider, *ent.User, *ent.DirectoryDepartment) {
 	t.Helper()
 	ctx := context.Background()
-	f, p := newRepairFixture(t)
+	f, p := seedRepairFixture(seedMemberSourceFixture(t, client))
 	target := f.client.DirectoryDepartment.Query().OnlyX(ctx)
 	parent := f.client.DirectoryDepartment.Create().SetSourceID(target.SourceID).SetLastSeenRunID(target.LastSeenRunID).
 		SetExternalID("dept-parent").SetName("Parent").SaveX(ctx)
@@ -34,6 +45,134 @@ func ownershipFixture(t *testing.T) (*memberSourceFixture, *repairProvider, *ent
 		return ownershipTestProvider{p}, nil
 	}), nil)
 	return f, p, admin, target
+}
+
+func TestDepartmentOwnershipSeesOrdinaryPlanningWritesThatCommitWhileWaiting(t *testing.T) {
+	for _, writer := range []string{"new plan reservation", "replan", "maintenance rebind"} {
+		t.Run(writer, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			client, dsn := testdb.OpenWithDSN(t)
+			f, p, admin, target := seedOwnershipFixture(t, client)
+			p.groups = append(p.groups,
+				relay.Group{ID: 201, Name: "Other Template", Platform: "anthropic", Status: "active"},
+				relay.Group{ID: 202, Name: "Other Source", Platform: "anthropic", Status: "active"},
+				relay.Group{ID: 203, Name: "Other Target", Platform: "anthropic", Status: "active"})
+			beforeSubs, beforeKeys := append([]relay.UserSubscription(nil), p.subscriptions...), append([]relay.APIKey(nil), p.keys...)
+			var ordinary *ent.RelayGroupMapping
+			if writer != "new plan reservation" {
+				ordinary = client.RelayGroupMapping.Create().SetProviderID(f.mapping.ProviderID).
+					SetPlatform("anthropic").SetDepartmentExternalID("dept-parent").SetDepartmentName("Parent").
+					SetTemplateGroupID(201).SetSourceGroupID(202).SetGroupIds([]int64{203}).SetWeeklyCostTarget(2500).SaveX(ctx)
+			}
+			review := reviewedOwnership(t, f, admin.ID, target.ExternalID)
+			probe, err := sql.Open("postgres", dsn)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer probe.Close()
+			guard, err := probe.BeginTx(ctx, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer guard.Rollback()
+			var blockerPID int
+			if err := guard.QueryRowContext(ctx, "SELECT pg_backend_pid() FROM users WHERE id = $1 FOR UPDATE", admin.ID).Scan(&blockerPID); err != nil {
+				t.Fatal(err)
+			}
+			confirmation := make(chan error, 1)
+			go func() {
+				_, err := executeOwnership(ctx, f, admin.ID, target.ExternalID, review.Fingerprint)
+				confirmation <- err
+			}()
+			tick := time.NewTicker(10 * time.Millisecond)
+			defer tick.Stop()
+			for {
+				var blocked bool
+				if err := probe.QueryRowContext(ctx, "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid)))", blockerPID).Scan(&blocked); err != nil {
+					t.Fatal(err)
+				}
+				if blocked {
+					break
+				}
+				select {
+				case err := <-confirmation:
+					t.Fatalf("ownership confirmation bypassed the row barrier: %v", err)
+				case <-tick.C:
+				case <-ctx.Done():
+					t.Fatal("ownership confirmation did not reach the row barrier")
+				}
+			}
+			switch writer {
+			case "new plan reservation":
+				_, created, err := f.service.beginInitialDurableExecution(ctx, &Plan{
+					ProviderID: f.mapping.ProviderID, Platform: "anthropic", DepartmentID: target.ExternalID, DepartmentName: target.Name,
+					TemplateGroupID: 201, SourceGroupID: 202, RelationshipFingerprint: "test-initial-preview",
+				}, ExecuteRequest{OperationKey: "test-ordinary-create", InitiatedByUserID: admin.ID})
+				if err != nil || created == nil {
+					t.Fatalf("ordinary initial planning admission: %+v, %v", created, err)
+				}
+			case "replan":
+				request := PreviewRequest{DepartmentID: target.ExternalID, Assignments: []Assignment{{Index: 0, TargetGroupID: 203}}}
+				plan, err := f.service.PreviewReplan(ctx, ordinary.ID, ReplanPreviewRequest{
+					DepartmentID: request.DepartmentID, Assignments: request.Assignments,
+				})
+				if err != nil {
+					t.Fatalf("ordinary Replan preview: %v", err)
+				}
+				result, err := f.service.ExecuteReplan(ctx, ordinary.ID, ExecuteRequest{PreviewRequest: request,
+					OperationKey: "test-ordinary-replan", InitiatedByUserID: admin.ID,
+					ExpectedRelationshipFingerprint: plan.RelationshipFingerprint, ExpectedEffectsFingerprint: plan.EffectsFingerprint})
+				if err != nil || result.Mapping == nil || result.Mapping.DepartmentID != target.ExternalID {
+					t.Fatalf("ordinary Replan confirm: %+v, %v", result, err)
+				}
+			case "maintenance rebind":
+				if _, err := f.service.Rebind(ctx, ordinary.ID, target.ExternalID, 0, 0, []int64{203}, "active"); err != nil {
+					t.Fatalf("ordinary Rebind: %v", err)
+				}
+			}
+			if err := guard.Rollback(); err != nil {
+				t.Fatal(err)
+			}
+			var stale *StalePlanError
+			if err := <-confirmation; !errors.As(err, &stale) {
+				t.Fatalf("expected ownership confirmation to reject the now-occupied target: %v", err)
+			}
+			occupant := client.RelayGroupMapping.Query().Where(relaygroupmapping.ProviderIDEQ(f.mapping.ProviderID),
+				relaygroupmapping.DepartmentExternalIDEQ(target.ExternalID)).OnlyX(ctx)
+			source := client.RelayGroupMapping.GetX(ctx, f.mapping.ID)
+			if occupant.Platform != "anthropic" || source.DepartmentExternalID != f.mapping.DepartmentExternalID || source.BaselineRevision != f.mapping.BaselineRevision {
+				t.Fatalf("unexpected target %+v or source %+v", occupant, source)
+			}
+			if p.assignmentCalls != 0 || len(p.removed) != 0 || len(p.bound) != 0 ||
+				!reflect.DeepEqual(p.subscriptions, beforeSubs) || !reflect.DeepEqual(p.keys, beforeKeys) {
+				t.Fatal("planning contention changed Relay relationships")
+			}
+		})
+	}
+}
+
+func TestOrdinaryPlanningKeepsPerPlatformRulesAfterOwnershipSave(t *testing.T) {
+	ctx := context.Background()
+	f, _, admin, target := ownershipFixture(t)
+	review := reviewedOwnership(t, f, admin.ID, target.ExternalID)
+	if _, err := executeOwnership(ctx, f, admin.ID, target.ExternalID, review.Fingerprint); err != nil {
+		t.Fatal(err)
+	}
+	ordinary := func(platform string) error {
+		_, _, err := f.service.beginInitialDurableExecution(ctx, &Plan{
+			ProviderID: f.mapping.ProviderID, Platform: platform, DepartmentID: target.ExternalID,
+			DepartmentName: target.Name, RelationshipFingerprint: "test-ordinary-preview",
+		}, ExecuteRequest{OperationKey: "test-ordinary-" + platform, InitiatedByUserID: admin.ID})
+		return err
+	}
+	var existing *ExistingMappingError
+	if err := ordinary("openai"); !errors.As(err, &existing) || existing.MappingID != f.mapping.ID {
+		t.Fatalf("expected existing OpenAI mapping: %v", err)
+	}
+	if err := ordinary("anthropic"); err != nil {
+		t.Fatalf("ordinary planning must still permit a separate Anthropic mapping: %v", err)
+	}
 }
 
 func reviewedOwnership(t *testing.T, f *memberSourceFixture, adminID int, targetID string) *DepartmentOwnershipReview {

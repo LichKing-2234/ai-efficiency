@@ -1927,7 +1927,7 @@ func (s *Service) Execute(ctx context.Context, req ExecuteRequest) (*ExecutionRe
 	}
 	var mapping *Mapping
 	if applied {
-		tx, txErr := s.client.Tx(ctx)
+		tx, txErr := s.beginMappingWrite(ctx, plan.ProviderID)
 		if txErr != nil {
 			err = txErr
 		} else {
@@ -3772,38 +3772,41 @@ func canonicalRelationshipTime(value *time.Time) string {
 }
 
 // Maintenance changes local state without a Relationship Operation. Check
-// current membership independently of the list cache and condition the write
-// on the same row and absence of an operation owner.
-func (s *Service) maintenanceUpdate(ctx context.Context, row *ent.RelayGroupMapping, provider relay.Provider, targets []int64) (*ent.RelayGroupMappingUpdateOne, error) {
+// current membership independently of the list cache.
+func (s *Service) validateMaintenance(ctx context.Context, row *ent.RelayGroupMapping, provider relay.Provider, targets []int64) error {
 	facts, err := s.loadMappingRelationshipFacts(ctx, row.ProviderID, provider, true)
 	if err != nil {
-		return nil, fmt.Errorf("verify mapping subscriptions: %w", err)
+		return fmt.Errorf("verify mapping subscriptions: %w", err)
 	}
 	if facts == nil {
-		return nil, fmt.Errorf("mapping subscriptions are unavailable")
+		return fmt.Errorf("mapping subscriptions are unavailable")
 	}
 	mapping := mappingFromEnt(row)
 	// Check both the old scope and the proposed one. An incomplete legacy
 	// group list can be restored when Relay still matches the saved assignments.
 	if len(facts.unknownSubscriptions) > 0 && slices.ContainsFunc(targets, func(id int64) bool { return !slices.Contains(row.GroupIds, id) }) {
-		return nil, fmt.Errorf("订阅列表不完整，无法核实新增分组的成员。请刷新后重试。")
+		return fmt.Errorf("订阅列表不完整，无法核实新增分组的成员。请刷新后重试。")
 	}
 	mapping.GroupIDs = append(slices.Clone(row.GroupIds), targets...)
 	mapping.checkMemberRelationships(facts, nil)
 	if len(mapping.AlignmentIssues) > 0 || len(mapping.UnknownSubscriptionMemberIDs) > 0 {
-		return nil, fmt.Errorf("成员订阅有差异或尚未核实，请刷新后核对再提交。")
+		return fmt.Errorf("成员订阅有差异或尚未核实，请刷新后核对再提交。")
 	}
 	shared, err := s.hasSharedAssignments(ctx, row)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	if shared {
-		return nil, fmt.Errorf("此方案有多方案成员，无法修改归属或接管账号。")
+		return fmt.Errorf("此方案有多方案成员，无法修改归属或接管账号。")
 	}
-	return row.Update().Where(
+	return nil
+}
+
+func maintenanceMappingUpdate(client *ent.Client, row *ent.RelayGroupMapping) *ent.RelayGroupMappingUpdateOne {
+	return client.RelayGroupMapping.UpdateOneID(row.ID).Where(
 		relaygroupmapping.UpdatedAtEQ(row.UpdatedAt),
 		relaygroupmapping.Not(relaygroupmapping.HasRelationshipOperationMappingsWith(relationshipoperationmapping.ActiveEQ(true))),
-	), nil
+	)
 }
 
 func (s *Service) hasSharedAssignments(ctx context.Context, row *ent.RelayGroupMapping) (bool, error) {
@@ -3865,11 +3868,10 @@ func (s *Service) AdoptCurrentAccounts(ctx context.Context, id int) (*Mapping, e
 			desired[key] = append(desired[key], map[string]int64{"account_id": account.ID, "priority": int64(accountPriority)})
 		}
 	}
-	update, err := s.maintenanceUpdate(ctx, row, provider, nil)
-	if err != nil {
+	if err := s.validateMaintenance(ctx, row, provider, nil); err != nil {
 		return nil, err
 	}
-	row, err = update.SetAccountManagementInitialized(true).SetDesiredAccounts(desired).Save(ctx)
+	row, err = maintenanceMappingUpdate(s.client, row).SetAccountManagementInitialized(true).SetDesiredAccounts(desired).Save(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("adopt current account relationships: %w", err)
 	}
@@ -4075,15 +4077,19 @@ func (s *Service) Rebind(ctx context.Context, id int, departmentID string, templ
 			return nil, fmt.Errorf("分组 #%d 仍有成员，请保留该组，或先在方案中调整成员。", target)
 		}
 	}
-	update, err := s.maintenanceUpdate(ctx, row, provider, groupIDs)
+	if err := s.validateMaintenance(ctx, row, provider, groupIDs); err != nil {
+		return nil, err
+	}
+	tx, err := s.beginMappingWrite(ctx, row.ProviderID)
 	if err != nil {
 		return nil, err
 	}
-	departmentName, nameErr := s.departmentName(ctx, departmentID)
+	defer tx.Rollback()
+	departmentName, nameErr := (&Service{client: tx.Client()}).departmentName(ctx, departmentID)
 	if nameErr != nil {
 		return nil, fmt.Errorf("department %s is unavailable: %w", departmentID, nameErr)
 	}
-	row, err = update.
+	row, err = maintenanceMappingUpdate(tx.Client(), row).
 		SetDepartmentExternalID(departmentID).
 		SetDepartmentName(departmentName).
 		SetSourceDepartmentIds(mergeDepartmentIDs(append(append([]string(nil), row.SourceDepartmentIds...), row.DepartmentExternalID), departmentID)).
@@ -4099,6 +4105,9 @@ func (s *Service) Rebind(ctx context.Context, id int, departmentID string, templ
 			return nil, fmt.Errorf("方案已变更或有操作未完成，请刷新后核对。")
 		}
 		return nil, fmt.Errorf("rebind relay group mapping: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
 	}
 	mapping := mappingFromEnt(row)
 	if nameErr := s.validateDepartment(ctx, mapping.DepartmentID); nameErr != nil {
@@ -5028,7 +5037,7 @@ func (s *Service) ExecuteReplan(ctx context.Context, mappingID int, req ExecuteR
 	if err := s.verifyMergeScope(ctx, plan, false, nil); err != nil {
 		return nil, err
 	}
-	tx, err := s.client.Tx(ctx)
+	tx, err := s.beginMappingWrite(ctx, plan.ProviderID)
 	if err != nil {
 		mappingResults[0].Status, mappingResults[0].Error = "failed", err.Error()
 		for index := 1; index < len(mappingResults); index++ {
@@ -5184,7 +5193,7 @@ func containsInt(items []int, target int) bool {
 func atoiOrZero(value string) int { parsed, _ := strconv.Atoi(value); return parsed }
 
 func (s *Service) persistDepartmentMigration(ctx context.Context, mapping *Mapping, plan *Plan, operationKey string) (*ExecutionResult, error) {
-	tx, err := s.client.Tx(ctx)
+	tx, err := s.beginMappingWrite(ctx, plan.ProviderID)
 	if err != nil {
 		return nil, fmt.Errorf("start department migration transaction: %w", err)
 	}
@@ -6848,7 +6857,19 @@ func (s *Service) departmentName(ctx context.Context, externalID string) (string
 }
 
 func (s *Service) saveMapping(ctx context.Context, plan *Plan, groupIDs []int64, state map[string]map[string]string) (*Mapping, error) {
-	return saveMappingWithClient(ctx, s.client, plan, groupIDs, state)
+	tx, err := s.beginMappingWrite(ctx, plan.ProviderID)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	mapping, err := saveMappingWithClient(ctx, tx.Client(), plan, groupIDs, state)
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return mapping, nil
 }
 
 // transferHistoricalOperationOwnership keeps released Relationship Operation

@@ -33,8 +33,12 @@ type memberSourceFixture struct {
 
 func newMemberSourceFixture(t *testing.T) *memberSourceFixture {
 	t.Helper()
+	return seedMemberSourceFixture(t, testdb.Open(t))
+}
+
+func seedMemberSourceFixture(t *testing.T, client *ent.Client) *memberSourceFixture {
+	t.Helper()
 	ctx := context.Background()
-	client := testdb.Open(t)
 	providerRow := client.RelayProvider.Create().SetName("relay-member-source-test").SetDisplayName("Relay Member Source Test").SetBaseURL("https://relay.example.com").SetAdminAPIKey("test-admin-key").SetRelayType("sub2api").SaveX(ctx)
 	departmentID := "dept-sources"
 	source, run := createRelayPlanningDirectorySnapshot(t, ctx, client, departmentID)
