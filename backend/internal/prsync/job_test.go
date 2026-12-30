@@ -55,7 +55,7 @@ func TestStartSyncJobReusesRunningJobForRepo(t *testing.T) {
 	}
 }
 
-func TestStartSyncJobAbandonsStaleRunningJob(t *testing.T) {
+func TestStartSyncJobReusesStaleRunningJobUntilConfirmed(t *testing.T) {
 	client := testdb.Open(t)
 	defer client.Close()
 	ctx := context.Background()
@@ -73,8 +73,13 @@ func TestStartSyncJobAbandonsStaleRunningJob(t *testing.T) {
 	if err != nil {
 		t.Fatalf("StartSyncJob error: %v", err)
 	}
-	if reused {
-		t.Fatalf("reused = true, want false for stale running job")
+	if !reused || job.ID != existing.ID || job.Status != prsyncjob.StatusRunning {
+		t.Fatalf("ordinary start replaced an unconfirmed job: id=%d reused=%v status=%v", job.ID, reused, job.Status)
+	}
+	reviewed := client.PRSyncJob.GetX(ctx, existing.ID)
+	job, err = svc.RestartSyncJob(ctx, &mockSCMProvider{}, rc, reviewed.ID, reviewed.UpdatedAt)
+	if err != nil {
+		t.Fatalf("confirmed restart: %v", err)
 	}
 	if job.ID == existing.ID {
 		t.Fatalf("new job id = stale job id %d", existing.ID)
@@ -88,6 +93,13 @@ func TestStartSyncJobAbandonsStaleRunningJob(t *testing.T) {
 	}
 	if stale.LastError == nil || !strings.Contains(*stale.LastError, "abandoned") {
 		t.Fatalf("stale last_error = %v, want abandonment reason", stale.LastError)
+	}
+	if err := svc.CompleteJob(ctx, existing.ID, SyncResult{Total: 99}); err != nil {
+		t.Fatal(err)
+	}
+	if client.PRSyncJob.GetX(ctx, existing.ID).Status != prsyncjob.StatusAbandoned ||
+		client.PRSyncJob.GetX(ctx, job.ID).Status != prsyncjob.StatusQueued {
+		t.Fatal("late completion changed the abandoned job or its replacement")
 	}
 }
 

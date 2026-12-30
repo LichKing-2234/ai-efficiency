@@ -1,7 +1,9 @@
 <script setup lang="ts">
 import { computed, onMounted, onBeforeUnmount, ref } from 'vue'
 import { getRepo, repairWebhook, updateRepo } from '@/api/repo'
-import { getLatestPRSyncJob, getPRSyncJob, syncPRs } from '@/api/pr'
+import { useRepositorySync } from '@/composables/useRepositorySync'
+import { repoSyncMessages } from '@/locales/repoSync'
+import { createFeatureTranslator } from '@/utils/featureI18n'
 import { listProviders } from '@/api/scmProvider'
 import { usePageOwner } from '@/composables/usePageSession'
 import { useI18n } from '@/i18n'
@@ -11,7 +13,8 @@ import { repositoryStatusLabel } from '@/utils/displayLabels'
 const pageCurrent = usePageOwner()
 const props = defineProps<{ repoId: number; repo: RepoConfig }>()
 const emit = defineEmits<{ repoUpdated: [RepoConfig] }>()
-const { t } = useI18n()
+const { t: baseT, locale } = useI18n()
+const t = createFeatureTranslator(locale, baseT, 'repoSync.', repoSyncMessages)
 const repo = ref(props.repo)
 const providers = ref<SCMProvider[]>([])
 const providersLoading = ref(false)
@@ -20,10 +23,21 @@ const selectedProviderId = ref<number>(props.repo.edges?.scm_provider?.id ?? pro
 const bindingSaving = ref(false)
 const bindingMessage = ref('')
 const bindingError = ref('')
-const syncing = ref(false)
-const syncJob = ref<PRSyncJob | null>(null)
-const syncError = ref('')
-const retryTarget = ref<number | 'latest' | null>(null)
+const {
+  job: syncJob, busy: syncing, stale, issue, retryTarget, retryMessage, unconfirmed, observation,
+  review, canStart, canCheck, start: startSync, retryRead, checkJob, cancel, confirm, inspectLatest,
+} = useRepositorySync({
+  repo: () => repo.value, savingBinding: () => bindingSaving.value, current: pageCurrent, refresh: refreshRepo,
+})
+
+function jobStatus(status: PRSyncJob['status']) {
+  const keys = {
+    queued: 'repoDetail.phaseQueued', running: 'repoSync.running', completed: 'repoDetail.phaseCompleted',
+    failed: 'repoDetail.phaseFailed', cancelled: 'repoDetail.syncCancelled', abandoned: 'repoSync.abandoned',
+  } as const
+  return t(keys[status])
+}
+
 const syncFailures = computed(() => {
   const job = syncJob.value
   if (job?.status !== 'completed') return null
@@ -63,8 +77,6 @@ const webhookForce = ref(false)
 const webhookOutcome = ref<'idle' | 'confirmed' | 'failed' | 'unverified'>('idle')
 let repairResult: RepoWebhookRepairItem | undefined
 let bindingRevision = 0
-let syncPollTimer: number | undefined
-let syncGeneration = 0
 let refreshGeneration = 0
 let disposed = false
 
@@ -74,13 +86,10 @@ const canRepairWebhook = computed(() => !isUnbound.value && repo.value.status !=
 
 onMounted(() => {
   void loadProviders()
-  void readSyncJob('latest', ++syncGeneration)
 })
 onBeforeUnmount(() => {
   disposed = true
-  syncGeneration++
   refreshGeneration++
-  if (syncPollTimer != null) window.clearTimeout(syncPollTimer)
 })
 
 async function loadProviders() {
@@ -133,73 +142,6 @@ async function saveBinding() {
   } catch (error: any) {
     bindingError.value = error?.response?.data?.message || error?.message || t('repoDetail.bindingSaveFailed')
   } finally { bindingSaving.value = false }
-}
-
-// Initial recovery and subsequent reads must agree on which jobs are active.
-async function readSyncJob(target: number | 'latest', generation: number) {
-  const current = () => !disposed && generation === syncGeneration && pageCurrent()
-  if (!current()) return
-  try {
-    const { data } = target === 'latest' ? await getLatestPRSyncJob(props.repoId) : await getPRSyncJob(target)
-    if (!current()) return
-    const job = data.data
-    if (!job && target === 'latest') {
-      syncJob.value = null
-      syncing.value = false
-      return
-    }
-    if (!job || !Number.isSafeInteger(job.id) || job.id < 1 || job.repo_config_id !== props.repoId
-      || (target !== 'latest' && job.id !== target)) {
-      throw new Error('Unexpected sync job')
-    }
-    const active = job.status === 'queued' || job.status === 'running'
-    if (!active && !['completed', 'failed', 'cancelled', 'abandoned'].includes(job.status)) {
-      throw new Error('Unknown sync state')
-    }
-    syncJob.value = job
-    syncing.value = active
-    if (active) {
-      syncPollTimer = window.setTimeout(() => void readSyncJob(job.id, generation), 1500)
-    } else if (job.status === 'completed' && target !== 'latest') {
-      try {
-        await refreshRepo()
-      } catch {
-        if (current()) syncError.value = t('repoDetail.refreshFailed')
-      }
-    }
-  } catch {
-    if (!current()) return
-    syncing.value = false
-    syncJob.value = null
-    retryTarget.value = target
-  }
-}
-
-function retrySyncRead() {
-  const target = retryTarget.value
-  if (target === null || disposed || !pageCurrent()) return
-  retryTarget.value = null
-  syncing.value = true
-  void readSyncJob(target, ++syncGeneration)
-}
-
-async function startSync() {
-  if (disposed || syncing.value || retryTarget.value !== null || isUnbound.value || !pageCurrent()) return
-  const generation = ++syncGeneration
-  syncing.value = true
-  syncJob.value = null
-  syncError.value = ''
-  try {
-    const response = await syncPRs(props.repoId)
-    if (disposed || generation !== syncGeneration || !pageCurrent()) return
-    const id = response.data.data?.job_id
-    if (!id || !Number.isSafeInteger(id) || id < 1) throw new Error(t('repoDetail.prSyncJobMissing'))
-    await readSyncJob(id, generation)
-  } catch (error: any) {
-    if (generation !== syncGeneration) return
-    syncing.value = false
-    syncError.value = error?.response?.data?.message || error?.message || t('repoDetail.syncFailed')
-  }
 }
 
 async function verifyRepair() {
@@ -258,19 +200,57 @@ function formatDate(value?: string | null) {
   <section class="space-y-5" data-testid="repo-operations">
     <div class="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
       <h2 class="text-lg font-semibold text-slate-950">{{ t('repos.operationsTab') }}</h2>
-      <ElButton data-testid="repo-sync-prs" :loading="syncing" :disabled="isUnbound || retryTarget !== null" @click="startSync">{{ t('repoDetail.syncPrs') }}</ElButton>
+      <ElButton data-testid="repo-sync-prs" :loading="syncing && !unconfirmed && !stale" :disabled="!canStart" @click="startSync">{{ t('repoDetail.syncPrs') }}</ElButton>
     </div>
 
-    <ElAlert v-if="syncNotice" :type="syncNotice.type" :closable="false" show-icon :title="syncNotice.title">
+    <ElAlert v-if="unconfirmed" data-testid="repo-sync-unknown" type="warning" :closable="false"
+      show-icon :title="t('repoSync.unknown')">
+      <ElButton data-testid="repo-sync-check-latest" link type="primary" :loading="syncing" @click="inspectLatest">
+        {{ t('repoSync.checkLatest') }}
+      </ElButton>
+      <p v-if="observation" data-testid="repo-sync-latest-observation" role="status">
+        <template v-if="observation === 'empty'">{{ t('repoSync.empty') }}</template>
+        <template v-else-if="observation === 'error'">{{ t('repoDetail.syncProgressFailed') }}</template>
+        <template v-else>{{ t('repoSync.observation', { id: observation.id, status: jobStatus(observation.status) }) }}</template>
+      </p>
+    </ElAlert>
+    <ElAlert v-else-if="stale && syncJob" data-testid="repo-sync-stale" type="warning" :closable="false"
+      show-icon :title="t('repoSync.stale', { id: syncJob.id })">
+      <p class="break-all">{{ t('repoSync.updated', { time: syncJob.updated_at ?? '—' }) }}</p>
+      <ElButton data-testid="repo-sync-check-job" link type="primary" :loading="syncing"
+        :disabled="!canCheck" @click="checkJob">{{ t('repoSync.checkJob') }}</ElButton>
+    </ElAlert>
+    <ElAlert v-else-if="syncNotice" :type="syncNotice.type" :closable="false" show-icon :title="syncNotice.title">
       <template v-if="syncFailures">
         <p>{{ syncFailures.text }}</p>
         <p v-if="syncFailures.missing">{{ t('repoDetail.syncFailuresUnknown') }}</p>
       </template>
     </ElAlert>
-    <ElAlert v-if="retryTarget !== null" type="warning" :closable="false" show-icon :title="t('repoDetail.syncProgressFailed')">
-      <ElButton link type="primary" @click="retrySyncRead">{{ t('pagination.retry') }}</ElButton>
+    <ElAlert v-if="retryTarget !== null" type="warning" :closable="false" show-icon :title="t(retryMessage)">
+      <ElButton data-testid="repo-sync-retry-read" link type="primary" @click="retryRead">
+        {{ t('repoSync.checkJob') }}
+      </ElButton>
     </ElAlert>
-    <ElAlert v-if="syncError" type="error" :closable="false" show-icon :title="syncError" />
+    <ElAlert v-if="issue" :type="issue === 'repoSync.changed' ? 'warning' : 'error'"
+      :closable="false" show-icon :title="t(issue)" />
+
+    <ElDialog v-if="review" :model-value="true" data-testid="repo-sync-restart-dialog"
+      append-to-body align-center width="min(30rem, calc(100vw - 2rem))"
+      :title="t('repoSync.confirmTitle')" @close="cancel">
+      <div class="space-y-2 text-sm [overflow-wrap:anywhere]">
+        <p class="font-semibold">{{ repo.name }} · #{{ review.repoID }}</p>
+        <p>{{ t('repoSync.previous', { id: review.jobID, status: jobStatus(review.status) }) }}</p>
+        <p>{{ t('repoSync.updated', { time: review.updatedAt }) }}</p>
+        <p>{{ t('repoSync.confirmBody') }}</p>
+      </div>
+      <template #footer>
+        <div class="flex flex-wrap justify-end gap-2">
+          <ElButton data-testid="repo-sync-restart-cancel" @click="cancel">{{ t('settings.cancel') }}</ElButton>
+          <ElButton data-testid="repo-sync-restart-confirm" type="danger" class="!ml-0"
+            :disabled="syncing" @click="confirm">{{ t('repoSync.restart') }}</ElButton>
+        </div>
+      </template>
+    </ElDialog>
 
     <div class="rounded-xl border border-slate-200 bg-white p-5">
       <h3 class="font-semibold text-slate-950">{{ t('repos.health') }}</h3>

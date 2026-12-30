@@ -14,6 +14,8 @@ func TestRepositoryManagementIsAdminOnlyButCLIDiscoveryRemainsAuthenticated(t *t
 		{http.MethodPost, "/api/v1/repos/direct"},
 		{http.MethodGet, "/api/v1/repos/1"},
 		{http.MethodPost, "/api/v1/repos/1/sync-prs"},
+		{http.MethodGet, "/api/v1/repos/1/pr-sync-job/latest"},
+		{http.MethodPost, "/api/v1/repos/1/pr-sync-job/restart"},
 	} {
 		response := doFullRequestWithToken(env, request.method, request.path, nil, token)
 		if response.Code != http.StatusForbidden {

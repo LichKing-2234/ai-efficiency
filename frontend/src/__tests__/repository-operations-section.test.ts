@@ -15,6 +15,7 @@ vi.mock('@/api/pr', () => ({
   listPRs: vi.fn(),
   getPR: vi.fn(),
   syncPRs: vi.fn(),
+  restartPRSyncJob: vi.fn(),
   getPRSyncJob: vi.fn(),
   getLatestPRSyncJob: vi.fn(),
   refreshPRUsage: vi.fn(),
@@ -59,6 +60,12 @@ describe('RepositoryOperationsSection', () => {
     vi.mocked(provider.listProviders).mockResolvedValue({ data: { data: [] } } as any)
   })
 
+  function adminPinia() {
+    const pinia = createPinia()
+    useAuthStore(pinia).user = { id: 1, username: 'alice', email: 'alice@example.com', role: 'admin', auth_source: 'sso' }
+    return pinia
+  }
+
   async function openOperations() {
     const repoApi = await import('@/api/repo')
     const providers = await import('@/api/scmProvider')
@@ -66,7 +73,7 @@ describe('RepositoryOperationsSection', () => {
     vi.mocked(providers.listProviders).mockResolvedValue({ data: { data: [{ id: 3, name: 'Source A' }, { id: 4, name: 'Source B' }] } } as any)
     vi.mocked(repoApi.getRepo).mockResolvedValue({ data: { data: repo } } as any)
     vi.mocked(repoApi.updateRepo).mockResolvedValue({ data: { data: repo } } as any)
-    const wrapper = mount(RepositoryOperationsSection, { props: { repoId: 9, repo: repo as any }, global: { plugins: [createPinia()] } })
+    const wrapper = mount(RepositoryOperationsSection, { props: { repoId: 9, repo: repo as any }, global: { plugins: [adminPinia()] } })
     await flushPromises()
     return { wrapper, repoApi }
   }
@@ -242,7 +249,7 @@ describe('RepositoryOperationsSection', () => {
           edges: {},
         },
       },
-      global: { plugins: [createPinia()] },
+      global: { plugins: [adminPinia()] },
     })
     await flushPromises()
 
@@ -253,7 +260,7 @@ describe('RepositoryOperationsSection', () => {
     await flushPromises()
 
     expect(pr.syncPRs).toHaveBeenCalledOnce()
-    expect(pr.syncPRs).toHaveBeenCalledWith(9)
+    expect(pr.syncPRs).toHaveBeenCalledWith(9, expect.any(Function))
   })
 
   it('does not load or render PR usage analytics on the operations page', async () => {
@@ -274,7 +281,7 @@ describe('RepositoryOperationsSection', () => {
           edges: {},
         },
       },
-      global: { plugins: [createPinia()] },
+      global: { plugins: [adminPinia()] },
     })
     await flushPromises()
 

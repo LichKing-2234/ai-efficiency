@@ -1,0 +1,38 @@
+export const repoSyncMessages = {
+  'en-US': {
+    'repoSync.stale': 'No progress has been recorded for over an hour on task #{id}. It may still be running.',
+    'repoSync.checkJob': 'Check task status',
+    'repoSync.changed': 'The task or its progress changed. Check its current status before deciding what to do.',
+    'repoSync.confirmTitle': 'Replace the previous PR sync?',
+    'repoSync.confirmBody': 'The previous task may still be running. Confirming marks that task as abandoned and starts a new sync for this repository.',
+    'repoSync.previous': 'Previous task #{id} · {status}',
+    'repoSync.updated': 'Last update (UTC) {time}',
+    'repoSync.restart': 'Confirm and start a new sync',
+    'repoSync.rejected': 'The restart was rejected. Check the latest task for this repository.',
+    'repoSync.unknown': 'We could not confirm whether this request started a sync. The latest task may belong to another request.',
+    'repoSync.checkLatest': 'View latest task for this repository',
+    'repoSync.observation': 'Latest task on record #{id} · {status}',
+    'repoSync.empty': 'No task is currently visible. This does not establish the outcome of your request.',
+    'repoSync.abandoned': 'Abandoned',
+    'repoSync.running': 'Running',
+  },
+  'zh-CN': {
+    'repoSync.stale': '任务 #{id} 已超过一小时没有记录新进度，仍可能在运行。',
+    'repoSync.checkJob': '重查任务状态',
+    'repoSync.changed': '任务或进度已经变化，请先核对最新状态。',
+    'repoSync.confirmTitle': '要替换上一次 PR 同步吗？',
+    'repoSync.confirmBody': '原任务可能仍在运行。确认后会将原任务标为已放弃，并为此仓库发起一次新同步。',
+    'repoSync.previous': '原任务 #{id} · {status}',
+    'repoSync.updated': '最后更新（UTC）{time}',
+    'repoSync.restart': '确认并重新发起同步',
+    'repoSync.rejected': '未能重新发起同步，请核对本仓库最近的任务。',
+    'repoSync.unknown': '无法确认本次请求是否已启动同步。最近的任务可能来自其他请求。',
+    'repoSync.checkLatest': '查看本仓库最近任务',
+    'repoSync.observation': '最近任务 #{id} · {status}',
+    'repoSync.empty': '当前没有查到任务，仍无法确认本次请求的结果。',
+    'repoSync.abandoned': '已放弃',
+    'repoSync.running': '运行中',
+  },
+} as const
+
+export type RepoSyncMessageKey = keyof typeof repoSyncMessages['en-US']

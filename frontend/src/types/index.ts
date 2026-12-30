@@ -277,6 +277,9 @@ export interface CommitFreshness {
 }
 
 export interface PRSyncJob {
+  /** Server evaluation and exact timestamp. Older servers may omit both. */
+  stale?: boolean
+  updated_at?: string
   id: number
   repo_config_id: number
   status: 'queued' | 'running' | 'completed' | 'failed' | 'cancelled' | 'abandoned'

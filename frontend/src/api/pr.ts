@@ -9,8 +9,24 @@ export function getPR(prId: number) {
   return client.get<ApiResponse<PRRecord>>(`/prs/${prId}`)
 }
 
-export function syncPRs(repoId: number) {
-  return client.post<ApiResponse<{ job_id: number; status: string; phase: string; reused?: boolean }>>(`/repos/${repoId}/sync-prs`)
+export interface PRSyncStartReceipt {
+  job_id: number
+  repo_config_id?: number
+  status: string
+  phase: string
+  reused?: boolean
+}
+
+export function syncPRs(repoId: number, isRequestCurrent?: () => boolean) {
+  return client.post<ApiResponse<PRSyncStartReceipt>>(`/repos/${repoId}/sync-prs`, undefined, {
+    skipAuthReplay: true, isRequestCurrent,
+  })
+}
+
+export function restartPRSyncJob(repoId: number, jobId: number, updatedAt: string, isRequestCurrent: () => boolean) {
+  return client.post<ApiResponse<PRSyncStartReceipt>>(`/repos/${repoId}/pr-sync-job/restart`, {
+    job_id: jobId, expected_updated_at: updatedAt, confirm: true,
+  }, { skipAuthReplay: true, isRequestCurrent })
 }
 
 export function getPRSyncJob(jobId: number) {

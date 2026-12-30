@@ -2,6 +2,7 @@ package handler
 
 import (
 	"context"
+	"time"
 
 	"github.com/ai-efficiency/backend/ent"
 	"github.com/ai-efficiency/backend/internal/accountquota"
@@ -20,6 +21,7 @@ type repoSCMProvider interface {
 type prSyncer interface {
 	Sync(ctx context.Context, scmProvider scm.SCMProvider, rc *ent.RepoConfig) (*prsync.SyncResult, error)
 	StartSyncJob(ctx context.Context, scmProvider scm.SCMProvider, rc *ent.RepoConfig) (*ent.PRSyncJob, bool, error)
+	RestartSyncJob(ctx context.Context, provider scm.SCMProvider, rc *ent.RepoConfig, jobID int, expectedUpdatedAt time.Time) (*ent.PRSyncJob, error)
 	RunSyncJob(ctx context.Context, jobID int, scmProvider scm.SCMProvider, rc *ent.RepoConfig) (*prsync.SyncResult, error)
 	GetSyncJob(ctx context.Context, id int) (*ent.PRSyncJob, error)
 	GetLatestSyncJobForRepo(ctx context.Context, repoID int) (*ent.PRSyncJob, error)

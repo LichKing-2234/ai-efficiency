@@ -1,3 +1,4 @@
+import type { RepoSyncMessageKey } from './repoSync'
 import type { RelayPlanningMessageKey } from './relayPlanning'
 import type { DirectoryOffboardingMessageKey } from './directoryOffboarding'
 import type { OpsMonitoringMessageKey } from './opsMonitoring'
@@ -1168,6 +1169,7 @@ export type MessageKey =
   | OnboardingMessageKey
   | UsageReadMessageKey
   | AdminReviewMessageKey
+  | RepoSyncMessageKey
 export type Messages = { readonly [Key in keyof typeof enUS]: string }
 
 export default enUS

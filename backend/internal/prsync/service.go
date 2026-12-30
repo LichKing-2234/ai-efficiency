@@ -31,10 +31,6 @@ const (
 	UpsertUnchanged UpsertState = "unchanged"
 )
 
-const staleSyncJobThreshold = time.Hour
-
-const staleSyncJobMessage = "PR sync job was abandoned after no progress was recorded for more than 1h."
-
 type SyncProgress struct {
 	Phase             string
 	CurrentPage       int
@@ -80,71 +76,6 @@ func NewService(entClient *ent.Client, labeler *efficiency.Labeler, logger *zap.
 		usageRefresher: refresher,
 		logger:         logger,
 	}
-}
-
-func (s *Service) StartSyncJob(ctx context.Context, scmProvider scm.SCMProvider, rc *ent.RepoConfig) (*ent.PRSyncJob, bool, error) {
-	if s == nil || s.entClient == nil {
-		return nil, false, fmt.Errorf("start PR sync job: ent client is required")
-	}
-	if scmProvider == nil {
-		return nil, false, fmt.Errorf("start PR sync job: scm provider is required")
-	}
-	if rc == nil {
-		return nil, false, fmt.Errorf("start PR sync job: repo config is required")
-	}
-
-	existing, err := s.entClient.PRSyncJob.Query().
-		Where(
-			prsyncjob.RepoConfigIDEQ(rc.ID),
-			prsyncjob.StatusIn(prsyncjob.StatusQueued, prsyncjob.StatusRunning),
-		).
-		Order(ent.Desc(prsyncjob.FieldCreatedAt)).
-		First(ctx)
-	if err == nil {
-		if s.isStaleSyncJob(existing, time.Now().UTC()) {
-			if err := s.abandonStaleSyncJob(ctx, existing.ID); err != nil {
-				return nil, false, err
-			}
-		} else {
-			return existing, true, nil
-		}
-	} else if !ent.IsNotFound(err) {
-		return nil, false, fmt.Errorf("query running PR sync job: %w", err)
-	}
-
-	job, err := s.entClient.PRSyncJob.Create().
-		SetRepoConfigID(rc.ID).
-		SetStatus(prsyncjob.StatusQueued).
-		SetPhase(prsyncjob.PhaseQueued).
-		SetPageSize(100).
-		Save(ctx)
-	if err != nil {
-		return nil, false, fmt.Errorf("create PR sync job: %w", err)
-	}
-	return job, false, nil
-}
-
-func (s *Service) isStaleSyncJob(job *ent.PRSyncJob, now time.Time) bool {
-	if job == nil || job.CompletedAt != nil {
-		return false
-	}
-	if job.Status != prsyncjob.StatusQueued && job.Status != prsyncjob.StatusRunning {
-		return false
-	}
-	return now.Sub(job.UpdatedAt.UTC()) > staleSyncJobThreshold
-}
-
-func (s *Service) abandonStaleSyncJob(ctx context.Context, jobID int) error {
-	msg := staleSyncJobMessage
-	if err := s.entClient.PRSyncJob.UpdateOneID(jobID).
-		SetStatus(prsyncjob.StatusAbandoned).
-		SetPhase(prsyncjob.PhaseFailed).
-		SetLastError(msg).
-		SetCompletedAt(time.Now().UTC()).
-		Exec(ctx); err != nil {
-		return fmt.Errorf("abandon stale PR sync job: %w", err)
-	}
-	return nil
 }
 
 func (s *Service) UpdateProgress(ctx context.Context, jobID int, p SyncProgress) error {
@@ -264,10 +195,7 @@ func (s *Service) GetLatestSyncJobForRepo(ctx context.Context, repoID int) (*ent
 	if s == nil || s.entClient == nil {
 		return nil, fmt.Errorf("get latest PR sync job: ent client is required")
 	}
-	job, err := s.entClient.PRSyncJob.Query().
-		Where(prsyncjob.RepoConfigIDEQ(repoID)).
-		Order(ent.Desc(prsyncjob.FieldCreatedAt)).
-		First(ctx)
+	job, err := repoSyncJobs(s.entClient, repoID).First(ctx)
 	if err != nil {
 		if ent.IsNotFound(err) {
 			return nil, nil

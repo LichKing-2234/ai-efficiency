@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
+import { repoSyncMessages } from '@/locales/repoSync'
 import enUS from '@/locales/en-US'
 import zhCN from '@/locales/zh-CN'
 import { relayPlanningMessages } from '@/locales/relayPlanning'
@@ -234,6 +235,7 @@ describe('i18n locale loading', () => {
       ...Object.keys(usageReadMessages['en-US']),
       ...Object.keys(adminReviewMessages['en-US']),
       ...Object.keys(quotaResetMessages['en-US']),
+      ...Object.keys(repoSyncMessages['en-US']),
       ...Object.keys(poolUsageMessages['en-US']).map(key => 'poolUsage.' + key),
     ].sort()
     const chineseKeys = [
@@ -247,11 +249,12 @@ describe('i18n locale loading', () => {
       ...Object.keys(usageReadMessages['zh-CN']),
       ...Object.keys(adminReviewMessages['zh-CN']),
       ...Object.keys(quotaResetMessages['zh-CN']),
+      ...Object.keys(repoSyncMessages['zh-CN']),
       ...Object.keys(poolUsageMessages['zh-CN']).map(key => 'poolUsage.' + key),
     ].sort()
 
-    expect(englishKeys).toHaveLength(2290)
-    expect(chineseKeys).toHaveLength(2290)
+    expect(englishKeys).toHaveLength(2305)
+    expect(chineseKeys).toHaveLength(2305)
     expect(englishKeys).toContain('onboarding.copyNext')
     expect(englishKeys).toContain('usageRead.retryMembers')
     expect(englishKeys).toContain('usageRead.historySnapshot')
