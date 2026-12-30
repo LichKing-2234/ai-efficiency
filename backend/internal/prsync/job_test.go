@@ -297,4 +297,8 @@ func TestRunSyncJobUpdatesProgressAndCompletes(t *testing.T) {
 	if loaded.FetchedPrs != 101 || loaded.ProcessedPrs != 101 {
 		t.Fatalf("progress fetched=%d processed=%d, want 101/101", loaded.FetchedPrs, loaded.ProcessedPrs)
 	}
+	if loaded.CurrentPage != 2 || loaded.CreatedPrs != 101 || loaded.UsageTotalPrs != 101 || loaded.UsageSkippedPrs != 101 ||
+		loaded.UpsertFailedPrs != 0 || loaded.LabelFailedPrs != 0 || loaded.UsageFailedPrs != 0 {
+		t.Fatalf("unexpected final counts without a usage refresher: %v", loaded)
+	}
 }

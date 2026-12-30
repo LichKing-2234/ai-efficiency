@@ -78,6 +78,13 @@ means no recorded failures at that stage. An omitted count in an older
 response is unknown. The detail page shows a warning for a positive count
 and reserves success for three explicit zeros.
 
+Running progress updates are best effort. The worker writes its final
+per-stage counts together with completion, even if an earlier progress
+update failed. Completion without a final snapshot preserves the recorded
+stage counts. A rejected completion write returns an error to the worker
+without another status write. Both read endpoints continue to show the
+last committed state and never repair historical counts.
+
 Finding an existing repo during normal ensure may refresh identity metadata but
 does not overwrite its binding or auto-bind an existing unbound row. Existing
 unbound rows are repaired only by the explicit administrator batch action or

@@ -154,7 +154,16 @@ func (s *Service) UpdateProgress(ctx context.Context, jobID int, p SyncProgress)
 			prsyncjob.StatusIn(prsyncjob.StatusQueued, prsyncjob.StatusRunning),
 		).
 		SetStatus(prsyncjob.StatusRunning).
-		SetPhase(prsyncjob.Phase(p.Phase)).
+		SetPhase(prsyncjob.Phase(p.Phase))
+	setSyncJobCounts(update, p)
+	if p.Phase == string(prsyncjob.PhaseFetchingPrs) || p.Phase == string(prsyncjob.PhaseUpsertingPrs) {
+		update.SetStartedAt(time.Now().UTC())
+	}
+	return update.Exec(ctx)
+}
+
+func setSyncJobCounts(update *ent.PRSyncJobUpdate, p SyncProgress) {
+	update.
 		SetCurrentPage(p.CurrentPage).
 		SetPageSize(p.PageSize).
 		SetFetchedPrs(p.FetchedPRs).
@@ -170,10 +179,6 @@ func (s *Service) UpdateProgress(ctx context.Context, jobID int, p SyncProgress)
 		SetUsageRefreshedPrs(p.UsageRefreshedPRs).
 		SetUsageSkippedPrs(p.UsageSkippedPRs).
 		SetUsageFailedPrs(p.UsageFailedPRs)
-	if p.Phase == string(prsyncjob.PhaseFetchingPrs) || p.Phase == string(prsyncjob.PhaseUpsertingPrs) {
-		update.SetStartedAt(time.Now().UTC())
-	}
-	return update.Exec(ctx)
 }
 
 func (s *Service) FailJob(ctx context.Context, jobID int, phase string, err error) error {
@@ -194,16 +199,33 @@ func (s *Service) FailJob(ctx context.Context, jobID int, phase string, err erro
 }
 
 func (s *Service) CompleteJob(ctx context.Context, jobID int, result SyncResult) error {
-	return s.entClient.PRSyncJob.Update().
+	return s.completeJob(ctx, jobID, result, nil)
+}
+
+func (s *Service) completeJob(ctx context.Context, jobID int, result SyncResult, final *SyncProgress) error {
+	update := s.entClient.PRSyncJob.Update().
 		Where(
 			prsyncjob.IDEQ(jobID),
 			prsyncjob.StatusIn(prsyncjob.StatusQueued, prsyncjob.StatusRunning),
 		).
 		SetStatus(prsyncjob.StatusCompleted).
 		SetPhase(prsyncjob.PhaseCompleted).
-		SetTotalPrs(result.Total).
-		SetCompletedAt(time.Now().UTC()).
-		Exec(ctx)
+		SetCompletedAt(time.Now().UTC())
+	if final != nil {
+		// Running updates are best effort. Persist the worker's own final
+		// counters in the same guarded write as its completion.
+		setSyncJobCounts(update, *final)
+	} else {
+		update.SetTotalPrs(result.Total)
+	}
+	affected, err := update.Save(ctx)
+	if err != nil {
+		return err
+	}
+	if final != nil && affected == 0 {
+		return fmt.Errorf("PR sync job is no longer active")
+	}
+	return nil
 }
 
 // Sync fetches all PRs from the SCM provider and upserts them into pr_records.
@@ -212,12 +234,18 @@ func (s *Service) Sync(ctx context.Context, scmProvider scm.SCMProvider, rc *ent
 }
 
 func (s *Service) RunSyncJob(ctx context.Context, jobID int, scmProvider scm.SCMProvider, rc *ent.RepoConfig) (*SyncResult, error) {
-	result, err := s.SyncWithProgress(ctx, scmProvider, rc, jobID, s)
+	result, final, err := s.syncWithProgress(ctx, scmProvider, rc, jobID, s)
 	if err != nil {
-		_ = s.FailJob(context.Background(), jobID, "failed", err)
+		if writeErr := s.FailJob(context.Background(), jobID, "failed", err); writeErr != nil {
+			s.logger.Error("could not persist PR sync failure", zap.Int("job_id", jobID), zap.Error(writeErr))
+			return nil, fmt.Errorf("%w: persist PR sync failure: %w", err, writeErr)
+		}
 		return nil, err
 	}
-	_ = s.CompleteJob(context.Background(), jobID, *result)
+	if err := s.completeJob(context.Background(), jobID, *result, &final); err != nil {
+		s.logger.Error("could not persist PR sync completion", zap.Int("job_id", jobID), zap.Error(err))
+		return nil, fmt.Errorf("persist PR sync completion: %w", err)
+	}
 	return result, nil
 }
 
@@ -250,10 +278,15 @@ func (s *Service) GetLatestSyncJobForRepo(ctx context.Context, repoID int) (*ent
 }
 
 func (s *Service) SyncWithProgress(ctx context.Context, scmProvider scm.SCMProvider, rc *ent.RepoConfig, jobID int, sink ProgressSink) (*SyncResult, error) {
+	result, _, err := s.syncWithProgress(ctx, scmProvider, rc, jobID, sink)
+	return result, err
+}
+
+func (s *Service) syncWithProgress(ctx context.Context, scmProvider scm.SCMProvider, rc *ent.RepoConfig, jobID int, sink ProgressSink) (*SyncResult, SyncProgress, error) {
 	progress := SyncProgress{Phase: string(prsyncjob.PhaseFetchingPrs), PageSize: 100}
 	allPRs, err := s.fetchAllPRsWithProgress(ctx, scmProvider, rc.FullName, jobID, sink, &progress)
 	if err != nil {
-		return nil, fmt.Errorf("fetch PRs from SCM: %w", err)
+		return nil, progress, fmt.Errorf("fetch PRs from SCM: %w", err)
 	}
 
 	result := &SyncResult{Total: len(allPRs)}
@@ -333,14 +366,14 @@ func (s *Service) SyncWithProgress(ctx context.Context, scmProvider scm.SCMProvi
 		s.updateProgress(ctx, jobID, sink, progress)
 	}
 
-	s.logger.Info("PR sync completed",
+	s.logger.Info("PR sync processing finished",
 		zap.String("repo", rc.FullName),
 		zap.Int("created", result.Created),
 		zap.Int("updated", result.Updated),
 		zap.Int("total", result.Total),
 	)
 
-	return result, nil
+	return result, progress, nil
 }
 
 func (s *Service) fetchAllPRsWithProgress(ctx context.Context, provider scm.SCMProvider, repoFullName string, jobID int, sink ProgressSink, progress *SyncProgress) ([]*scm.PR, error) {
