@@ -344,6 +344,7 @@ func (assignment Assignment) MarshalJSON() ([]byte, error) {
 }
 
 type Plan struct {
+	DepartmentOwnership       *DepartmentOwnershipReview  `json:"department_ownership,omitempty"`
 	RepresentativeRename      *representativeRenameTarget `json:"representative_rename,omitempty"`
 	DepartmentChange          *DepartmentChange           `json:"department_change,omitempty"`
 	RepairItems               []MappingRepairItem         `json:"repair_items,omitempty"`
@@ -628,6 +629,7 @@ type DepartmentSuggestion struct {
 
 type ExecuteRequest struct {
 	PreviewRequest
+	DepartmentOwnershipOnly         bool   `json:"department_ownership_only,omitempty"`
 	OmitGlobalRank                  bool   `json:"omit_global_rank,omitempty"`
 	OperationKey                    string `json:"operation_key"`
 	ExpectedRelationshipFingerprint string `json:"expected_relationship_fingerprint"`
@@ -4171,14 +4173,16 @@ func (s *Service) departmentSuggestions(ctx context.Context, providerID int, pla
 
 // ReplanPreviewRequest is the read-only Replan input.
 type ReplanPreviewRequest struct {
-	DepartmentID      string                  `json:"department_id"`
-	SelectedUserIDs   []int                   `json:"selected_user_ids"`
-	Assignments       []Assignment            `json:"assignments"`
-	MemberSources     map[string]int64        `json:"member_sources"`
-	RemovedUserIDs    []int                   `json:"removed_user_ids"`
-	MemberActions     map[string]MemberAction `json:"member_actions"`
-	AdoptRelayUserIDs []int64                 `json:"adopt_relay_user_ids"`
-	OmitGlobalRank    bool                    `json:"omit_global_rank"`
+	DepartmentOwnershipOnly bool                    `json:"department_ownership_only,omitempty"`
+	InitiatedByUserID       int                     `json:"-"`
+	DepartmentID            string                  `json:"department_id"`
+	SelectedUserIDs         []int                   `json:"selected_user_ids"`
+	Assignments             []Assignment            `json:"assignments"`
+	MemberSources           map[string]int64        `json:"member_sources"`
+	RemovedUserIDs          []int                   `json:"removed_user_ids"`
+	MemberActions           map[string]MemberAction `json:"member_actions"`
+	AdoptRelayUserIDs       []int64                 `json:"adopt_relay_user_ids"`
+	OmitGlobalRank          bool                    `json:"omit_global_rank"`
 }
 
 func (s *Service) Replan(ctx context.Context, mappingID int, selected []int, assignments []Assignment, memberSources map[string]int64, removedUserIDs []int, memberActions map[string]MemberAction, adoptRelayUserIDs []int64, departmentIDs ...string) (*Plan, error) {
@@ -4193,6 +4197,13 @@ func (s *Service) Replan(ctx context.Context, mappingID int, selected []int, ass
 }
 
 func (s *Service) PreviewReplan(ctx context.Context, mappingID int, req ReplanPreviewRequest) (*Plan, error) {
+	if req.DepartmentOwnershipOnly {
+		facts, err := s.previewDepartmentOwnership(ctx, mappingID, req.InitiatedByUserID, strings.TrimSpace(req.DepartmentID))
+		if err != nil {
+			return nil, err
+		}
+		return &Plan{MappingID: mappingID, DepartmentOwnership: facts.review}, nil
+	}
 	row, err := s.client.RelayGroupMapping.Get(ctx, mappingID)
 	if err != nil {
 		return nil, fmt.Errorf("load relay group mapping: %w", err)
@@ -4565,6 +4576,9 @@ func blockUnrelatedLegacyMutation(row *ent.RelayGroupMapping) error {
 // member matrix and creating appended proposed Targets. Existing Target
 // retirement and deactivation remain outside this operation.
 func (s *Service) ExecuteReplan(ctx context.Context, mappingID int, req ExecuteRequest) (*ExecutionResult, error) {
+	if req.DepartmentOwnershipOnly {
+		return s.executeDepartmentOwnership(ctx, mappingID, req)
+	}
 	ctx, cancel := OperationContext(ctx)
 	defer cancel()
 	mapping, err := s.loadMappingRow(ctx, mappingID)

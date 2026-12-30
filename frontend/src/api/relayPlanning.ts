@@ -488,6 +488,64 @@ export interface RelayMappingRepairPreview {
   warnings: string[]
 }
 
+export interface RelayOwnershipDepartment {
+  id: string
+  name: string
+  path?: string
+  status: 'available' | 'missing' | 'unknown'
+}
+
+interface RelayOwnershipMember {
+  id: number
+  name?: string
+  group_id?: number
+  relay_user_id?: string
+  subscriptions_unknown?: boolean
+  departments?: RelayOwnershipDepartment[]
+  review?: 'unknown' | 'multiple' | 'outside' | 'split'
+}
+
+export interface RelayOwnershipPlan {
+  id: number
+  platform: string
+  members: RelayOwnershipMember[]
+  groups: Array<{
+    id: string
+    name?: string
+    status?: string
+    accounts: Array<{ id: number; name: string }>
+    subscriptions: Array<{ id: string; relay_user_id: string; status: string; expires_at?: string }>
+  }>
+}
+
+export interface RelayDepartmentOwnershipReview {
+  source: RelayOwnershipDepartment
+  target?: RelayOwnershipDepartment
+  plan: RelayOwnershipPlan
+  conflicts?: RelayOwnershipPlan[]
+  candidates?: RelayOwnershipMember[]
+  candidate_count: number
+  blocker?: 'directory_unknown' | 'source_available' | 'target_missing' | 'target_conflict' | 'source_busy' | 'shared_members'
+  relay_unavailable?: boolean
+  fingerprint?: string
+}
+
+export function previewRelayDepartmentOwnership(id: number, departmentID: string, signal: AbortSignal) {
+  return client.post<ApiResponse<{ mapping_id: number; department_ownership: RelayDepartmentOwnershipReview }>>(
+    `/admin/relay-planning/mappings/${id}/replan`, { department_ownership_only: true, department_id: departmentID }, { signal },
+  )
+}
+
+export function saveRelayDepartmentOwnership(id: number, departmentID: string, fingerprint: string) {
+  return client.post<ApiResponse<{ mapping: RelayPlanningMapping }>>(
+    `/admin/relay-planning/mappings/${id}/replan/execute`, {
+      department_ownership_only: true,
+      department_id: departmentID,
+      expected_relationship_fingerprint: fingerprint,
+    }, { skipAuthReplay: true },
+  )
+}
+
 export function canSelectRelayRepair(item: RelayMappingRepairItem) {
   if (!item.id || item.target_group_id <= 0 || !Array.isArray(item.api_key_ids)) return false
   if (item.action === 'add') return !item.target_active && item.source_group_id === 0 && !item.api_key_ids.length

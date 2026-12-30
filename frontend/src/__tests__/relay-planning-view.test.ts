@@ -26,6 +26,8 @@ vi.mock('@/api/relayPlanning', async (importOriginal) => ({
   previewRelayReplan: vi.fn(),
   previewRelayMappingRepair: vi.fn(),
   executeRelayMappingRepair: vi.fn(),
+  previewRelayDepartmentOwnership: vi.fn(),
+  saveRelayDepartmentOwnership: vi.fn(),
 	previewRelayPlanningRecovery: vi.fn(),
 	rebindRelayGroupMapping: vi.fn(),
 	saveRelayDesiredAccounts: vi.fn(),
@@ -3932,23 +3934,95 @@ describe('RelayPlanningView', () => {
 		window.history.replaceState({}, '', '/?view=tree')
 		const { mapping, preview } = repairFixture()
 		const alignment_differences = [
-			'department 1683921 (Old Department) is unavailable', 'template group 42 (Template) is unavailable',
+			'department dept-obsolete (Old Department) is unavailable', 'template group 42 (Template) is unavailable',
 			'Account relationship readback is unavailable', 'mapping member 133 (stale@example.com) is missing from target group 40',
 			'unmanaged relay member 1999 (stale@example.com) in target group 25',
 			'member 133 (stale@example.com) is subscribed to target group 25 instead of 40',
 		]
 		const { wrapper, relayPlanning } = await mountView([{ ...mapping, alignment_differences }])
 		try {
+			relayPlanning.previewRelayDepartmentOwnership.mockResolvedValueOnce({ data: { data: { mapping_id: mapping.id,
+				department_ownership: { source: { id: 'dept-obsolete', name: 'Old Department', status: 'missing' } },
+			} } })
 			relayPlanning.previewRelayMappingRepair.mockResolvedValueOnce({ data: { data: preview } })
 			await treeButton(wrapper, /^修复$/).trigger('click')
 			await flushPromises()
 			const dialog = wrapper.get('[data-testid="tree-issue-dialog"]').text()
-			expect(dialog).toContain('1683921')
-			expect(dialog).toContain('组织架构')
-			expect(dialog).toContain('重新规划')
+			expect(dialog).toContain('dept-obsolete')
+			expect(dialog).toContain('重新检查部门')
+			expect(dialog).toContain('更换所属部门')
 			expect(dialog).toContain('Template')
 			expect(dialog).toContain('账号绑定')
 			expect(dialog).not.toContain('stale@example.com')
+			expect(relayPlanning.previewRelayMappingRepair).not.toHaveBeenCalled()
+		} finally {
+			wrapper.unmount()
+			window.history.replaceState({}, '', '/')
+		}
+	})
+
+	it('rechecks subscriptions in place after the original department ID recovers', async () => {
+		window.history.replaceState({}, '', '/?view=tree')
+		const { mapping, preview } = repairFixture()
+		const alignment_differences = [`department ${mapping.department_id} (Old Department) is unavailable`]
+		const { wrapper, relayPlanning } = await mountView([{ ...mapping, alignment_differences }])
+		try {
+			const response = (status: string) => ({ data: { data: { mapping_id: mapping.id,
+				department_ownership: { source: { id: mapping.department_id, name: 'Old Department', status },
+					...(status === 'unknown' ? { blocker: 'directory_unknown' } : {}) },
+			} } })
+			relayPlanning.previewRelayDepartmentOwnership.mockResolvedValueOnce(response('unknown')).mockResolvedValueOnce(response('available'))
+			relayPlanning.previewRelayMappingRepair.mockResolvedValueOnce({ data: { data: preview } })
+			await treeButton(wrapper, /^修复$/).trigger('click')
+			await flushPromises()
+			expect(wrapper.get('[data-testid="tree-issue-dialog"]').text()).toContain('暂时无法确认当前目录')
+			expect(relayPlanning.previewRelayMappingRepair).not.toHaveBeenCalled()
+			await treeButton(wrapper, /^重新检查部门$/).trigger('click')
+			await flushPromises()
+			expect(wrapper.find('[data-testid="tree-issue-dialog"]').exists()).toBe(true)
+			expect(relayPlanning.previewRelayMappingRepair).toHaveBeenCalledTimes(1)
+			expect(relayPlanning.saveRelayDepartmentOwnership).not.toHaveBeenCalled()
+		} finally {
+			wrapper.unmount()
+			window.history.replaceState({}, '', '/')
+		}
+	})
+
+	it('saves only reviewed ownership in the tree and shows the separate subscription check result', async () => {
+		window.history.replaceState({}, '', '/?view=tree')
+		const { mapping } = repairFixture()
+		const obsolete = { ...mapping, department_id: 'dept-obsolete',
+			alignment_differences: ['department dept-obsolete (Old Department) is unavailable'] }
+		const { wrapper, relayPlanning } = await mountView([obsolete])
+		try {
+			const source = { id: 'dept-obsolete', name: 'Old Department', status: 'missing' }
+			const response = (review: object) => ({ data: { data: { mapping_id: mapping.id, department_ownership: { source, ...review } } } })
+			relayPlanning.previewRelayDepartmentOwnership.mockResolvedValueOnce(response({})).mockResolvedValueOnce(response({
+				target: { id: 'dept-alpha', name: 'SDK Framework', path: 'Engineering / SDK Framework', status: 'available' },
+				plan: { id: mapping.id, platform: 'openai', members: [], groups: [] },
+				fingerprint: 'reviewed-department',
+			}))
+			await treeButton(wrapper, /^修复$/).trigger('click')
+			await flushPromises()
+			await treeButton(wrapper, /^更换所属部门$/).trigger('click')
+			await wrapper.get('[data-testid="tree-issue-dialog"] [data-testid="admin-department-picker-trigger"]').trigger('click')
+			await flushPromises()
+			await wrapper.get('[data-testid="admin-department-picker-option-dept-alpha"]').trigger('click')
+			await treeButton(wrapper, /^预览归属变更$/).trigger('click')
+			await flushPromises()
+			expect(wrapper.get('[data-testid="tree-issue-dialog"]').text()).toContain('Engineering / SDK Framework')
+			expect(relayPlanning.saveRelayDepartmentOwnership).not.toHaveBeenCalled()
+			const saved = { ...mapping, department_id: 'dept-alpha', alignment_differences: [] }
+			relayPlanning.saveRelayDepartmentOwnership.mockResolvedValueOnce({ data: { data: { mapping: saved } } })
+			relayPlanning.listRelayGroupMappings.mockResolvedValue({ data: { data: { items: [saved] } } })
+			relayPlanning.previewRelayMappingRepair.mockRejectedValueOnce({ code: 'ERR_NETWORK' })
+			await treeButton(wrapper, /^确认保存归属$/).trigger('click')
+			await flushPromises()
+			const dialog = wrapper.get('[data-testid="tree-issue-dialog"]').text()
+			expect(dialog).toContain('归属已保存到 Engineering / SDK Framework')
+			expect(dialog).toContain('读取修复清单失败')
+			expect(relayPlanning.saveRelayDepartmentOwnership).toHaveBeenCalledExactlyOnceWith(mapping.id, 'dept-alpha', 'reviewed-department')
+			expect(relayPlanning.executeRelayMappingRepair).not.toHaveBeenCalled()
 		} finally {
 			wrapper.unmount()
 			window.history.replaceState({}, '', '/')
