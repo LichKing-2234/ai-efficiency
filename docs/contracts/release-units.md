@@ -23,6 +23,12 @@ The [private rehearsal controller](../../deploy/ae-private-controller.md) uses a
 
 ## Platform Release
 
+For staging and production, follow the
+[release authorization rules](../../deploy/ae-delivery.md#发布授权与协调). AE requires no separate email
+approval. Permission to test a staging candidate covers only the agreed tests
+and environment. Publishing a platform tag or rolling out to production
+requires authorization for that action.
+
 The platform workflow accepts the normal `v*` namespace and explicitly excludes
 the legacy `v*-cli.*` shape. It validates backend, frontend embedding, and
 deploy assets; publishes the multi-architecture platform image and backend
