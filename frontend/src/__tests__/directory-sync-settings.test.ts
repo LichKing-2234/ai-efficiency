@@ -2387,7 +2387,59 @@ auth:
     expect(api.startDirectoryRun).toHaveBeenCalledWith(1, { mode: 'apply' })
   })
 
-  it('invalidates an older generation and awaits fresh counts after updating an existing source', async () => {
+  it('waits for source readback but acknowledges the save while the badge is still refreshing', async () => {
+    const workItemsApi = await import('@/api/workItems') as any
+    const counts = deferred<any>()
+    const readback = deferred<any>()
+    const { wrapper, api, workItems } = await mountDirectorySyncSettings()
+    await workItems.loadCounts()
+    workItemsApi.getWorkItemCounts.mockReturnValueOnce(counts.promise)
+    api.listDirectorySources.mockReturnValueOnce(readback.promise)
+    api.updateDirectorySource.mockResolvedValueOnce(apiResponse({ id: 1, name: 'Submitted' }))
+    const save = wrapper.get<HTMLButtonElement>('[data-testid="directory-save"]')
+    const input = wrapper.get<HTMLInputElement>('input[data-testid="directory-source-name"]')
+    await input.setValue('Submitted')
+    await save.trigger('click')
+    await flushPromises()
+
+    expect(workItemsApi.getWorkItemCounts).toHaveBeenCalledTimes(2)
+    expect(api.listDirectorySources).toHaveBeenCalledTimes(2)
+    expect(save.element.disabled).toBe(true)
+    expect(wrapper.text()).not.toContain('Directory source saved')
+    await save.trigger('click')
+    readback.resolve(apiResponse({ items: [{
+      id: 1, name: 'Authoritative Beta', scope: 'full_company', enabled: true, dsl: 'version: 1',
+      schedule_enabled: false, schedule_interval: 'daily', schedule_timezone: 'UTC',
+    }] }))
+    await flushPromises()
+
+    expect(input.element.value).toBe('Authoritative Beta')
+    expect(api.listDirectoryRuns).toHaveBeenCalledTimes(2)
+    expect(workItems.loading).toBe(true)
+    expect(save.element.disabled).toBe(false)
+    expect(wrapper.text()).toContain('Directory source saved')
+    expect(api.updateDirectorySource).toHaveBeenCalledTimes(1)
+
+    const nextWrite = deferred<any>()
+    api.updateDirectorySource.mockReturnValueOnce(nextWrite.promise)
+    await input.setValue('Another edit')
+    await save.trigger('click')
+    counts.reject(new Error('badge unavailable'))
+    await flushPromises()
+    expect(workItems.error).toBeTruthy()
+    expect(wrapper.text()).not.toContain('Directory source saved')
+    expect(wrapper.text()).not.toContain('badge unavailable')
+    expect(save.element.disabled).toBe(true)
+    expect(api.updateDirectorySource).toHaveBeenCalledTimes(2)
+    nextWrite.resolve(apiResponse({ id: 1, name: 'Another edit' }))
+    await flushPromises()
+    expect(save.element.disabled).toBe(false)
+    expect(workItemsApi.getWorkItemCounts).toHaveBeenCalledTimes(3)
+    expect(api.listDirectorySources).toHaveBeenCalledTimes(3)
+    expect(api.listDirectoryRuns).toHaveBeenCalledTimes(3)
+  })
+
+  it('invalidates an older count generation without holding the source form open', async () => {
     const workItemsApi = await import('@/api/workItems') as any
     const previousCounts = deferred<any>()
     const freshCounts = deferred<any>()
@@ -2406,7 +2458,8 @@ auth:
     expect(workItemsApi.getWorkItemCounts).toHaveBeenCalledTimes(3)
     expect(api.listDirectoryRuns).toHaveBeenCalledTimes(2)
     expect(api.listDirectoryRuns).toHaveBeenLastCalledWith(1, { limit: 20, offset: 0 })
-    expect(wrapper.get('[data-testid="directory-save"]').attributes('disabled')).toBeDefined()
+    expect(wrapper.get('[data-testid="directory-save"]').attributes('disabled')).toBeUndefined()
+    expect(workItems.loading).toBe(true)
 
     previousCounts.resolve(countsResponse(9))
     await previousLoad

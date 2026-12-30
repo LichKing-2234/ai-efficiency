@@ -783,10 +783,9 @@ async function saveSource() {
       await updateDirectorySource(selectedSourceId.value, form.value)
       if (!ownsSession()) return
       workItems.invalidateCounts()
-      await Promise.all([
-        loadSources({ force: true }),
-        workItems.loadCounts({ force: true }),
-      ])
+      const readback = loadSources({ force: true })
+      void workItems.loadCounts({ force: true })
+      await readback
     } else {
       const res = await createDirectorySource(form.value)
       if (!ownsSession()) return

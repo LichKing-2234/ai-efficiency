@@ -290,7 +290,10 @@ marked fresh and remain retryable.
 
 After successful current-actor quota cancel/approve/reject/retry operations,
 Directory source updates, newly completed tracked apply runs, or confirmed
-offboarding, the owning view invalidates counts and awaits one forced refresh.
+offboarding, the owning workflow invalidates counts and starts one forced
+refresh. Saving an existing Directory source waits for the source list
+readback. The Work Items store handles the badge refresh independently,
+so a delayed count cannot hold the form lock or delay acknowledgement.
 Source creation, preview, failed apply, and already-completed historical runs do
 not trigger this refresh. The offboarding view consumes the bounded
 `{items,page,page_size,total}` contract, resets search to page 1, clamps an empty
