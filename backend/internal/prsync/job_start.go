@@ -73,15 +73,8 @@ func (s *Service) startSyncJob(ctx context.Context, provider scm.SCMProvider, rc
 	defer tx.Rollback()
 	// Serialize ordinary starts and confirmed replacements per repository.
 	// No provider I/O runs under this lock.
-	repo := tx.RepoConfig.Query().Where(repoconfig.IDEQ(rc.ID), func(q *sql.Selector) { q.ForUpdate() })
-	if binding := rc.Edges.ScmProvider; binding != nil {
-		repo.Where(repoconfig.FullNameEQ(rc.FullName), repoconfig.HasScmProviderWith(scmprovider.IDEQ(binding.ID)))
-	}
-	if _, err := repo.OnlyID(ctx); err != nil {
-		if ent.IsNotFound(err) {
-			return nil, false, ErrSyncJobChanged
-		}
-		return nil, false, fmt.Errorf("lock PR sync repository: %w", err)
+	if err := lockSyncRepository(ctx, tx, rc); err != nil {
+		return nil, false, err
 	}
 
 	active, err := repoSyncJobs(tx.Client(), rc.ID).
@@ -114,6 +107,20 @@ func (s *Service) startSyncJob(ctx context.Context, provider scm.SCMProvider, rc
 		return nil, false, fmt.Errorf("commit PR sync admission: %w", err)
 	}
 	return job.Unwrap(), false, nil
+}
+
+func lockSyncRepository(ctx context.Context, tx *ent.Tx, rc *ent.RepoConfig) error {
+	repo := tx.RepoConfig.Query().Where(repoconfig.IDEQ(rc.ID), func(q *sql.Selector) { q.ForUpdate() })
+	if binding := rc.Edges.ScmProvider; binding != nil {
+		repo.Where(repoconfig.FullNameEQ(rc.FullName), repoconfig.HasScmProviderWith(scmprovider.IDEQ(binding.ID)))
+	}
+	if _, err := repo.OnlyID(ctx); err != nil {
+		if ent.IsNotFound(err) {
+			return ErrSyncJobChanged
+		}
+		return fmt.Errorf("lock PR sync repository: %w", err)
+	}
+	return nil
 }
 
 func abandonReviewedJob(ctx context.Context, tx *ent.Tx, job *ent.PRSyncJob) error {

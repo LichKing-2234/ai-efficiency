@@ -27,6 +27,10 @@ func (r *recordingUsageRefresher) RefreshPR(ctx context.Context, provider scm.SC
 	return nil, nil
 }
 
+func (r *recordingUsageRefresher) RefreshPRWithWriteGuard(context.Context, scm.SCMProvider, *ent.PrRecord, func(context.Context, *ent.Tx) error) (*prusage.Result, error) {
+	return nil, fmt.Errorf("unexpected job refresh in untracked sync test")
+}
+
 func (r *recordingUsageRefresher) PRIDs() []int {
 	return append([]int(nil), r.ids...)
 }

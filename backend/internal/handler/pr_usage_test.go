@@ -48,6 +48,11 @@ func (s *spyPRUsageService) RefreshPR(ctx context.Context, provider scm.SCMProvi
 	return s.refreshFn(ctx, provider, pr)
 }
 
+func (s *spyPRUsageService) RefreshPRWithWriteGuard(ctx context.Context, provider scm.SCMProvider, pr *ent.PrRecord, _ func(context.Context, *ent.Tx) error) (*prusage.Result, error) {
+	// The completion counter fixture injects errors without persisting usage.
+	return s.RefreshPR(ctx, provider, pr)
+}
+
 func (s *spyPRUsageService) EvaluatePRFreshness(ctx context.Context, prID int) (*prusage.PRFreshness, error) {
 	s.singleCalls = append(s.singleCalls, prID)
 	if s.singleFn == nil {

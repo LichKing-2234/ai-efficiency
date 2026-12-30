@@ -75,9 +75,15 @@ write time. A mismatch returns 409 with `pr_sync_job_changed`.
 
 Abandonment and queueing a replacement commit together. Only after commit
 does the server dispatch the new job and return its `job_id`,
-`repo_config_id`, queued status and phase, and `reused` set to false. This
-does not stop work already in progress. A late update for the abandoned
-job cannot change either job's status or counts.
+`repo_config_id`, queued status and phase, and `reused` set to false.
+A queued or running worker must still own the job when it writes PR
+records, labels, or usage snapshots. These local writes check the original
+repository binding and active job under locks held through the same
+database commit. Upstream reads happen outside those locks. Restart may
+leave an already-issued upstream read in progress. Once replacement
+commits, the retired job cannot apply those results or change either job's
+status or counts. Other entry points, including webhook processing and
+manual usage refresh, retain their own existing write rules.
 
 On the detail page, PR sync and webhook readback preserve a pending provider
 selection. Saving sends the selected provider. Starting a sync supersedes

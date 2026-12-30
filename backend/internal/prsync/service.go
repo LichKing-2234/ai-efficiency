@@ -2,6 +2,7 @@ package prsync
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"time"
@@ -165,8 +166,21 @@ func (s *Service) Sync(ctx context.Context, scmProvider scm.SCMProvider, rc *ent
 }
 
 func (s *Service) RunSyncJob(ctx context.Context, jobID int, scmProvider scm.SCMProvider, rc *ent.RepoConfig) (*SyncResult, error) {
+	if rc == nil || rc.ID <= 0 || jobID <= 0 {
+		return nil, fmt.Errorf("run PR sync job: repository and job are required")
+	}
+	active, err := activeSyncJob(s.entClient.PRSyncJob.Query(), rc.ID, jobID).Exist(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("find active PR sync job: %w", err)
+	}
+	if !active {
+		return nil, errSyncJobInactive
+	}
 	result, final, err := s.syncWithProgress(ctx, scmProvider, rc, jobID, s)
 	if err != nil {
+		if errors.Is(err, errSyncJobInactive) {
+			return nil, err
+		}
 		if writeErr := s.FailJob(context.Background(), jobID, "failed", err); writeErr != nil {
 			s.logger.Error("could not persist PR sync failure", zap.Int("job_id", jobID), zap.Error(writeErr))
 			return nil, fmt.Errorf("%w: persist PR sync failure: %w", err, writeErr)
@@ -212,6 +226,10 @@ func (s *Service) SyncWithProgress(ctx context.Context, scmProvider scm.SCMProvi
 
 func (s *Service) syncWithProgress(ctx context.Context, scmProvider scm.SCMProvider, rc *ent.RepoConfig, jobID int, sink ProgressSink) (*SyncResult, SyncProgress, error) {
 	progress := SyncProgress{Phase: string(prsyncjob.PhaseFetchingPrs), PageSize: 100}
+	var guard syncWriteGuard
+	if jobID > 0 {
+		guard = syncJobWriteGuard(rc, jobID)
+	}
 	allPRs, err := s.fetchAllPRsWithProgress(ctx, scmProvider, rc.FullName, jobID, sink, &progress)
 	if err != nil {
 		return nil, progress, fmt.Errorf("fetch PRs from SCM: %w", err)
@@ -226,7 +244,10 @@ func (s *Service) syncWithProgress(ctx context.Context, scmProvider scm.SCMProvi
 	progress.Phase = string(prsyncjob.PhaseUpsertingPrs)
 	progress.TotalPRs = len(allPRs)
 	for _, pr := range allPRs {
-		recordID, state, err := s.upsertPR(ctx, rc.ID, pr)
+		recordID, state, err := s.upsertSyncPR(ctx, guard, rc.ID, pr)
+		if syncJobWriteLost(err) {
+			return nil, progress, err
+		}
 		if err != nil {
 			progress.UpsertFailedPRs++
 			progress.ProcessedPRs++
@@ -260,7 +281,11 @@ func (s *Service) syncWithProgress(ctx context.Context, scmProvider scm.SCMProvi
 	progress.Phase = string(prsyncjob.PhaseLabeling)
 	if s.labeler != nil {
 		for _, id := range labelIDs {
-			if _, err := s.labeler.LabelPR(ctx, id); err != nil {
+			err := s.labelSyncPR(ctx, guard, id)
+			if syncJobWriteLost(err) {
+				return nil, progress, err
+			}
+			if err != nil {
 				progress.LabelFailedPRs++
 				s.logger.Warn("failed to label PR", zap.Int("pr_record_id", id), zap.Error(err))
 			} else {
@@ -281,7 +306,15 @@ func (s *Service) syncWithProgress(ctx context.Context, scmProvider scm.SCMProvi
 				s.logger.Warn("failed to load PR for usage refresh", zap.Int("pr_record_id", prID), zap.Error(err))
 				continue
 			}
-			if _, err := s.usageRefresher.RefreshPR(ctx, scmProvider, pr); err != nil {
+			if guard == nil {
+				_, err = s.usageRefresher.RefreshPR(ctx, scmProvider, pr)
+			} else {
+				_, err = s.usageRefresher.RefreshPRWithWriteGuard(ctx, scmProvider, pr, guard)
+			}
+			if syncJobWriteLost(err) {
+				return nil, progress, err
+			}
+			if err != nil {
 				progress.UsageFailedPRs++
 				s.logger.Warn("failed to refresh PR usage", zap.Int("pr_record_id", prID), zap.Error(err))
 			} else {
@@ -349,6 +382,7 @@ func (s *Service) updateProgress(ctx context.Context, jobID int, sink ProgressSi
 
 type usageRefresher interface {
 	RefreshPR(ctx context.Context, provider scm.SCMProvider, pr *ent.PrRecord) (*prusage.Result, error)
+	RefreshPRWithWriteGuard(ctx context.Context, provider scm.SCMProvider, pr *ent.PrRecord, guard func(context.Context, *ent.Tx) error) (*prusage.Result, error)
 }
 
 func (s *Service) fetchAllPRs(ctx context.Context, provider scm.SCMProvider, repoFullName string) ([]*scm.PR, error) {
@@ -375,7 +409,11 @@ func (s *Service) fetchAllPRs(ctx context.Context, provider scm.SCMProvider, rep
 }
 
 func (s *Service) upsertPR(ctx context.Context, repoConfigID int, pr *scm.PR) (int, UpsertState, error) {
-	existing, err := s.entClient.PrRecord.Query().
+	return upsertPR(ctx, s.entClient, repoConfigID, pr)
+}
+
+func upsertPR(ctx context.Context, client *ent.Client, repoConfigID int, pr *scm.PR) (int, UpsertState, error) {
+	existing, err := client.PrRecord.Query().
 		Where(
 			prrecord.ScmPrIDEQ(pr.ID),
 			prrecord.HasRepoConfigWith(repoconfig.IDEQ(repoConfigID)),
@@ -392,7 +430,7 @@ func (s *Service) upsertPR(ctx context.Context, repoConfigID int, pr *scm.PR) (i
 		if !prChanged(existing, pr) {
 			return existing.ID, UpsertUnchanged, nil
 		}
-		update := s.entClient.PrRecord.UpdateOneID(existing.ID).
+		update := client.PrRecord.UpdateOneID(existing.ID).
 			SetTitle(pr.Title).
 			SetAuthor(pr.Author).
 			SetSourceBranch(pr.SourceBranch).
@@ -418,7 +456,7 @@ func (s *Service) upsertPR(ctx context.Context, repoConfigID int, pr *scm.PR) (i
 		return existing.ID, UpsertChanged, nil
 	}
 
-	create := s.entClient.PrRecord.Create().
+	create := client.PrRecord.Create().
 		SetRepoConfigID(repoConfigID).
 		SetScmPrID(pr.ID).
 		SetScmPrURL(pr.URL).
