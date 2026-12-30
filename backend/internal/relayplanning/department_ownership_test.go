@@ -29,7 +29,7 @@ func ownershipFixture(t *testing.T) (*memberSourceFixture, *repairProvider, *ent
 		SetExternalID("dept-parent").SetName("Parent").SaveX(ctx)
 	target = target.Update().SetParentExternalID(parent.ExternalID).SetEffectiveParentExternalID(parent.ExternalID).SaveX(ctx)
 	f.mapping = f.mapping.Update().SetDepartmentExternalID("dept-obsolete").SetDepartmentName(target.Name).SaveX(ctx)
-	admin := f.client.User.Create().SetUsername("admin").SetEmail("admin@example.org").SetRole(user.RoleAdmin).SaveX(ctx)
+	admin := f.client.User.Create().SetUsername("admin").SetEmail("admin@example.org").SetAuthSource(user.AuthSourceLdap).SetRole(user.RoleAdmin).SaveX(ctx)
 	f.service = NewService(f.client, relayPlanningProviderResolver(func(context.Context, int) (relay.Provider, error) {
 		return ownershipTestProvider{p}, nil
 	}), nil)
@@ -57,6 +57,8 @@ func executeOwnership(ctx context.Context, f *memberSourceFixture, adminID int, 
 func TestDepartmentOwnershipOnlyUpdatesSavedDepartment(t *testing.T) {
 	ctx := context.Background()
 	f, relayProvider, admin, target := ownershipFixture(t)
+	f.mapping = f.mapping.Update().SetAccountManagementInitialized(true).
+		SetDesiredAccounts(map[string][]map[string]int64{"101": {{"account_id": 9007199254740993, "priority": 1}}}).SaveX(ctx)
 	if source := reviewedOwnership(t, f, admin.ID, "").Source; source.Status != "missing" || source.ID != f.mapping.DepartmentExternalID {
 		t.Fatalf("unexpected source %+v", source)
 	}
@@ -67,7 +69,9 @@ func TestDepartmentOwnershipOnlyUpdatesSavedDepartment(t *testing.T) {
 	review := reviewedOwnership(t, f, admin.ID, target.ExternalID)
 	if review.Fingerprint == "" || review.Target.Path != "Parent / Department Alpha" || len(review.Plan.Members) != 2 ||
 		review.Plan.Members[1].Review != "multiple" || review.CandidateCount != 1 || review.Candidates[0].ID != f.carol.ID ||
-		len(review.Plan.Groups[0].Accounts) != 1 || len(review.Plan.Groups[0].Subscriptions) != 2 {
+		len(review.Plan.Groups[0].Accounts) != 1 || review.Plan.Groups[0].Accounts[0].ID != 71 ||
+		len(review.Plan.Groups[0].SavedAccounts) != 1 || review.Plan.Groups[0].SavedAccounts[0].ID != 9007199254740993 ||
+		len(review.Plan.Groups[0].Subscriptions) != 2 {
 		t.Fatalf("unexpected preview %+v, plan %+v", review, review.Plan)
 	}
 	beforeSubscriptions := append([]relay.UserSubscription(nil), relayProvider.subscriptions...)
@@ -80,7 +84,8 @@ func TestDepartmentOwnershipOnlyUpdatesSavedDepartment(t *testing.T) {
 	if row.DepartmentName != target.Name || row.BaselineRevision != f.mapping.BaselineRevision+1 ||
 		!reflect.DeepEqual(row.SourceDepartmentIds, []string{"dept-obsolete", target.ExternalID}) ||
 		!reflect.DeepEqual(row.GroupIds, f.mapping.GroupIds) || !reflect.DeepEqual(row.MemberAssignments, f.mapping.MemberAssignments) ||
-		!reflect.DeepEqual(row.MemberSources, f.mapping.MemberSources) || !reflect.DeepEqual(row.OperationState, f.mapping.OperationState) {
+		!reflect.DeepEqual(row.MemberSources, f.mapping.MemberSources) || !reflect.DeepEqual(row.OperationState, f.mapping.OperationState) ||
+		!reflect.DeepEqual(row.DesiredAccounts, f.mapping.DesiredAccounts) {
 		t.Fatalf("unexpected saved mapping %+v", row)
 	}
 	_, err = executeOwnership(ctx, f, admin.ID, target.ExternalID, review.Fingerprint)
@@ -97,7 +102,7 @@ func TestDepartmentOwnershipOnlyUpdatesSavedDepartment(t *testing.T) {
 
 func TestDepartmentOwnershipStaleAndConflictingReviewsWriteNothing(t *testing.T) {
 	ctx := context.Background()
-	for _, scenario := range []string{"same name new ID", "source recovered", "destination plan", "assigned group changed", "subscription changed", "role lost"} {
+	for _, scenario := range []string{"same name new ID", "source recovered", "destination plan", "assigned group changed", "subscription changed", "relay identity replaced", "role lost"} {
 		t.Run(scenario, func(t *testing.T) {
 			f, relayProvider, admin, target := ownershipFixture(t)
 			review := reviewedOwnership(t, f, admin.ID, target.ExternalID)
@@ -124,6 +129,17 @@ func TestDepartmentOwnershipStaleAndConflictingReviewsWriteNothing(t *testing.T)
 				f.mapping.Update().SetMemberAssignments(map[string]int64{}).SaveX(ctx)
 			case "subscription changed":
 				relayProvider.subscriptions[0].Status = "expired"
+			case "relay identity replaced":
+				relayID := int64(*f.alice.RelayUserID)
+				remote := relayProvider.relayUsers[relayID]
+				remote.Email, remote.Username = "other@example.com", "other"
+				relayProvider.relayUsers[relayID] = remote
+				next := reviewedOwnership(t, f, admin.ID, target.ExternalID)
+				member := next.Plan.Members[0]
+				if !member.IdentityUnverified || !member.SubscriptionsUnknown || member.RelayID != "" ||
+					len(next.Plan.Groups[0].Subscriptions) != 1 || next.Fingerprint == review.Fingerprint {
+					t.Fatalf("attributed subscriptions to unverified member: %+v, %+v", member, next.Plan.Groups)
+				}
 			case "role lost":
 				admin.Update().SetRole(user.RoleUser).SaveX(ctx)
 			}

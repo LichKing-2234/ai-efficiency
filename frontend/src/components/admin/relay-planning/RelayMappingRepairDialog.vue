@@ -70,7 +70,8 @@ const items = computed(() => {
 const hasSelectable = computed(() => items.value.some(item => canSelectRelayRepair(item)))
 const chosen = computed(() => items.value.filter(item => canSelectRelayRepair(item) && selected.value.includes(item.id)))
 const visible = computed(() => reviewing.value ? chosen.value : items.value)
-const canReview = computed(() => !props.unavailable && !props.draftPending && !checking.value && !submitting.value && chosen.value.length > 0)
+const canReview = computed(() => !props.unavailable && !props.draftPending && !checking.value
+  && !submitting.value && !uncertainTargetID.value && chosen.value.length > 0)
 
 async function check() {
   if (!ownsSession() || checking.value || submitting.value) return
@@ -90,7 +91,11 @@ async function check() {
     if (controller.signal.aborted || !ownsSession()) return
     const failure = err as { response?: { data?: { message?: string; details?: { error_code?: string } } }; message?: string }
     if (!props.draftPending && failure.response?.data?.details?.error_code === 'active_operation') {
-      emit('finish', 'refresh', '此方案已有未完成的操作，正在刷新处理进度。')
+      if (ownershipNotice.value) {
+        error.value = '此方案已有未完成的操作，暂时无法检查订阅。请在操作结束后重新检查。'
+      } else {
+        emit('finish', 'refresh', '此方案已有未完成的操作，正在刷新处理进度。')
+      }
       return
     }
     if (controller.signal.aborted || !ownsSession()) return
@@ -101,14 +106,10 @@ async function check() {
   }
 }
 
-async function checkDepartment(destination = '') {
+async function checkDepartment(destination = '', refreshSubscriptions = true) {
   if (!ownsSession() || checkingDepartment.value || savingOwnership.value) return
   checkingDepartment.value = true
   ownership.value = null
-  preview.value = null
-  selected.value = []
-  reviewing.value = false
-  error.value = ''
   ownershipError.value = ''
   if (!destination) {
     department.value = null
@@ -137,7 +138,7 @@ async function checkDepartment(destination = '') {
     if (review.source.status === 'available') {
       ownershipOpen.value = false
       if (!reconciling && props.departmentIssue) emit('ownershipChanged', review.source.id)
-      await check()
+      if (refreshSubscriptions) await check()
     } else if (review.blocker && !ownership.value) {
       ownershipError.value = blockerMessages[review.blocker]
     }
@@ -224,7 +225,10 @@ async function confirm() {
   }
 }
 
-onMounted(() => props.departmentIssue ? checkDepartment() : check())
+onMounted(() => {
+  void check()
+  if (props.departmentIssue) void checkDepartment('', false)
+})
 onBeforeUnmount(() => controller.abort())
 </script>
 
@@ -300,21 +304,25 @@ onBeforeUnmount(() => controller.abort())
       </template>
     </div>
     <template #footer>
-      <el-button :disabled="submitting || savingOwnership" @click="reviewing ? reviewing = false : emit('close')">{{ reviewing ? '返回选择' : preview && !hasSelectable ? '关闭' : '取消' }}</el-button>
+      <el-button :disabled="submitting || savingOwnership" @click="reviewing ? reviewing = false : ownershipOpen ? ownershipOpen = false : emit('close')">{{ reviewing ? '返回选择' : ownershipOpen ? '返回订阅检查' : preview && !hasSelectable ? '关闭' : '取消' }}</el-button>
       <el-button v-if="(departmentIssue || uncertainTargetID) && !reviewing"
-        :disabled="checkingDepartment || savingOwnership || submitting"
+        :disabled="checkingDepartment || checking || savingOwnership || submitting"
         @click="checkDepartment()">重新检查部门</el-button>
-      <el-button v-if="!ownershipOpen && department?.status === 'missing' && !uncertainTargetID" type="primary"
+      <el-button v-if="!ownershipOpen && !reviewing && department?.status === 'missing' && !uncertainTargetID" type="primary"
         :disabled="locked || checkingDepartment || savingOwnership" @click="ownershipOpen = true">更换所属部门</el-button>
-      <el-button v-else-if="ownershipOpen && !ownership?.fingerprint" type="primary"
-        :disabled="!targetID || locked || checkingDepartment || savingOwnership || !!uncertainTargetID"
-        @click="checkDepartment(targetID)">预览归属变更</el-button>
-      <el-button v-else-if="ownershipOpen" type="primary" :disabled="!canSaveOwnership" @click="saveOwnership">确认保存归属</el-button>
-      <el-button v-else-if="error" type="primary" @click="check">{{ ownershipNotice ? '重新检查订阅差异' : '重新检查' }}</el-button>
-      <el-button v-else-if="reviewing" type="primary" :disabled="!canReview" :loading="submitting" @click="$event.detail < 2 && confirm()">
-        <span aria-live="polite">{{ submitting ? '正在修复，等待结果…' : '确认修复' }}</span>
-      </el-button>
-      <el-button v-else-if="hasSelectable" type="primary" :disabled="!canReview" @click="reviewing = true">开始修复</el-button>
+      <template v-if="ownershipOpen">
+        <el-button v-if="!ownership?.fingerprint" type="primary"
+          :disabled="!targetID || locked || checkingDepartment || savingOwnership || !!uncertainTargetID"
+          @click="checkDepartment(targetID)">预览归属变更</el-button>
+        <el-button v-else type="primary" :disabled="!canSaveOwnership" @click="saveOwnership">确认保存归属</el-button>
+      </template>
+      <template v-else>
+        <el-button v-if="error" type="primary" @click="check">{{ ownershipNotice ? '重新检查订阅差异' : '重新检查' }}</el-button>
+        <el-button v-else-if="reviewing" type="primary" :disabled="!canReview" :loading="submitting" @click="$event.detail < 2 && confirm()">
+          <span aria-live="polite">{{ submitting ? '正在修复，等待结果…' : '确认修复' }}</span>
+        </el-button>
+        <el-button v-else-if="hasSelectable" type="primary" :disabled="!canReview" @click="reviewing = true">开始修复</el-button>
+      </template>
     </template>
   </el-dialog>
 </template>

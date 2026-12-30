@@ -2685,7 +2685,7 @@ const recoveryUnavailable = computed(() => {
 const repairUnavailable = computed(() => {
 	const opened = treeIssueMapping.value
 	const latest = currentReviewMapping(opened)
-	return !latest || latest.alignment !== 'drifted' || containmentMode(latest) !== 'none'
+	return !latest || latest.alignment === 'operating' || containmentMode(latest) !== 'none'
 		|| (latest.shared_member_ids ?? []).join() !== (opened?.shared_member_ids ?? []).join()
 		|| (latest.unknown_subscription_member_ids ?? []).join() !== (opened?.unknown_subscription_member_ids ?? []).join()
 })

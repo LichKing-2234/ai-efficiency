@@ -3954,7 +3954,9 @@ describe('RelayPlanningView', () => {
 			expect(dialog).toContain('Template')
 			expect(dialog).toContain('账号绑定')
 			expect(dialog).not.toContain('stale@example.com')
-			expect(relayPlanning.previewRelayMappingRepair).not.toHaveBeenCalled()
+			await wrapper.get('[data-testid="tree-issue-table"] input').setValue(true)
+			expect(treeButton(wrapper, /^开始修复$/).attributes('disabled')).toBeUndefined()
+			expect(relayPlanning.previewRelayMappingRepair).toHaveBeenCalledTimes(1)
 		} finally {
 			wrapper.unmount()
 			window.history.replaceState({}, '', '/')
@@ -3972,15 +3974,17 @@ describe('RelayPlanningView', () => {
 					...(status === 'unknown' ? { blocker: 'directory_unknown' } : {}) },
 			} } })
 			relayPlanning.previewRelayDepartmentOwnership.mockResolvedValueOnce(response('unknown')).mockResolvedValueOnce(response('available'))
-			relayPlanning.previewRelayMappingRepair.mockResolvedValueOnce({ data: { data: preview } })
+			relayPlanning.previewRelayMappingRepair.mockResolvedValue({ data: { data: preview } })
 			await treeButton(wrapper, /^修复$/).trigger('click')
 			await flushPromises()
 			expect(wrapper.get('[data-testid="tree-issue-dialog"]').text()).toContain('暂时无法确认当前目录')
-			expect(relayPlanning.previewRelayMappingRepair).not.toHaveBeenCalled()
+			await wrapper.get('[data-testid="tree-issue-table"] input').setValue(true)
+			expect(treeButton(wrapper, /^开始修复$/).attributes('disabled')).toBeUndefined()
+			expect(relayPlanning.previewRelayMappingRepair).toHaveBeenCalledTimes(1)
 			await treeButton(wrapper, /^重新检查部门$/).trigger('click')
 			await flushPromises()
 			expect(wrapper.find('[data-testid="tree-issue-dialog"]').exists()).toBe(true)
-			expect(relayPlanning.previewRelayMappingRepair).toHaveBeenCalledTimes(1)
+			expect(relayPlanning.previewRelayMappingRepair).toHaveBeenCalledTimes(2)
 			expect(relayPlanning.saveRelayDepartmentOwnership).not.toHaveBeenCalled()
 		} finally {
 			wrapper.unmount()
@@ -3988,9 +3992,9 @@ describe('RelayPlanningView', () => {
 		}
 	})
 
-	it('saves only reviewed ownership in the tree and shows the separate subscription check result', async () => {
+	it.each(['network', 'active_operation', 'aligned'])('keeps saved ownership visible with subscription readback %s', async (readback) => {
 		window.history.replaceState({}, '', '/?view=tree')
-		const { mapping } = repairFixture()
+		const { mapping, preview } = repairFixture()
 		const obsolete = { ...mapping, department_id: 'dept-obsolete',
 			alignment_differences: ['department dept-obsolete (Old Department) is unavailable'] }
 		const { wrapper, relayPlanning } = await mountView([obsolete])
@@ -3999,9 +4003,11 @@ describe('RelayPlanningView', () => {
 			const response = (review: object) => ({ data: { data: { mapping_id: mapping.id, department_ownership: { source, ...review } } } })
 			relayPlanning.previewRelayDepartmentOwnership.mockResolvedValueOnce(response({})).mockResolvedValueOnce(response({
 				target: { id: 'dept-alpha', name: 'SDK Framework', path: 'Engineering / SDK Framework', status: 'available' },
-				plan: { id: mapping.id, platform: 'openai', members: [], groups: [] },
+				plan: { id: mapping.id, platform: 'openai', accounts_initialized: true, members: [],
+					groups: [{ id: '40', name: 'Group Alpha', accounts: [], saved_accounts: [{ id: '9007199254740993', priority: 1 }], subscriptions: [] }] },
 				fingerprint: 'reviewed-department',
 			}))
+			relayPlanning.previewRelayMappingRepair.mockResolvedValueOnce({ data: { data: preview } })
 			await treeButton(wrapper, /^修复$/).trigger('click')
 			await flushPromises()
 			await treeButton(wrapper, /^更换所属部门$/).trigger('click')
@@ -4010,17 +4016,31 @@ describe('RelayPlanningView', () => {
 			await wrapper.get('[data-testid="admin-department-picker-option-dept-alpha"]').trigger('click')
 			await treeButton(wrapper, /^预览归属变更$/).trigger('click')
 			await flushPromises()
-			expect(wrapper.get('[data-testid="tree-issue-dialog"]').text()).toContain('Engineering / SDK Framework')
+			const review = wrapper.get('[data-testid="tree-issue-dialog"]').text()
+			expect(review).toContain('Engineering / SDK Framework')
+			expect(review).toContain('方案保存的账号（1）#9007199254740993')
+			expect(review).toContain('Relay 当前绑定账号（0）')
 			expect(relayPlanning.saveRelayDepartmentOwnership).not.toHaveBeenCalled()
-			const saved = { ...mapping, department_id: 'dept-alpha', alignment_differences: [] }
+			const saved = { ...mapping, department_id: 'dept-alpha', alignment_differences: [],
+				alignment: readback === 'aligned' ? 'aligned' : 'drifted' }
 			relayPlanning.saveRelayDepartmentOwnership.mockResolvedValueOnce({ data: { data: { mapping: saved } } })
 			relayPlanning.listRelayGroupMappings.mockResolvedValue({ data: { data: { items: [saved] } } })
-			relayPlanning.previewRelayMappingRepair.mockRejectedValueOnce({ code: 'ERR_NETWORK' })
+			if (readback === 'network') relayPlanning.previewRelayMappingRepair.mockRejectedValueOnce({ code: 'ERR_NETWORK' })
+			else if (readback === 'active_operation') relayPlanning.previewRelayMappingRepair.mockRejectedValueOnce({
+				response: { status: 409, data: { details: { error_code: 'active_operation' } } },
+			})
+			else relayPlanning.previewRelayMappingRepair.mockResolvedValueOnce({ data: { data: { ...preview, items: [] } } })
 			await treeButton(wrapper, /^确认保存归属$/).trigger('click')
 			await flushPromises()
 			const dialog = wrapper.get('[data-testid="tree-issue-dialog"]').text()
 			expect(dialog).toContain('归属已保存到 Engineering / SDK Framework')
-			expect(dialog).toContain('读取修复清单失败')
+			if (readback === 'aligned') {
+				expect(dialog).not.toContain('方案状态已变化')
+				expect(dialog).toContain('当前没有需要修复的订阅差异')
+			} else {
+				expect(dialog).toContain(readback === 'active_operation' ? '此方案已有未完成的操作' : '读取修复清单失败')
+				expect(treeButton(wrapper, /^重新检查订阅差异$/).exists()).toBe(true)
+			}
 			expect(relayPlanning.saveRelayDepartmentOwnership).toHaveBeenCalledExactlyOnceWith(mapping.id, 'dept-alpha', 'reviewed-department')
 			expect(relayPlanning.executeRelayMappingRepair).not.toHaveBeenCalled()
 		} finally {

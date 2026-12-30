@@ -498,8 +498,9 @@ export interface RelayOwnershipDepartment {
 interface RelayOwnershipMember {
   id: number
   name?: string
-  group_id?: number
+  group_id?: string
   relay_user_id?: string
+  identity_unverified?: boolean
   subscriptions_unknown?: boolean
   departments?: RelayOwnershipDepartment[]
   review?: 'unknown' | 'multiple' | 'outside' | 'split'
@@ -508,12 +509,14 @@ interface RelayOwnershipMember {
 export interface RelayOwnershipPlan {
   id: number
   platform: string
+  accounts_initialized: boolean
   members: RelayOwnershipMember[]
   groups: Array<{
     id: string
     name?: string
     status?: string
-    accounts: Array<{ id: number; name: string }>
+    accounts: Array<{ id: string; name?: string; priority: number }>
+    saved_accounts: Array<{ id: string; priority: number }>
     subscriptions: Array<{ id: string; relay_user_id: string; status: string; expires_at?: string }>
   }>
 }

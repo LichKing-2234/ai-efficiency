@@ -33,8 +33,9 @@ type OwnershipDepartment struct {
 type ownershipMember struct {
 	ID                   int                   `json:"id"`
 	Name                 string                `json:"name,omitempty"`
-	GroupID              int64                 `json:"group_id,omitempty"`
+	GroupID              int64                 `json:"group_id,string,omitempty"`
 	RelayID              string                `json:"relay_user_id,omitempty"`
+	IdentityUnverified   bool                  `json:"identity_unverified,omitempty"`
 	SubscriptionsUnknown bool                  `json:"subscriptions_unknown,omitempty"`
 	Departments          []OwnershipDepartment `json:"departments,omitempty"`
 	Review               string                `json:"review,omitempty"`
@@ -44,8 +45,15 @@ type ownershipGroup struct {
 	ID            int64                   `json:"id,string"`
 	Name          string                  `json:"name,omitempty"`
 	Status        string                  `json:"status,omitempty"`
-	Accounts      []TargetAccount         `json:"accounts"`
+	Accounts      []ownershipAccount      `json:"accounts"`
+	SavedAccounts []ownershipAccount      `json:"saved_accounts"`
 	Subscriptions []ownershipSubscription `json:"subscriptions"`
+}
+
+type ownershipAccount struct {
+	ID       int64  `json:"id,string"`
+	Name     string `json:"name,omitempty"`
+	Priority int    `json:"priority"`
 }
 
 type ownershipSubscription struct {
@@ -56,10 +64,11 @@ type ownershipSubscription struct {
 }
 
 type ownershipPlan struct {
-	ID       int               `json:"id"`
-	Platform string            `json:"platform"`
-	Members  []ownershipMember `json:"members"`
-	Groups   []ownershipGroup  `json:"groups"`
+	ID                  int               `json:"id"`
+	Platform            string            `json:"platform"`
+	AccountsInitialized bool              `json:"accounts_initialized"`
+	Members             []ownershipMember `json:"members"`
+	Groups              []ownershipGroup  `json:"groups"`
 }
 
 type DepartmentOwnershipReview struct {
@@ -75,11 +84,12 @@ type DepartmentOwnershipReview struct {
 }
 
 type ownershipFacts struct {
-	review          *DepartmentOwnershipReview
-	source          *ent.RelayGroupMapping
-	conflicts       []*ent.RelayGroupMapping
-	providerVersion int64
-	fingerprint     string
+	review             *DepartmentOwnershipReview
+	source             *ent.RelayGroupMapping
+	conflicts          []*ent.RelayGroupMapping
+	members            map[int]*directoryfacts.User
+	observedIdentities map[int64][2]string
+	fingerprint        string
 }
 
 func ownershipDepartment(hierarchy *directoryfacts.Hierarchy, id, savedName string) OwnershipDepartment {
@@ -90,7 +100,17 @@ func ownershipDepartment(hierarchy *directoryfacts.Hierarchy, id, savedName stri
 }
 
 func ownershipRoster(row *ent.RelayGroupMapping, facts *directoryfacts.Facts, inside map[int]bool) ownershipPlan {
-	plan := ownershipPlan{ID: row.ID, Platform: row.Platform, Members: []ownershipMember{}, Groups: []ownershipGroup{}}
+	plan := ownershipPlan{
+		ID: row.ID, Platform: row.Platform, AccountsInitialized: row.AccountManagementInitialized,
+		Members: []ownershipMember{}, Groups: []ownershipGroup{},
+	}
+	for _, groupID := range row.GroupIds {
+		group := ownershipGroup{ID: groupID, Accounts: []ownershipAccount{}, SavedAccounts: []ownershipAccount{}, Subscriptions: []ownershipSubscription{}}
+		for _, saved := range row.DesiredAccounts[strconv.FormatInt(groupID, 10)] {
+			group.SavedAccounts = append(group.SavedAccounts, ownershipAccount{ID: saved["account_id"], Priority: int(saved["priority"])})
+		}
+		plan.Groups = append(plan.Groups, group)
+	}
 	directDepartments := make(map[string]bool)
 	for key, groupID := range row.MemberAssignments {
 		id, _ := strconv.Atoi(key)
@@ -236,6 +256,10 @@ func (s *Service) readOwnershipFacts(ctx context.Context, client *ent.Client, ma
 		}
 	}
 	review.Plan = ownershipRoster(row, facts, inside)
+	result.members = make(map[int]*directoryfacts.User, len(ids))
+	for _, id := range ids {
+		result.members[id] = facts.User(id)
+	}
 	for _, conflict := range conflicts {
 		review.Conflicts = append(review.Conflicts, ownershipRoster(conflict, facts, inside))
 	}
@@ -274,12 +298,11 @@ func (s *Service) readOwnershipFacts(ctx context.Context, client *ent.Client, ma
 	if err != nil {
 		return nil, err
 	}
-	result.providerVersion = provider.ConfigurationVersion
 	frozen := []*DepartmentChange{reviewedDepartmentChange(row, nil, targetID)}
 	for _, conflict := range conflicts {
 		frozen = append(frozen, reviewedDepartmentChange(row, conflict, targetID))
 	}
-	result.fingerprint = jsonFingerprint([]any{actor.ID, actor.TokenValidAfter, snapshot, frozen, review, result.providerVersion})
+	result.fingerprint = jsonFingerprint([]any{actor.ID, actor.UpdatedAt, snapshot, frozen, review, result.members, provider.ConfigurationVersion})
 	return result, nil
 }
 
@@ -310,7 +333,7 @@ func (s *Service) previewDepartmentOwnership(ctx context.Context, mappingID, act
 		return facts, nil
 	}
 	if facts.review.Blocker == "" {
-		facts.review.Fingerprint = jsonFingerprint([]any{facts.fingerprint, facts.review})
+		facts.review.Fingerprint = jsonFingerprint([]any{facts.fingerprint, facts.review, facts.observedIdentities})
 	}
 	return facts, nil
 }
@@ -335,6 +358,16 @@ func (s *Service) readOwnershipRelay(ctx context.Context, facts *ownershipFacts)
 	if live.snapshot == nil {
 		return &InspectionReadError{collection: "成员订阅"}
 	}
+	counts, err := relayBindingCounts(ctx, s.client)
+	if err != nil {
+		return &InspectionReadError{collection: "成员绑定", cause: err}
+	}
+	organizationIDs, err := loadOrganizationAccountRelayUserIDs(ctx, s.client)
+	if err != nil {
+		return &InspectionReadError{collection: "成员绑定", cause: err}
+	}
+	facts.observedIdentities = make(map[int64][2]string)
+	unverifiedIDs := make(map[int64]bool)
 	plans := []*ownershipPlan{&facts.review.Plan}
 	for index := range facts.review.Conflicts {
 		plans = append(plans, &facts.review.Conflicts[index])
@@ -353,14 +386,28 @@ func (s *Service) readOwnershipRelay(ctx context.Context, facts *ownershipFacts)
 			member := &plan.Members[index]
 			relayID, _ := strconv.ParseInt(member.RelayID, 10, 64)
 			remote, ok := live.snapshot.byUserID[relayID]
-			member.SubscriptionsUnknown = !ok || remote.SubscriptionsUnavailable
+			if ok {
+				facts.observedIdentities[relayID] = [2]string{remote.User.Username, remote.User.Email}
+			}
+			local := facts.members[member.ID]
+			_, organization := organizationIDs[relayID]
+			member.IdentityUnverified = local == nil || !ok || organization || counts[relayID] != 1 ||
+				!sameRelayIdentity(local.Username, local.Email, relayID, &remote.User)
+			member.SubscriptionsUnknown = member.IdentityUnverified || remote.SubscriptionsUnavailable
+			if member.IdentityUnverified {
+				unverifiedIDs[relayID] = true
+				member.RelayID = ""
+			}
 		}
-		for _, pool := range accountPools(mappingFromEnt(row), accounts[row.Platform]) {
-			group := ownershipGroup{ID: pool.TargetGroupID, Status: "unavailable", Accounts: pool.Current, Subscriptions: []ownershipSubscription{}}
+		for index, pool := range accountPools(mappingFromEnt(row), accounts[row.Platform]) {
+			group := &plan.Groups[index]
+			group.Status = "unavailable"
 			if upstream, err := findGroupForPlatform(live.groups, pool.TargetGroupID, row.Platform, "target"); err == nil {
 				group.Name, group.Status = upstream.Name, upstream.Status
 			}
-			plan.Groups = append(plan.Groups, group)
+			for _, account := range pool.Current {
+				group.Accounts = append(group.Accounts, ownershipAccount{ID: account.ID, Name: account.Name, Priority: account.Priority})
+			}
 		}
 		// A group shared by two saved plans has the same observed subscribers.
 		for index := range plan.Groups {
@@ -369,6 +416,9 @@ func (s *Service) readOwnershipRelay(ctx context.Context, facts *ownershipFacts)
 		}
 	}
 	for _, remote := range live.snapshot.relationships {
+		if unverifiedIDs[remote.User.ID] || remote.SubscriptionsUnavailable {
+			continue
+		}
 		for _, subscription := range remote.Subscriptions {
 			if group := groups[renewalGroupID(subscription)]; group != nil {
 				group.Subscriptions = append(group.Subscriptions, ownershipSubscription{

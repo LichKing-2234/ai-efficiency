@@ -1173,10 +1173,16 @@ saved department in the latest successful full-company directory snapshot.
 Unavailable or inconclusive directory reads can be retried. If the exact
 saved department ID is present, the dialog rechecks subscriptions in place.
 The saved name and ID remain visible if the old directory path is unavailable.
+The subscription review stays available when the directory is unavailable or
+the old ID is absent. It retains the same Relay relationship and selection
+checks for any explicit subscription repair.
 
 For an absent saved ID, the administrator may select a different department
 and review its directory path and ID, the retained plan, its groups, assigned
-members and accounts, and the Relay subscriptions visible for those groups.
+members, saved account configuration, actual Relay account bindings, and the
+Relay subscriptions visible for those groups. An unverified Relay member
+identity leaves its subscriptions unknown and excludes those subscription
+rows from the review.
 The preview flags members with unknown, multiple or out-of-scope directory
 memberships for manual review. Other eligible directory users appear as
 candidates. A destination with another plan on the same Relay provider blocks
@@ -1193,7 +1199,9 @@ department history, and advances its baseline revision. It preserves its
 groups, assignments and account configuration and performs zero Relay writes.
 The group representative endpoints grant their existing group-scoped
 permissions. After saving, the dialog separately reports the outcome of
-rechecking subscriptions. A lost save response offers read-only reconciliation.
+rechecking subscriptions and keeps the save receipt visible when another
+operation temporarily blocks that check. A lost save response offers read-only
+reconciliation.
 
 ## Mapping Renewal
 
