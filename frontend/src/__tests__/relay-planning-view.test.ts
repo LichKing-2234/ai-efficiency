@@ -4043,7 +4043,7 @@ describe('RelayPlanningView', () => {
 			})
 			else if (readback === 'pending') relayPlanning.previewRelayMappingRepair.mockReturnValueOnce(savedCheck.promise)
 			else relayPlanning.previewRelayMappingRepair.mockResolvedValueOnce(alignedResponse)
-			const opened = wrapper.getComponent(RelayMappingRepairDialog).vm
+			const opened = wrapper.getComponent(RelayMappingRepairDialog).vm.$.uid
 			await treeButton(wrapper, /^确认保存归属$/).trigger('click')
 			await flushPromises()
 			if (holdSave) {
@@ -4055,7 +4055,7 @@ describe('RelayPlanningView', () => {
 				}))
 				await flushPromises()
 				const dialog = wrapper.get('[data-testid="tree-issue-dialog"]')
-				expect(wrapper.getComponent(RelayMappingRepairDialog).vm).toBe(opened)
+				expect(wrapper.getComponent(RelayMappingRepairDialog).vm.$.uid).toBe(opened)
 				expect(dialog.text()).not.toContain('此方案已有未完成的操作')
 				expect(dialog.text()).not.toContain('归属已保存')
 				if (saveFails) {
@@ -4063,7 +4063,7 @@ describe('RelayPlanningView', () => {
 						? Object.assign(new Error('save conflict'), { response: { status: 409 } })
 						: new Error('save receipt lost'))
 					await flushPromises()
-					expect(wrapper.getComponent(RelayMappingRepairDialog).vm).toBe(opened)
+					expect(wrapper.getComponent(RelayMappingRepairDialog).vm.$.uid).toBe(opened)
 					expect(relayPlanning.previewRelayMappingRepair).toHaveBeenCalledTimes(1)
 					if (readback === 'save-conflict') {
 						expect(wrapper.text()).toContain('归属未保存。请重新预览')
@@ -4086,7 +4086,7 @@ describe('RelayPlanningView', () => {
 				}
 				pendingSave.resolve(saveResponse)
 				await flushPromises()
-				expect(wrapper.getComponent(RelayMappingRepairDialog).vm).toBe(opened)
+				expect(wrapper.getComponent(RelayMappingRepairDialog).vm.$.uid).toBe(opened)
 			}
 			expect(relayPlanning.previewRelayMappingRepair).toHaveBeenCalledTimes(2)
 			expect(relayPlanning.previewRelayMappingRepair.mock.calls[0][1].aborted).toBe(true)
