@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { onBeforeUnmount, ref, watch } from 'vue'
+import { nextTick, onBeforeUnmount, ref, watch } from 'vue'
+import { useRouter } from 'vue-router'
 import { createQuotaResetRequest, getQuotaResetOptions } from '@/api/quotaReset'
 import { captureSessionOwner, readBrowserSession } from '@/auth/browserSession'
 import { usePageOwner } from '@/composables/usePageSession'
@@ -18,12 +19,15 @@ const groups = ref<QuotaResetOptionGroup[] | null>(null)
 const loading = ref(false)
 const submitting = ref(false)
 const auth = useAuthStore()
+const router = useRouter()
 const pageCurrent = usePageOwner()
 let disposed = false
 let owner: (() => boolean) | null = null
+let opener: { button: HTMLButtonElement; current: () => boolean } | null = null
 
 function discard() {
   owner = null
+  opener = null
   groups.value = null
   loading.value = false
   submitting.value = false
@@ -39,8 +43,11 @@ onBeforeUnmount(() => {
   discard()
 })
 
-async function open() {
+async function open(event: MouseEvent) {
   if (!pageCurrent() || loading.value || submitting.value || groups.value) return
+  const button = event.currentTarget
+  const routeAtOpen = router?.currentRoute.value
+  const sessionAtOpen = captureSessionOwner()
   if (!auth.user || auth.token !== readBrowserSession().accessToken) {
     if (!await auth.ensureUser()) {
       if (!disposed) ElMessage.error(t('auth.profileLoadFailed'))
@@ -50,6 +57,15 @@ async function open() {
   }
   const current = captureSessionOwner()
   owner = current
+  const actor = auth.user?.id
+  const role = auth.user?.role
+  opener = button instanceof HTMLButtonElement && sessionAtOpen()
+    ? {
+      button,
+      current: () => current() && router?.currentRoute.value === routeAtOpen
+        && auth.user?.id === actor && auth.user?.role === role,
+    }
+    : null
   loading.value = true
   try {
     const response = await getQuotaResetOptions()
@@ -59,6 +75,21 @@ async function open() {
   } finally {
     if (owner === current) loading.value = false
   }
+}
+
+function close() {
+  if (submitting.value) return
+  const target = opener
+  discard()
+  // The conditional dialog releases its focus trap as it unmounts.
+  void nextTick(() => {
+    if (!target || disposed || owner || !target.current() || !pageCurrent()) return
+    const { button } = target
+    if (document.activeElement === document.body && button.isConnected
+      && !button.matches(':disabled, [aria-disabled="true"]') && !button.closest('[inert]')) {
+      button.focus({ preventScroll: true })
+    }
+  })
 }
 
 async function submit(payload: { group_id: string; reason: string }) {
@@ -111,7 +142,7 @@ async function submit(payload: { group_id: string; reason: string }) {
     open
     :groups="groups"
     :submitting="submitting"
-    @close="!submitting && discard()"
+    @close="close"
     @submit="submit"
   />
 </template>

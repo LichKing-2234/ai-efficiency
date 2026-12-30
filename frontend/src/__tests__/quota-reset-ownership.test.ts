@@ -26,6 +26,7 @@ let decisionGate: Promise<void> | undefined
 let rejected = false
 let profileGate: Promise<void> | undefined
 let createGate: Promise<void> | undefined
+let optionsGate: Promise<void> | undefined
 let admin = false
 let count = 0
 
@@ -38,7 +39,7 @@ function gate() {
 
 beforeEach(() => {
   unavailable = admin = false
-  profileGate = createGate = decisionGate = undefined
+  profileGate = createGate = decisionGate = optionsGate = undefined
   rejected = false
   count = 0
   approval = 2
@@ -58,6 +59,7 @@ beforeEach(() => {
       if (unavailable) throw Object.assign(new Error('Profile unavailable'), { config, response: { status: 503 } })
       data = { id: alice ? 10 : 20, username: actor, email: actor + '@example.com', role: admin && alice ? 'admin' : 'user', auth_source: 'ldap' }
     } else if (url.endsWith('/quota-reset/options')) {
+      if (optionsGate) await optionsGate
       data = { provider_id: 1, groups: [group] }
     } else if (url.endsWith('/usage/dashboard')) {
       data = { configured: true, range: {}, stats: {}, trend: [], models: [] }
@@ -88,7 +90,7 @@ afterEach(() => {
   client.defaults.adapter = original
 })
 
-async function open(path: string, afterHydration = false) {
+async function open(path: string, afterHydration = false, attachTo?: HTMLElement) {
   const pinia = createPinia()
   setActivePinia(pinia)
   const router = createRouter({ history: createMemoryHistory(), routes: [
@@ -100,7 +102,10 @@ async function open(path: string, afterHydration = false) {
   teardown.push(() => disposePinia(pinia), installAuthNavigationGuards(router))
   await router.push(path)
   if (afterHydration) await flushPromises()
-  const wrapper = withTeleportedContent(mount(App, { global: { plugins: [pinia, router] } }))
+  const wrapper = withTeleportedContent(mount(App, {
+    attachTo,
+    global: { plugins: [pinia, router], stubs: attachTo ? { transition: false } : undefined },
+  }))
   await vi.dynamicImportSettled()
   await flushPromises()
   return { wrapper, router }
@@ -110,6 +115,71 @@ const workbench = '/usage/quota-reset'
 const notice = (id: number) => workbench + '?queue=approvals&request_id=' + id
 const launch = '[data-testid="open-quota-reset-request"]'
 const submit = '[data-testid="quota-reset-submit"]'
+
+async function openForFocus(activation: 'keyboard' | 'mouse') {
+  const options = gate()
+  optionsGate = options.promise
+  const { wrapper, router } = await open('/usage', false, document.body)
+  const button = wrapper.get<HTMLButtonElement>(launch).element
+  if (activation === 'keyboard') button.focus()
+  // jsdom does not synthesize the activation click from Enter. detail: 0
+  // uses the same click event that a native keyboard activation delivers.
+  button.dispatchEvent(new MouseEvent('click', { bubbles: true, detail: activation === 'keyboard' ? 0 : 1 }))
+  await flushPromises()
+  expect(button.disabled).toBe(true)
+  // jsdom keeps the disabled button focused. Move focus to a temporary
+  // element and remove it to reproduce Chrome's BODY before trap activation.
+  const temporary = document.createElement('div')
+  temporary.tabIndex = -1
+  document.body.append(temporary)
+  temporary.focus()
+  temporary.remove()
+  expect(document.activeElement).toBe(document.body)
+  options.finish()
+  await flushPromises()
+  const dialog = wrapper.get<HTMLElement>('[role="dialog"]').element
+  expect(dialog.contains(document.activeElement)).toBe(true)
+  return { wrapper, router, button, dialog }
+}
+
+function dismiss(dialog: HTMLElement, dismissal: 'escape' | 'cancel', activation: 'keyboard' | 'mouse') {
+  if (dismissal === 'escape') {
+    dialog.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true }))
+    return
+  }
+  const cancel = dialog.querySelector<HTMLButtonElement>('.el-dialog__footer button')!
+  if (activation === 'keyboard') cancel.focus()
+  cancel.dispatchEvent(new MouseEvent('click', { bubbles: true, detail: activation === 'keyboard' ? 0 : 1 }))
+}
+
+it.each([
+  ['keyboard', 'escape'], ['keyboard', 'cancel'], ['mouse', 'escape'], ['mouse', 'cancel'],
+] as const)('returns focus to the quota trigger after %s activation and %s dismissal', async (activation, dismissal) => {
+  const { wrapper, button, dialog } = await openForFocus(activation)
+  dismiss(dialog, dismissal, activation)
+  await vi.waitFor(() => expect(wrapper.find('[role="dialog"]').exists()).toBe(false), { timeout: 1200, interval: 20 })
+  expect(document.activeElement).toBe(button)
+  expect(reads.filter(url => url.endsWith('/quota-reset/options'))).toHaveLength(1)
+  expect(writes).toEqual([])
+})
+
+it.each(['disabled trigger', 'changed route', 'replaced session'] as const)(
+  'does not focus the original quota trigger after a %s', async (invalidated) => {
+    const { button, dialog, router } = await openForFocus('keyboard')
+    const focus = vi.spyOn(button, 'focus')
+    if (invalidated === 'disabled trigger') button.disabled = true
+    if (invalidated === 'changed route') {
+      await router.push('/usage?focus=other')
+      expect(button.isConnected).toBe(true)
+    }
+    dismiss(dialog, 'cancel', 'keyboard')
+    if (invalidated === 'replaced session') replaceBrowserSession({ accessToken: 'fixture-b', refreshToken: null })
+    await flushPromises()
+    expect(focus).not.toHaveBeenCalled()
+    expect(document.activeElement).not.toBe(button)
+    expect(writes).toEqual([])
+  },
+)
 
 it.each([
   [false, 'approvals', '/user/quota-reset/approvals'],

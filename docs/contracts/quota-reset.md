@@ -25,6 +25,8 @@ a valid request by a bound user return HTTP 422 (`provider_unsupported`) before
 contacting Relay or writing a request.
 
 The personal quota card and `/usage/quota-reset` open the same request dialog.
+Dismissing the dialog without submitting returns focus to the available launch button on
+the same page and session when focus would otherwise return to the document.
 Opening it fetches `GET /api/v1/user/quota-reset/options`. The response includes
 active subscriptions for the bound Relay user with a positive group ID and a
 matching group record, including groups without limits. The picker shows used
