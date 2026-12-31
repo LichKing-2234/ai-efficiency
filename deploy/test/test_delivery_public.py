@@ -873,6 +873,8 @@ class PublicControls(unittest.TestCase):
                               (b"ubuntu-latest", b"self-hosted"), (b"contents: read", b"contents: write"),
                               (b"cache: ", b"cache: true #"), (b"persist-credentials:", b"extra:"),
                               (b"RUNNER_ENVIRONMENT", b"unknown"), (b"test_public_chain_", b"test_disabled_"),
+                              (b"github.base_ref == 'main'", b"github.base_ref != 'main'"),
+                              (b"steps.scope.outputs.docs_only != 'true'", b"false"),
                               (b"actions/checkout@v6", b"example/other@v6"),
                               (source["tool"].encode(), sha("other").encode())):
             changed = raw.replace(original, new, 1)
