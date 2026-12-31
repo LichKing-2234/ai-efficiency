@@ -6,6 +6,7 @@ import { ElDialog, ElPagination } from 'element-plus'
 import DirectoryOffboardingView from '@/views/admin/DirectoryOffboardingView.vue'
 import { setLocale } from '@/i18n'
 import { useWorkItemsStore } from '@/stores/workItems'
+import { clearBrowserSession, replaceBrowserSession } from '@/auth/browserSession'
 import { cleanupTeleportedContent, withTeleportedContent } from './helpers/teleport'
 
 vi.mock('@/api/directory', () => ({
@@ -189,6 +190,311 @@ describe('DirectoryOffboardingView', () => {
     const { wrapper } = await mountOffboarding()
 
     expect(wrapper.find('.el-input').exists()).toBe(true)
+  })
+
+  it.each([
+    ['candidates', 'listDirectoryOffboardingCandidates', 'disable-relay-user-7'],
+    ['whitelist', 'listDirectoryOffboardingWhitelist', 'remove-whitelist-7'],
+    ['disabled', 'listDirectoryDisabledOffboarding', 'restore-relay-user-7'],
+  ])('keeps the displayed %s page accurate and retries the failed destination', async (tab, read, action) => {
+    const pending = deferred<void>()
+    const entry = tab === 'whitelist' ? whitelistEntry : tab === 'disabled' ? disabledEntry : candidate
+    const { wrapper, api, router } = await mountOffboarding(api => {
+      api[read].mockImplementation(({ page }: { page: number }) => Promise.resolve({
+        data: { data: { items: [entry(page + 6, 'user', 'user' + page + '@example.org')], total: 21, page, page_size: 20 } },
+      }))
+    }, '/admin/directory/offboarding?tab=' + tab)
+    const pager = wrapper.getComponent(ElPagination)
+    api[read].mockImplementationOnce(async () => { await pending.promise; throw new Error('Unavailable') })
+    await pager.get('button[aria-label="Go to next page"]').trigger('click')
+    await flushPromises()
+    expect.soft(pager.props('currentPage')).toBe(1)
+    expect.soft(pager.props('disabled')).toBe(true)
+    expect.soft(wrapper.text()).toContain('Showing 1-20 of 21')
+    expect.soft(wrapper.get(`[data-testid="${action}"]`).attributes('disabled')).toBeDefined()
+    pending.resolve()
+    await flushPromises()
+    expect(wrapper.text()).toContain('user1@example.org')
+    expect(router.currentRoute.value.query.page).toBeUndefined()
+    await wrapper.get('[data-testid="offboarding-page-retry"]').trigger('click')
+    await flushPromises()
+    expect(api[read].mock.calls.map(([params]: [{ page: number }]) => params.page)).toEqual([1, 2, 2])
+    expect(wrapper.text()).toContain('user2@example.org')
+    expect(router.currentRoute.value.query.page).toBe('2')
+    router.back()
+    await flushPromises()
+    expect(wrapper.text()).toContain('user1@example.org')
+  })
+
+  it.each([
+    ['candidates', 'listDirectoryOffboardingCandidates'],
+    ['whitelist', 'listDirectoryOffboardingWhitelist'],
+    ['disabled', 'listDirectoryDisabledOffboarding'],
+  ])('uses the submitted %s search for both results and URL while a new draft is typed', async (tab, read) => {
+    const { api, wrapper, router } = await mountOffboarding(undefined, '/admin/directory/offboarding?tab=' + tab)
+    const result = deferred<any>()
+    api[read].mockReturnValueOnce(result.promise)
+    const input = wrapper.get('input[type="search"]')
+    await input.setValue('alice')
+    await input.trigger('keyup', { key: 'Enter' })
+    expect(api[read]).toHaveBeenLastCalledWith({ q: 'alice', page: 1, page_size: 20 })
+    await input.setValue('bob')
+    result.resolve(candidatePage([]))
+    await flushPromises()
+    expect(router.currentRoute.value.query.q).toBe('alice')
+    expect((input.element as HTMLInputElement).value).toBe('bob')
+    expect(api[read]).toHaveBeenCalledTimes(2)
+  })
+
+  it('distinguishes unknown and failed tab totals from a confirmed zero', async () => {
+    const { wrapper, api } = await mountOffboarding(api => {
+      api.listDirectoryOffboardingCandidates.mockResolvedValue(candidatePage([]))
+      api.listDirectoryOffboardingWhitelist.mockRejectedValue(new Error('Unavailable'))
+    })
+    const tab = (name: string) => wrapper.get(`[data-testid="offboarding-tab-${name}"]`)
+    expect(tab('candidates').text()).toContain('0')
+    expect(tab('whitelist').text()).not.toContain('0')
+    expect(tab('disabled').text()).not.toContain('0')
+    await tab('whitelist').trigger('click')
+    await flushPromises()
+    expect(tab('whitelist').text()).not.toContain('0')
+    expect(api.listDirectoryDisabledOffboarding).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    ['whitelist', 'listDirectoryOffboardingWhitelist'],
+    ['disabled', 'listDirectoryDisabledOffboarding'],
+  ])('restores size after a failed %s size change and drops a late page after search', async (tab, read) => {
+    const entry = tab === 'whitelist' ? whitelistEntry : disabledEntry
+    const { wrapper, api, router } = await mountOffboarding(api => {
+      api[read].mockImplementation(({ page, page_size, q }: { page: number; page_size: number; q: string }) => Promise.resolve({
+        data: { data: { items: [entry(9, 'alice', 'alice@example.org')], total: q ? 1 : 120, page, page_size } },
+      }))
+    }, '/admin/directory/offboarding?tab=' + tab + '&page=2')
+    const pager = wrapper.getComponent(ElPagination)
+    expect(pager.props('layout')).toContain('sizes')
+    api[read].mockRejectedValueOnce(new Error('Unavailable'))
+    pager.vm.$emit('size-change', 50)
+    await flushPromises()
+    expect(pager.props('pageSize')).toBe(20)
+    expect(pager.props('currentPage')).toBe(2)
+    await wrapper.get('[data-testid="offboarding-page-retry"]').trigger('click')
+    await flushPromises()
+    expect(router.currentRoute.value.query).toEqual({ tab, page_size: '50' })
+    const slow = deferred<any>()
+    api[read].mockReturnValueOnce(slow.promise)
+    pager.vm.$emit('current-change', 2)
+    await wrapper.get('input[type="search"]').setValue('alice')
+    await wrapper.get(`[data-testid="offboarding-${tab}-search"]`).trigger('click')
+    await flushPromises()
+    slow.resolve({ data: { data: { items: [entry(10, 'bob', 'bob@example.org')], total: 120, page: 2, page_size: 50 } } })
+    await flushPromises()
+    expect(router.currentRoute.value.query).toEqual({ tab, q: 'alice', page_size: '50' })
+    expect(wrapper.text()).not.toContain('bob@example.org')
+    expect(wrapper.text()).toContain('alice@example.org')
+    expect(wrapper.findComponent(ElPagination).exists()).toBe(false)
+  })
+
+  it('withdraws a removed whitelist entry even if readback fails and retries only the read', async () => {
+    const { wrapper, api } = await mountOffboarding(undefined, '/admin/directory/offboarding?tab=whitelist')
+    api.listDirectoryOffboardingWhitelist.mockRejectedValueOnce(new Error('Offline')).mockResolvedValueOnce(whitelistPage([]))
+    await wrapper.get('[data-testid="remove-whitelist-11"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="remove-whitelist-11"]').exists()).toBe(false)
+    await wrapper.get('[data-testid="offboarding-page-retry"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('.el-empty').exists()).toBe(true)
+    expect(api.removeDirectoryOffboardingWhitelist).toHaveBeenCalledTimes(1)
+    expect(api.listDirectoryOffboardingWhitelist).toHaveBeenCalledTimes(3)
+  })
+
+  it('rechecks the current whitelist after returning before a removal completes', async () => {
+    const removed = deferred<void>()
+    const { wrapper, api } = await mountOffboarding(api => {
+      api.removeDirectoryOffboardingWhitelist.mockReturnValueOnce(removed.promise)
+    }, '/admin/directory/offboarding?tab=whitelist')
+    await wrapper.get('[data-testid="remove-whitelist-11"]').trigger('click')
+    await wrapper.get('[data-testid="offboarding-tab-candidates"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-testid="offboarding-tab-whitelist"]').trigger('click')
+    await flushPromises()
+    expect(api.listDirectoryOffboardingWhitelist).toHaveBeenCalledTimes(2)
+    expect(wrapper.get('[data-testid="remove-whitelist-11"]').attributes('disabled')).toBeDefined()
+    api.listDirectoryOffboardingWhitelist.mockResolvedValueOnce(whitelistPage([]))
+    removed.resolve()
+    await flushPromises()
+    expect(wrapper.find('[data-testid="remove-whitelist-11"]').exists()).toBe(false)
+    expect(api.listDirectoryOffboardingWhitelist).toHaveBeenCalledTimes(3)
+    expect(api.removeDirectoryOffboardingWhitelist).toHaveBeenCalledTimes(1)
+  })
+
+  async function returnDuringWhitelistAdd(fail = false) {
+    const pending = deferred<void>()
+    let removed = false
+    const { api, wrapper, router, workItems } = await mountOffboarding(api => {
+      api.listDirectoryOffboardingCandidates.mockImplementation(({ page }: { page: number }) => {
+        const user = page === 2 ? 521 : 501
+        const items = removed && page === 2 ? [] : [candidate(user, 'user' + user, 'user' + user + '@example.org')]
+        return Promise.resolve(candidatePage(items, page, removed ? 20 : 21))
+      })
+      api.addDirectoryOffboardingWhitelist.mockImplementationOnce(async () => {
+        await pending.promise
+        if (fail) throw new Error('Synthetic rejection')
+        removed = true
+      })
+    })
+    await clickOffboardingPage(wrapper, 'next')
+    await wrapper.get('[data-testid="add-whitelist-521"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-testid="offboarding-whitelist-reason"]').setValue('External advisor')
+    await wrapper.get('[data-testid="offboarding-whitelist-submit"]').trigger('click')
+    expect(api.addDirectoryOffboardingWhitelist).toHaveBeenCalledExactlyOnceWith(521, { reason: 'External advisor' })
+    router.back()
+    await flushPromises()
+    expect(wrapper.find('[data-testid="offboarding-whitelist-dialog"]').exists()).toBe(false)
+    await wrapper.get('[data-testid="offboarding-tab-whitelist"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-testid="offboarding-tab-candidates"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="disable-relay-user-501"]').attributes('disabled')).toBeUndefined()
+    expect(wrapper.get('[data-testid="add-whitelist-501"]').attributes('disabled')).toBeUndefined()
+    await clickOffboardingPage(wrapper, 'next')
+    return { api, wrapper, router, workItems, pending }
+  }
+
+  it.each(['add', 'disable'])('blocks a conflicting %s on the same user after returning during a whitelist write', async action => {
+    const { api, wrapper, router, pending } = await returnDuringWhitelistAdd()
+    const button = wrapper.get(action === 'add' ? '[data-testid="add-whitelist-521"]' : '[data-testid="disable-relay-user-521"]')
+    expect.soft(button.attributes('disabled')).toBeDefined()
+    await button.trigger('click')
+    await flushPromises()
+    const confirmation = wrapper.find('[data-testid="confirm-email-521"]')
+    expect.soft(confirmation.exists()).toBe(false)
+    if (confirmation.exists()) {
+      await confirmation.setValue('user521@example.org')
+      await wrapper.get('[data-testid="confirm-disable-relay-user-521"]').trigger('click')
+      await flushPromises()
+    }
+    expect.soft(wrapper.find('[data-testid="offboarding-whitelist-dialog"]').exists()).toBe(false)
+    expect.soft(api.disableDirectoryRelayUser).not.toHaveBeenCalled()
+    pending.resolve()
+    await flushPromises()
+    expect(api.addDirectoryOffboardingWhitelist).toHaveBeenCalledTimes(1)
+    expect(wrapper.find('[data-testid="add-whitelist-521"]').exists()).toBe(false)
+    expect(router.currentRoute.value.query.page).toBeUndefined()
+  })
+
+  it('releases the correct whitelist target on rejection without reusing the dismissed reason', async () => {
+    const { wrapper, api, pending } = await returnDuringWhitelistAdd(true)
+    expect.soft(wrapper.get('[data-testid="disable-relay-user-521"]').attributes('disabled')).toBeDefined()
+    pending.resolve()
+    await flushPromises()
+    expect(wrapper.get('[data-testid="disable-relay-user-521"]').attributes('disabled')).toBeUndefined()
+    await wrapper.get('[data-testid="add-whitelist-521"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get<HTMLTextAreaElement>('[data-testid="offboarding-whitelist-reason"]').element.value).toBe('')
+    expect(wrapper.get('[data-testid="offboarding-whitelist-submit"]').attributes('disabled')).toBeDefined()
+    expect(api.addDirectoryOffboardingWhitelist).toHaveBeenCalledTimes(1)
+  })
+
+  it('keeps a different candidate editable without adopting the first person’s pending reason or error', async () => {
+    const { wrapper, api, pending, router } = await returnDuringWhitelistAdd(true)
+    router.back()
+    await flushPromises()
+    await wrapper.get('[data-testid="add-whitelist-501"]').trigger('click')
+    await flushPromises()
+    const reason = wrapper.get<HTMLTextAreaElement>('[data-testid="offboarding-whitelist-reason"]')
+    expect(reason.element.value).toBe('')
+    expect(reason.attributes('disabled')).toBeUndefined()
+    await reason.setValue('Independent review')
+    pending.resolve()
+    await flushPromises()
+    expect(wrapper.get('[data-testid="offboarding-whitelist-dialog"]').text()).toContain('user501@example.org')
+    expect(reason.element.value).toBe('Independent review')
+    expect(wrapper.text()).not.toContain('Synthetic rejection')
+    await wrapper.get('[data-testid="offboarding-whitelist-submit"]').trigger('click')
+    await flushPromises()
+    expect(api.addDirectoryOffboardingWhitelist).toHaveBeenLastCalledWith(501, { reason: 'Independent review' })
+  })
+
+  it('does not retain a whitelist lock or refresh the new operator after login replacement', async () => {
+    replaceBrowserSession({ accessToken: 'fixture-first', refreshToken: null })
+    try {
+      const { pending, wrapper, workItems } = await returnDuringWhitelistAdd()
+      const invalidate = vi.spyOn(workItems, 'invalidateCounts')
+      wrapper.unmount()
+      replaceBrowserSession({ accessToken: 'fixture-second', refreshToken: null })
+      const next = await mountOffboarding(api => {
+        api.listDirectoryOffboardingCandidates.mockClear()
+        api.listDirectoryOffboardingCandidates.mockResolvedValue(candidatePage([candidate(521, 'alice', 'alice@example.org')]))
+      })
+      await next.wrapper.get('[data-testid="add-whitelist-521"]').trigger('click')
+      await flushPromises()
+      pending.resolve()
+      await flushPromises()
+      expect(invalidate).not.toHaveBeenCalled()
+      expect(next.wrapper.get('[data-testid="offboarding-whitelist-dialog"]').text()).toContain('alice@example.org')
+      expect(next.api.listDirectoryOffboardingCandidates).toHaveBeenCalledTimes(1)
+    } finally {
+      clearBrowserSession()
+    }
+  })
+
+  it.each([
+    ['disable', 'listDirectoryOffboardingCandidates', 'disableDirectoryRelayUser', 'disable-relay-user-7', 'confirm-disable-relay-user-7'],
+    ['add', 'listDirectoryOffboardingCandidates', 'addDirectoryOffboardingWhitelist', 'add-whitelist-7', 'offboarding-whitelist-submit'],
+    ['restore', 'listDirectoryDisabledOffboarding', 'restoreDirectoryOffboardingCandidate', 'restore-relay-user-9', 'confirm-restore-9'],
+  ])('retires stale actions when %s finishes after navigating back', async (action, read, write, start, confirm) => {
+    const done = deferred<void>()
+    const path = '/admin/directory/offboarding' + (action === 'restore' ? '?tab=disabled' : '')
+    const { wrapper, router, api } = await mountOffboarding(api => {
+      api[write].mockReturnValueOnce(done.promise)
+    }, path)
+    await wrapper.get(`[data-testid="${start}"]`).trigger('click')
+    await flushPromises()
+    if (action === 'disable') await wrapper.get('[data-testid="confirm-email-7"]').setValue('bob@example.org')
+    if (action === 'add') await wrapper.get('[data-testid="offboarding-whitelist-reason"]').setValue('External advisor')
+    await wrapper.get(`[data-testid="${confirm}"]`).trigger('click')
+    await router.push({ query: { tab: 'whitelist' } })
+    await flushPromises()
+    router.back()
+    await flushPromises()
+    expect(api[read]).toHaveBeenCalledTimes(2)
+    api[read].mockResolvedValueOnce(candidatePage([]))
+    done.resolve()
+    await flushPromises()
+    expect(api[read]).toHaveBeenCalledTimes(3)
+    expect(api[write]).toHaveBeenCalledTimes(1)
+    expect(wrapper.find(`[data-testid="${start}"]`).exists()).toBe(false)
+    expect(wrapper.find(`[data-testid="${confirm}"]`).exists()).toBe(false)
+  })
+
+  it.each(['search', 'page'])('keeps the next whitelist %s when an earlier removal finishes', async mode => {
+    const removed = deferred<void>()
+    const stale = deferred<any>()
+    const { wrapper, router, api } = await mountOffboarding(api => {
+      api.listDirectoryOffboardingWhitelist.mockResolvedValueOnce(whitelistPage([whitelistEntry(11, 'carol', 'carol@example.com')], 1, 22))
+        .mockReturnValueOnce(stale.promise)
+      api.removeDirectoryOffboardingWhitelist.mockReturnValueOnce(removed.promise)
+    }, '/admin/directory/offboarding?tab=whitelist')
+    await wrapper.get('[data-testid="remove-whitelist-11"]').trigger('click')
+    if (mode === 'page') {
+      await wrapper.getComponent(ElPagination).get('button[aria-label="Go to next page"]').trigger('click')
+    } else {
+      await wrapper.get('input[type="search"]').setValue('alice')
+      await wrapper.get('[data-testid="offboarding-whitelist-search"]').trigger('click')
+    }
+    const page = mode === 'page' ? 2 : 1
+    api.listDirectoryOffboardingWhitelist.mockResolvedValueOnce(whitelistPage([whitelistEntry(12, 'alice', 'alice@example.org')], page, 21))
+    removed.resolve()
+    await flushPromises()
+    stale.resolve(whitelistPage([whitelistEntry(11, 'carol', 'carol@example.com')], page, 22))
+    await flushPromises()
+    expect(api.listDirectoryOffboardingWhitelist).toHaveBeenLastCalledWith({ q: mode === 'page' ? '' : 'alice', page, page_size: 20 })
+    expect(wrapper.find('[data-testid="remove-whitelist-11"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="remove-whitelist-12"]').exists()).toBe(true)
+    expect(router.currentRoute.value.query).toEqual(mode === 'page' ? { tab: 'whitelist', page: '2' } : { tab: 'whitelist', q: 'alice' })
+    expect(api.removeDirectoryOffboardingWhitelist).toHaveBeenCalledTimes(1)
   })
 
   it('renders the search action with Element Plus', async () => {
@@ -547,7 +853,7 @@ describe('DirectoryOffboardingView', () => {
     expect(api.listDirectoryOffboardingCandidates).toHaveBeenLastCalledWith({ q: 'alice', page: 1, page_size: 20 })
   })
 
-  it('clamps the last page and waits for one generation-safe count refresh after disable', async () => {
+  it('clamps the last page and waits for candidates independently of the count refresh after disable', async () => {
     const firstPage = candidate(7, 'bob', 'bob@example.org')
     const lastCandidate = candidate(8, 'carol', 'carol@example.com')
     const reloadedPage = deferred<any>()
@@ -585,11 +891,15 @@ describe('DirectoryOffboardingView', () => {
     await previousLoad
     expect(workItems.totalCount).toBe(1)
     expect(workItems.loading).toBe(true)
+    expect(wrapper.get('[data-testid="confirm-disable-relay-user-8"]').attributes('disabled')).toBeDefined()
 
     reloadedPage.resolve(candidatePage([firstPage], 1, 20))
     await flushPromises()
     expect(wrapper.text()).toContain('bob@example.org')
     expect(workItems.loading).toBe(true)
+    expect(wrapper.find('[data-testid="offboarding-disable-dialog"]').exists()).toBe(false)
+    expect(wrapper.get('[data-testid="disable-relay-user-7"]').attributes('disabled')).toBeUndefined()
+    expect(api.disableDirectoryRelayUser).toHaveBeenCalledTimes(1)
 
     freshCounts.resolve(countsResponse(0))
     await flushPromises()
@@ -597,6 +907,85 @@ describe('DirectoryOffboardingView', () => {
     expect(workItemsApi.getWorkItemCounts).toHaveBeenCalledTimes(3)
     expect(workItems.totalCount).toBe(0)
     expect(workItems.loading).toBe(false)
+  })
+
+  it.each(['remove', 'restore'])('waits for the %s list but never holds another row for the badge', async action => {
+    const { getWorkItemCounts } = await import('@/api/workItems')
+    const badge = deferred<any>()
+    const readback = deferred<any>()
+    vi.mocked(getWorkItemCounts).mockReturnValueOnce(badge.promise)
+    const removing = action === 'remove'
+    const tab = removing ? 'whitelist' : 'disabled'
+    const button = removing ? 'remove-whitelist-' : 'restore-relay-user-'
+    const { wrapper, api, workItems } = await mountOffboarding(undefined, '/admin/directory/offboarding?tab=' + tab)
+    const list = removing ? api.listDirectoryOffboardingWhitelist : api.listDirectoryDisabledOffboarding
+    const write = removing ? api.removeDirectoryOffboardingWhitelist : api.restoreDirectoryOffboardingCandidate
+    list.mockReturnValueOnce(readback.promise)
+    await wrapper.get('[data-testid="' + button + (removing ? 11 : 9) + '"]').trigger('click')
+    await flushPromises()
+    if (!removing) await wrapper.get('[data-testid="confirm-restore-9"]').trigger('click')
+    await flushPromises()
+    expect(write).toHaveBeenCalledTimes(1)
+    expect(list).toHaveBeenCalledTimes(2)
+    expect(getWorkItemCounts).toHaveBeenCalledTimes(1)
+    expect(wrapper.find('[data-testid="' + button + '8"]').exists()).toBe(false)
+    readback.resolve(removing
+      ? whitelistPage([whitelistEntry(8, 'alice', 'alice@example.com')])
+      : disabledPage([disabledEntry(8, 'alice', 'alice@example.com')]))
+    await flushPromises()
+    expect(workItems.loading).toBe(true)
+    expect(wrapper.get('[data-testid="' + button + '8"]').attributes('disabled')).toBeUndefined()
+    badge.resolve(countsResponse(1))
+    await flushPromises()
+    expect(workItems.loading).toBe(false)
+    expect(write).toHaveBeenCalledTimes(1)
+    expect(list).toHaveBeenCalledTimes(2)
+  })
+
+  it('allows the same person after whitelist removal without letting an old badge unlock a new submission', async () => {
+    const { getWorkItemCounts } = await import('@/api/workItems')
+    const firstBadge = deferred<any>()
+    const secondWrite = deferred<any>()
+    vi.mocked(getWorkItemCounts).mockReturnValueOnce(firstBadge.promise).mockResolvedValue(countsResponse(1) as any)
+    let listed = false
+    const { wrapper, api, router } = await mountOffboarding(api => {
+      api.listDirectoryOffboardingCandidates.mockImplementation(async () =>
+        candidatePage(listed ? [] : [candidate(7, 'bob', 'bob@example.org')]))
+      api.listDirectoryOffboardingWhitelist.mockImplementation(async () =>
+        whitelistPage(listed ? [whitelistEntry(7, 'bob', 'bob@example.org')] : []))
+      api.addDirectoryOffboardingWhitelist.mockImplementationOnce(async () => { listed = true })
+        .mockReturnValueOnce(secondWrite.promise)
+      api.removeDirectoryOffboardingWhitelist.mockImplementationOnce(async () => { listed = false })
+    })
+    async function submit(reason: string) {
+      await wrapper.get('[data-testid="add-whitelist-7"]').trigger('click')
+      await flushPromises()
+      await wrapper.get('[data-testid="offboarding-whitelist-reason"]').setValue(reason)
+      await wrapper.get('[data-testid="offboarding-whitelist-submit"]').trigger('click')
+      await flushPromises()
+    }
+    await submit('First exception')
+    await router.push({ query: { tab: 'whitelist' } })
+    await flushPromises()
+    await wrapper.get('[data-testid="remove-whitelist-7"]').trigger('click')
+    await flushPromises()
+    await router.push({ query: {} })
+    await flushPromises()
+    expect(api.removeDirectoryOffboardingWhitelist).toHaveBeenCalledTimes(1)
+    expect(wrapper.get('[data-testid="add-whitelist-7"]').attributes('disabled')).toBeUndefined()
+    await submit('Second exception')
+    firstBadge.resolve(countsResponse(9))
+    await flushPromises()
+    const confirm = wrapper.get('[data-testid="offboarding-whitelist-submit"]')
+    expect(confirm.attributes('disabled')).toBeDefined()
+    await confirm.trigger('click')
+    expect(api.addDirectoryOffboardingWhitelist).toHaveBeenCalledTimes(2)
+    listed = true
+    secondWrite.resolve({ data: { data: { user_id: 7 } } })
+    await flushPromises()
+    expect(getWorkItemCounts).toHaveBeenCalledTimes(3)
+    expect(api.disableDirectoryRelayUser).not.toHaveBeenCalled()
+    expect(wrapper.find('[data-testid="add-whitelist-7"]').exists()).toBe(false)
   })
 
   it('prevents duplicate offboarding actions while disable is in flight', async () => {

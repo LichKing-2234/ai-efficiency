@@ -692,6 +692,58 @@ describe('AdminUsersView', () => {
     expect(wrapper.text()).not.toContain('encrypted-disabled-password-ciphertext')
   })
 
+  it('keeps the user page and its rows together across the department tab', async () => {
+    const { wrapper, router, listAdminUsers } = await mountAdminUsersView('/admin/users?page=2', params => ({
+      items: [userRow(21, 'alice')], total: 21, page: params.page, page_size: params.page_size,
+    }))
+    await selectElementRadio(wrapper, 'admin-users-view-departments')
+    await selectElementRadio(wrapper, 'admin-users-view-users')
+    expect(router.currentRoute.value.query.page).toBe('2')
+    expect(wrapper.get('[data-testid="admin-users-page-range"]').text()).toBe('Showing 21-21 of 21')
+    expect(wrapper.text()).toContain('alice@example.com')
+    expect(listAdminUsers).toHaveBeenCalledTimes(1)
+  })
+
+  it('restores the list matching browser history after visiting a department', async () => {
+    const restored = deferred<any>()
+    let visits = 0
+    const { wrapper, router, listAdminUsers } = await mountAdminUsersView('/admin/users?view=departments&page=2', params => {
+      if (params.department_id) return { items: [userRow(1, 'bob')], total: 1, page: 1 }
+      if (++visits > 1) return restored.promise
+      return { items: [userRow(21, 'alice')], total: 21, page: 2 }
+    })
+    await wrapper.get('[data-testid="admin-users-department-open-dept-alpha"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('bob@example.com')
+    router.back()
+    await flushPromises()
+    await selectElementRadio(wrapper, 'admin-users-view-users')
+    expect(listAdminUsers).toHaveBeenLastCalledWith({ q: '', page: 2, page_size: 20 })
+    expect(wrapper.text()).not.toContain('bob@example.com')
+    expect(wrapper.find('[data-testid="admin-users-list-panel"] .el-empty').exists()).toBe(false)
+    restored.resolve({ items: [userRow(21, 'alice')], total: 21, page: 2 })
+    await flushPromises()
+    expect(wrapper.text()).toContain('alice@example.com')
+    expect(router.currentRoute.value.query.department_id).toBeUndefined()
+    expect(router.currentRoute.value.query.page).toBe('2')
+  })
+
+  it('ends a superseded user load when history returns to departments', async () => {
+    const late = deferred<any>()
+    const { wrapper, router } = await mountAdminUsersView('/admin/users?view=departments', params =>
+      params.department_id ? late.promise : { items: [userRow(1, 'alice')], total: 1, page: 1 })
+    await router.push('/admin/users?department_id=dept-alpha')
+    await flushPromises()
+    router.back()
+    await flushPromises()
+    await selectElementRadio(wrapper, 'admin-users-view-users')
+    late.resolve({ items: [userRow(2, 'bob')], total: 1, page: 1 })
+    await flushPromises()
+    expect(wrapper.get('[data-testid="admin-users-refresh"]').attributes('disabled')).toBeUndefined()
+    expect(wrapper.text()).toContain('alice@example.com')
+    expect(wrapper.text()).not.toContain('bob@example.com')
+  })
+
   it('loads root page 1/25 only on department view entry and drills into the user filter', async () => {
     const {
       wrapper,
@@ -1647,6 +1699,68 @@ describe('AdminUsersView', () => {
     expect(wrapper.get('[data-testid="subscription-review-open"]').attributes('disabled')).toBeUndefined()
     expect(startAdminUserSubscriptionJob).toHaveBeenCalledTimes(1)
     expect(getLatestAdminUserSubscriptionJob).toHaveBeenCalledTimes(3)
+  })
+
+  it.each(['empty', 'running', 'completed'])('rechecks a failed initial job lookup without resubmitting (%s)', async status => {
+    vi.useFakeTimers()
+    const { getLatestAdminUserSubscriptionJob, getAdminUserSubscriptionJob, startAdminUserSubscriptionJob,
+      previewAdminUserSubscriptionJob } = await import('@/api/adminUsers')
+    const retry = deferred<any>()
+    vi.mocked(getLatestAdminUserSubscriptionJob)
+      .mockRejectedValueOnce(new Error('Offline'))
+      .mockReturnValueOnce(retry.promise)
+    const { wrapper, listAdminUsers } = await mountAdminUsersView()
+    await vi.advanceTimersByTimeAsync(3000)
+    expect(getLatestAdminUserSubscriptionJob).toHaveBeenCalledTimes(1)
+    expect(wrapper.text()).toContain('Could not check the latest subscription task')
+    expect(wrapper.text()).not.toContain('Submission status is unknown')
+    expect(wrapper.find('[data-testid="subscription-job"]').exists()).toBe(false)
+    expect(wrapper.get('[data-testid="admin-users-subscription-toggle"]').attributes('aria-expanded')).toBe('true')
+    await selectElementOption(wrapper, 'admin-users-access-status-filter', 'admin-users-access-status-option-disabled')
+    expect(listAdminUsers).toHaveBeenLastCalledWith(expect.objectContaining({ access_status: 'disabled' }))
+    await setElementCheckbox(wrapper, 'select-user-7')
+    expect(wrapper.get('[data-testid="subscription-review-open"]').attributes('disabled')).toBeUndefined()
+
+    const recheck = wrapper.get('[data-testid="subscription-recheck"]')
+    expect(recheck.text()).toBe('Check latest task')
+    await recheck.trigger('click')
+    await recheck.trigger('click')
+    expect(getLatestAdminUserSubscriptionJob).toHaveBeenCalledTimes(2)
+    const task = status === 'empty' ? null : subscriptionJob({ id: 74, status, total_count: 3 })
+    retry.resolve({ data: { data: task } })
+    await flushPromises()
+    expect(wrapper.find('[data-testid="subscription-recheck"]').exists()).toBe(false)
+    expect(wrapper.text()).not.toContain('Could not check the latest subscription task')
+    expect(wrapper.find('[data-testid="subscription-job"]').exists()).toBe(status !== 'empty')
+    expect(wrapper.get('[data-testid="subscription-review-open"]').attributes('disabled') !== undefined).toBe(status === 'running')
+    vi.mocked(getAdminUserSubscriptionJob).mockResolvedValueOnce({
+      data: { data: subscriptionJob({ id: 74, status: 'completed', total_count: 3, processed_count: 3 }) },
+    } as any)
+    await vi.advanceTimersByTimeAsync(1500)
+    if (status === 'running') expect(getAdminUserSubscriptionJob).toHaveBeenCalledExactlyOnceWith(74)
+    else expect(getAdminUserSubscriptionJob).not.toHaveBeenCalled()
+    expect(getLatestAdminUserSubscriptionJob).toHaveBeenCalledTimes(2)
+    expect(startAdminUserSubscriptionJob).not.toHaveBeenCalled()
+    expect(previewAdminUserSubscriptionJob).not.toHaveBeenCalled()
+  })
+
+  it('keeps latest lookup errors retryable and distinguishes a confirmed empty response', async () => {
+    const { getLatestAdminUserSubscriptionJob, startAdminUserSubscriptionJob } = await import('@/api/adminUsers')
+    vi.mocked(getLatestAdminUserSubscriptionJob)
+      .mockRejectedValueOnce(new Error('network'))
+      .mockRejectedValueOnce(new Error('network'))
+      .mockResolvedValueOnce({ data: { data: null } } as any)
+    const { wrapper } = await mountAdminUsersView()
+    const recheck = () => wrapper.get('[data-testid="subscription-recheck"]')
+    await recheck().trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('Could not check the latest subscription task')
+    await recheck().trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="subscription-recheck"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="subscription-checked"]').exists()).toBe(false)
+    expect(getLatestAdminUserSubscriptionJob).toHaveBeenCalledTimes(3)
+    expect(startAdminUserSubscriptionJob).not.toHaveBeenCalled()
   })
 
   it('rechecks progress by job id after a polling failure even if the user changes filters', async () => {

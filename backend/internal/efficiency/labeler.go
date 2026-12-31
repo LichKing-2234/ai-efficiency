@@ -40,6 +40,14 @@ type LabelResult struct {
 	SessionIDs []string `json:"session_ids"`
 }
 
+// LabelPRInTx reads checkpoints and writes the label using the caller's
+// transaction. Labeling only uses local database inputs.
+func (l *Labeler) LabelPRInTx(ctx context.Context, tx *ent.Tx, prRecordID int) (*LabelResult, error) {
+	labeler := *l
+	labeler.entClient = tx.Client()
+	return labeler.LabelPR(ctx, prRecordID)
+}
+
 // LabelPR analyzes a PR record and applies AI labels based on checkpoint-bound tool usage.
 func (l *Labeler) LabelPR(ctx context.Context, prRecordID int) (*LabelResult, error) {
 	pr, err := l.entClient.PrRecord.Query().

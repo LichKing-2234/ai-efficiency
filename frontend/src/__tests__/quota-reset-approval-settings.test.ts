@@ -319,6 +319,116 @@ describe('QuotaResetApprovalSettings', () => {
     expect(wrapper.find('[data-approver-config-list="mobile"]').classes()).not.toContain('overflow-x-auto')
   })
 
+  it('keeps webhook actions unavailable until a successful read and retries only that read', async () => {
+    const pending = deferred<unknown>()
+    api.getQuotaResetNotificationSettings.mockReturnValueOnce(pending.promise)
+    const wrapper = mount(QuotaResetApprovalSettings, { props: { credentials: [] } })
+    await flushPromises()
+
+    const save = '[data-testid="quota-reset-save-notification"]'
+    expect(wrapper.find(save).exists()).toBe(false)
+    expect(wrapper.find('[data-testid="quota-reset-webhook-enabled"]').exists()).toBe(false)
+    expect(wrapper.get('[data-testid="admin-department-picker-trigger"]').attributes('disabled')).toBeUndefined()
+
+    pending.reject(new Error('unavailable'))
+    await flushPromises()
+    expect(wrapper.find(save).exists()).toBe(false)
+    expect(wrapper.text()).toContain('Failed to load Webhook notification')
+    expect(wrapper.text()).not.toContain('Test webhook')
+    expect(api.updateQuotaResetNotificationSettings).not.toHaveBeenCalled()
+
+    await wrapper.get('[data-testid="quota-reset-webhook-error"] button').trigger('click')
+    await flushPromises()
+    expect(api.getQuotaResetNotificationSettings).toHaveBeenCalledTimes(2)
+    expect(api.getQuotaResetApproverConfigs).toHaveBeenCalledTimes(1)
+    expect(api.updateQuotaResetNotificationSettings).not.toHaveBeenCalled()
+    expect(api.testQuotaResetNotificationSettings).not.toHaveBeenCalled()
+    expect(wrapper.find(save).exists()).toBe(true)
+    expect(wrapper.find('[data-testid="quota-reset-webhook-error"]').exists()).toBe(false)
+  })
+
+  it.each([
+    null,
+    {},
+    { enabled: false, auth_type: 'none', channel: 'generic_webhook' },
+    { enabled: true, auth_type: 'bearer_token', channel: 'generic_webhook', url: 'https://hooks.example.com/a' },
+  ])(
+    'does not turn a missing or partial webhook response into an editable disabled configuration (%j)',
+    async (data) => {
+      api.getQuotaResetNotificationSettings.mockResolvedValueOnce({ data: { data } })
+      const wrapper = mount(QuotaResetApprovalSettings, { props: { credentials: [] } })
+      await flushPromises()
+      expect(wrapper.find('[data-testid="quota-reset-save-notification"]').exists()).toBe(false)
+      expect(wrapper.find('[data-testid="quota-reset-webhook-error"]').exists()).toBe(true)
+    },
+  )
+
+  it('applies the saved webhook independently of a slow directory read and allows an explicit disable', async () => {
+    const source = deferred<unknown>()
+    api.getQuotaResetApproverConfigs.mockReturnValueOnce(source.promise)
+    const saved = { enabled: true, channel: 'wecom_group_robot', url: 'https://hooks.example.com/a', auth_type: 'none' }
+    api.getQuotaResetNotificationSettings.mockResolvedValueOnce({ data: { data: saved } })
+    const wrapper = mount(QuotaResetApprovalSettings, { props: { credentials: [] } })
+    await flushPromises()
+
+    const input = wrapper.get('input[data-testid="quota-reset-webhook-url"]')
+    expect((input.element as HTMLInputElement).value).toBe(saved.url)
+    await wrapper.get('[data-testid="quota-reset-webhook-enabled"]').trigger('click')
+    await input.setValue('https://hooks.example.com/b')
+    source.resolve(newSource)
+    await flushPromises()
+    await wrapper.get('[data-testid="quota-reset-save-notification"]').trigger('click')
+    await flushPromises()
+    expect(api.updateQuotaResetNotificationSettings).toHaveBeenCalledWith({
+      ...saved, enabled: false, url: 'https://hooks.example.com/b', credential_id: null,
+    })
+  })
+
+  it('ignores a pending webhook read after a session change', async () => {
+    const pending = deferred<unknown>()
+    api.getQuotaResetNotificationSettings.mockReturnValueOnce(pending.promise)
+    const wrapper = mount(QuotaResetApprovalSettings, { props: { credentials: [] } })
+    await flushPromises()
+    localStorage.setItem('token', 'test-other-session')
+    pending.resolve({ data: { data: { enabled: true, channel: 'generic_webhook', url: 'https://hooks.example.com/a', auth_type: 'none' } } })
+    await flushPromises()
+    expect(wrapper.find('[data-testid="quota-reset-save-notification"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="quota-reset-webhook-url"]').exists()).toBe(false)
+  })
+
+  it('keeps save and test bound to the session that loaded the webhook', async () => {
+    const wrapper = mount(QuotaResetApprovalSettings, { props: { credentials: [] } })
+    await flushPromises()
+    localStorage.setItem('token', 'test-other-session')
+    await wrapper.get('[data-testid="quota-reset-save-notification"]').trigger('click')
+    await wrapper.findAll('button').find(button => button.text() === 'Test webhook')!.trigger('click')
+    expect(api.updateQuotaResetNotificationSettings).not.toHaveBeenCalled()
+    expect(api.testQuotaResetNotificationSettings).not.toHaveBeenCalled()
+  })
+
+  it.each(['success', 'failure'])('locks only the submitted webhook draft until save settles with %s', async result => {
+    const pending = deferred<unknown>()
+    api.updateQuotaResetNotificationSettings.mockReturnValueOnce(pending.promise)
+    const wrapper = mount(QuotaResetApprovalSettings, { props: { credentials: [] } })
+    await flushPromises()
+    const url = wrapper.get<HTMLInputElement>('input[data-testid="quota-reset-webhook-url"]')
+    await url.setValue('https://hooks.example.com/draft')
+    const save = wrapper.get('[data-testid="quota-reset-save-notification"]')
+    await save.trigger('click')
+    expect(url.element.disabled).toBe(true)
+    expect(wrapper.get('[data-testid="quota-reset-webhook-enabled"]').classes()).toContain('is-disabled')
+    expect(wrapper.get('[data-testid="admin-department-picker-trigger"]').attributes('disabled')).toBeUndefined()
+    await save.trigger('click')
+    expect(api.updateQuotaResetNotificationSettings).toHaveBeenCalledTimes(1)
+    if (result === 'failure') pending.reject(new Error('failed'))
+    else pending.resolve({ data: { data: api.updateQuotaResetNotificationSettings.mock.calls[0][0] } })
+    await flushPromises()
+    expect(url.element.disabled).toBe(false)
+    expect(url.element.value).toBe('https://hooks.example.com/draft')
+    await url.setValue('https://hooks.example.com/next')
+    expect(url.element.value).toBe('https://hooks.example.com/next')
+  })
+
   it('saves webhook settings without exposing credential secrets', async () => {
     const wrapper = mount(QuotaResetApprovalSettings, {
       props: {

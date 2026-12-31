@@ -221,6 +221,12 @@ render before the Relay access check. The browser then requests the full
 answer once and replaces the local snapshot. A pending or unavailable
 access check never populates the shared cache or starts browser freshness.
 
+An available Access Group with an existing managed credential clears the
+personal setup item across providers. A credential on a paused group cannot
+clear it when another available group is missing a credential. If no group
+is available, the previous credential-presence rule still applies. Older
+summaries without availability are treated as available.
+
 ### Backend Cache Contract
 
 - Cache keys include the explicit deployment namespace from `redis.namespace`
@@ -236,9 +242,11 @@ access check never populates the shared cache or starts browser freshness.
   acquisition is followed by a second cache read, waiters recover after lease
   expiry, and release uses token-checked compare-and-delete.
 - Redis command failure bypasses Redis and performs one bounded authoritative
-  load through the local flight. Relay-derived degradation remains usable for
-  that response but is not cacheable, so the next request retries the Relay
-  lookup.
+  load through the local flight. Assigned approvals and, for administrators,
+  all actionable approvals and offboarding counts are read before AI access.
+  If Relay fails or exhausts the refresh deadline, live callers receive the
+  revision-checked local counts without a cache write. Local read failures
+  still fail the request and a canceled caller stops waiting.
 - Directory offboarding count and page reads share one PostgreSQL anti-join.
   Badge reads execute only the count path; pages default to 20 rows, cap page
   size at 100, order by username then local user id, and batch-load action
@@ -282,7 +290,10 @@ marked fresh and remain retryable.
 
 After successful current-actor quota cancel/approve/reject/retry operations,
 Directory source updates, newly completed tracked apply runs, or confirmed
-offboarding, the owning view invalidates counts and awaits one forced refresh.
+offboarding, the owning workflow invalidates counts and starts one forced
+refresh. Saving an existing Directory source waits for the source list
+readback. The Work Items store handles the badge refresh independently,
+so a delayed count cannot hold the form lock or delay acknowledgement.
 Source creation, preview, failed apply, and already-completed historical runs do
 not trigger this refresh. The offboarding view consumes the bounded
 `{items,page,page_size,total}` contract, resets search to page 1, clamps an empty

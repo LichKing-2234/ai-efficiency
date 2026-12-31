@@ -315,7 +315,11 @@ The workflow separates business facts from the visible step:
 Provider, credential, model, and Connection Test requests use independent
 monotonic generations. A response from an older provider/group/key/model/
 protocol selection cannot update loading, results, or navigation for the
-current selection.
+current selection. Model discovery starts as soon as the selected group
+has a key. A provider refresh, a new selection, a replacement key or page
+exit cancels the previous model read. Moving between onboarding steps
+keeps that read running. Credential writes and Connection Tests retain
+their own lifetimes.
 
 The workflow owner holds selection, credential, Current Step, model/protocol,
 Connection Test, configuration-method, and stale-response state. Transport,
@@ -528,7 +532,10 @@ remain visible failures. Subscription jobs mutate Relay subscription state;
 they do not edit local user identity.
 
 The synchronous batch and single-user add routes remain compatibility
-surfaces. The current frontend recovers the latest job on entry. A running job
+surfaces. The frontend looks up the latest job on entry. A failed lookup
+shows a warning and a manual latest-job retry. A successful empty response
+clears that warning. Neither outcome submits a job or changes the review
+requirements. The user list and filters remain usable. A running job
 keeps its own progress while the user changes list filters. The page owns
 the in-flight submission and its receipt even if navigating between list
 filters closes the review dialog. A failed poll can

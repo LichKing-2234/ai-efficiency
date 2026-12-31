@@ -63,6 +63,11 @@ page 1. Invalid or unsupported URL values normalize once to allowed values
 without a request/rewrite loop. Default values may be omitted when restoration
 remains deterministic.
 
+In Admin Users the URL page belongs to the user list. Opening the department
+tree preserves that page. Returning to the list reuses matching results
+or reloads the restored filters, page and page size. Opening a department's
+users applies a new filter and starts on page 1.
+
 ### Embedded Collections
 
 Dropdowns, dialogs, settings sections, and per-object collections use compact

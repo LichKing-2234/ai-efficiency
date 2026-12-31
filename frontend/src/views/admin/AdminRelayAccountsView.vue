@@ -57,6 +57,7 @@ const groupsOnly = computed(() => groupCopyMode.value === 'groups-only')
 // A refresh supersedes reads; only context changes invalidate an in-flight copy.
 let comparisonRequest = 0
 let comparisonContext = 0
+let platformReadPending = false
 
 const form = reactive({
   provider_id: 0,
@@ -301,6 +302,7 @@ async function loadConfigurations() {
 }
 
 function handleProviderChange() {
+  platformReadPending = false
   form.platform = ''
   activeTab.value = 'config'
   resetView()
@@ -308,8 +310,16 @@ function handleProviderChange() {
 
 function handlePlatformChange() {
   resetView()
-  void loadConfigurations()
+  platformReadPending = activeTab.value === 'quota'
+  if (!platformReadPending) void loadConfigurations()
 }
+
+// Changing tabs alone preserves the current comparison, including an empty result.
+watch(activeTab, tab => {
+  if (tab !== 'config' || !platformReadPending) return
+  platformReadPending = false
+  void loadConfigurations()
+})
 
 async function setBaseline(accountID: number) {
   if (baselineAccountID.value === accountID) return

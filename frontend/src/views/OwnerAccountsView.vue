@@ -826,10 +826,10 @@ function rowState(account: OwnerAccount) {
   const reviewReset = !!knownUnknown[id]?.reset || unknownFor(account, 'reset_credit')
   const reviewInvite = !!knownUnknown[id]?.invite || unknownFor(account, 'send_invitation')
   const review = reviewReset || reviewInvite
-  const failed = Boolean(usageErrors[id] || quotaErrors[id] || referralErrors[id])
+  const failed = { usage: !!usageErrors[id], quota: !!quotaErrors[id], referral: !!referralErrors[id] }
   const missing = !quota?.observed_at || !referral?.observed_at || !!quota.reset_credits_unknown
     || (!usageLoading.value && !usageFor(id)?.observed_at)
-  const needsUpdate = !review && (missing || oldQuota || oldReferral || failed)
+  const needsUpdate = !review && (missing || oldQuota || oldReferral || failed.usage || failed.quota || failed.referral)
   const wait = cooldownActive(id) ? Math.ceil((Date.parse(cooldowns[id]) - now.value) / 1000) : 0
   const interrupted = !!interruptedOperations[id]
   const running = operations[id]?.status === 'running' && !interrupted

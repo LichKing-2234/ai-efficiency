@@ -296,9 +296,9 @@ export function useAdminUsersWorkflow(options: AdminUsersWorkflowOptions) {
     page: positivePage(options.route.query.page),
     page_size: fullPageSize(options.route.query.page_size),
   })
-  const loadedFilter = ref('')
-  const filterKey = computed(() => JSON.stringify(buildBulkTarget('current_filter').filters))
-  const filteredCount = computed(() => !loading.value && !error.value && loadedFilter.value === filterKey.value ? total.value : null)
+  const loadedQuery = ref('')
+  const userQuery = computed(() => JSON.stringify([buildBulkTarget('current_filter').filters, filters.page, filters.page_size]))
+  const filteredCount = computed(() => !loading.value && !error.value && loadedQuery.value === userQuery.value ? total.value : null)
   const selectedUserIdList = computed(() => Array.from(selectedUserIds.value))
   const selectedCount = computed(() => selectedUserIdList.value.length)
   const allVisibleSelected = computed(() => rows.value.length > 0 && rows.value.every((row) => selectedUserIds.value.has(row.id)))
@@ -336,6 +336,11 @@ export function useAdminUsersWorkflow(options: AdminUsersWorkflowOptions) {
 
   async function loadUsers(preserveResults = false, pushHistory = false) {
     const generation = ++userRequestGeneration
+    if (!preserveResults && loadedQuery.value !== userQuery.value) {
+      rows.value = []
+      total.value = 0
+      loadedQuery.value = ''
+    }
     loading.value = true
     error.value = ''
     try {
@@ -349,15 +354,16 @@ export function useAdminUsersWorkflow(options: AdminUsersWorkflowOptions) {
       if (generation !== userRequestGeneration) return undefined
       rows.value = data.items ?? []
       total.value = data.total ?? 0
-      loadedFilter.value = filterKey.value
       filters.page = data.page ?? filters.page
       filters.page_size = data.page_size ?? filters.page_size
+      loadedQuery.value = userQuery.value
       syncQuery(pushHistory)
       return true
     } catch (requestError) {
       if (generation !== userRequestGeneration) return undefined
       error.value = options.userLoadError(requestError)
       if (!preserveResults) {
+        loadedQuery.value = ''
         rows.value = []
         total.value = 0
       }
@@ -569,9 +575,13 @@ export function useAdminUsersWorkflow(options: AdminUsersWorkflowOptions) {
   }
 
   async function setView(view: AdminUsersViewMode) {
+    // Department pagination is local. The URL page belongs to the user
+    // list, even while the department tree is visible.
     filters.view = view
-    filters.page = 1
     syncQuery(true)
+    if (view === 'users' && !loading.value && loadedQuery.value !== userQuery.value) {
+      await loadUsers()
+    }
     if (view === 'departments' && rootDepartments.value === null && !departmentsLoading.value) {
       await loadRootDepartments(1)
     }
@@ -665,6 +675,7 @@ export function useAdminUsersWorkflow(options: AdminUsersWorkflowOptions) {
     ) return
     Object.assign(filters, next)
     userRequestGeneration += 1
+    loading.value = false
     clearSearchTimer()
     if (next.view === 'departments') {
       resetHierarchy()

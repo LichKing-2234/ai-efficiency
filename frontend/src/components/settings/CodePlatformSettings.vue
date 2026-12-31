@@ -46,7 +46,7 @@ function providerStatusType(status: string) {
   return 'info'
 }
 
-const { loading, failed, load: fetchProviders, current } = useSettingsRead(listProviders, ({ data }) => {
+const { loading, failed, load: fetchProviders, current, ownsSession } = useSettingsRead(listProviders, ({ data }) => {
   const items = Array.isArray(data.data) ? data.data : data.data?.items
   if (!Array.isArray(items)) throw new Error('Missing code platforms')
   providers.value = items
@@ -122,26 +122,23 @@ async function handleSubmit() {
 
   formLoading.value = true
   try {
+    const fields = {
+      name: submitted.name,
+      base_url: submitted.base_url,
+      api_credential_id: submitted.api_credential_id,
+      clone_protocol: submitted.clone_protocol,
+      clone_credential_id: submitted.clone_protocol === 'ssh' ? submitted.clone_credential_id : null,
+    }
+    const sshHost = submitted.ssh_host.trim()
     if (editingId.value) {
-      await updateProvider(editingId.value, {
-        name: form.value.name,
-        base_url: form.value.base_url,
-        ssh_host: form.value.ssh_host.trim(),
-        api_credential_id: form.value.api_credential_id,
-        clone_protocol: form.value.clone_protocol,
-        clone_credential_id: form.value.clone_protocol === 'ssh' ? form.value.clone_credential_id : null,
-      })
+      const previous = providers.value.find(provider => provider.id === editingId.value)
+      const { data } = await updateProvider(editingId.value, { ...fields, ssh_host: sshHost })
+      const changed = previous?.api_credential_id !== (data.data?.api_credential_id ?? fields.api_credential_id)
+        || (previous?.clone_credential_id ?? null) !== (data.data?.clone_credential_id ?? fields.clone_credential_id)
+      if (changed && ownsSession()) settingsResources.invalidateCredentialUsage()
     } else {
-      const data: Record<string, unknown> = {
-        name: form.value.name,
-        type: form.value.type,
-        base_url: form.value.base_url,
-        api_credential_id: form.value.api_credential_id,
-        clone_protocol: form.value.clone_protocol,
-        clone_credential_id: form.value.clone_protocol === 'ssh' ? form.value.clone_credential_id : null,
-      }
-      if (form.value.ssh_host.trim()) data.ssh_host = form.value.ssh_host.trim()
-      await createProvider(data)
+      await createProvider({ ...fields, type: submitted.type, ...(sshHost ? { ssh_host: sshHost } : {}) })
+      if (ownsSession()) settingsResources.invalidateCredentialUsage()
     }
     if (!current()) return
     if (form.value === submitted) showDialog.value = false
@@ -155,11 +152,13 @@ async function handleSubmit() {
 }
 
 async function confirmDelete(id: number, event: MouseEvent, close: (event: MouseEvent) => void) {
-  if (deletingProviderId.value !== null) return
+  if (deletingProviderId.value !== null || !current()) return
 
   deletingProviderId.value = id
   try {
     await deleteProvider(id)
+    if (ownsSession()) settingsResources.invalidateCredentialUsage()
+    if (!current()) return
     confirmingProviderId.value = null
     close(event)
     await fetchProviders()

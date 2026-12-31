@@ -46,10 +46,83 @@ from the old selection. A failed lookup presents a retry for the new selection. 
 and list reads have independent generations. A mutation that completes after
 leaving the workbench cannot refresh the new list from its previous scope.
 
+Opening details and returning to inventory preserves the binding filter,
+provider, scope, page and page size. A failed detail read offers retry for
+that repository without exposing operations or discarding the list context.
+The repair prompt appears only for a bound, active or webhook-failed
+repository with a missing webhook ID or a recorded registration failure.
+An existing ID alone does not verify webhook delivery.
+On the detail page a failed webhook registration remains a failure even
+when the HTTP response succeeds. A confirmed repair requires registration
+and a matching webhook ID on the active bound repository after readback.
+If verification fails, retry reads the repository without replaying the write.
+Changing the saved binding retires the previous provider's repair feedback
+and force-replacement choice, even when the stored webhook ID is unchanged.
+
+Both PR sync reads expose the exact UTC `updated_at` and the server's
+`stale` flag. A queued or running job with no completion timestamp is stale
+only when its last update is more than one hour old. Creation and start
+times do not determine staleness. A read never changes a job.
+
+An ordinary `POST /api/v1/repos/:id/sync-prs` reuses an active job even if
+it is stale. After rechecking the latest job, an administrator can confirm
+`POST /api/v1/repos/:id/pr-sync-job/restart` with `job_id`, the unmodified
+`expected_updated_at` from readback and `confirm` set to true. The server
+serializes starts for this repository. It requires the reviewed job to be
+the only active job and the latest job. Abandonment matches the repository,
+job ID, active status, missing completion time and exact update time at
+write time. A mismatch returns 409 with `pr_sync_job_changed`.
+
+Abandonment and queueing a replacement commit together. Only after commit
+does the server dispatch the new job and return its `job_id`,
+`repo_config_id`, queued status and phase, and `reused` set to false.
+A queued or running worker must still own the job when it writes PR
+records, labels, or usage snapshots. These local writes check the original
+repository binding and active job under locks held through the same
+database commit. Upstream reads happen outside those locks. Restart may
+leave an already-issued upstream read in progress. Once replacement
+commits, the retired job cannot apply those results or change either job's
+status or counts. Other entry points, including webhook processing and
+manual usage refresh, retain their own existing write rules.
+
 On the detail page, PR sync and webhook readback preserve a pending provider
 selection. Saving sends the selected provider. Starting a sync supersedes
 initial job recovery. Leaving the page stops polling and prevents late results
 from scheduling more polls.
+The detail view polls only queued or running jobs. It stops on a terminal
+status or an explicit server stale flag. An ordinary active response from
+an older server continues to be polled without inferring expiry locally.
+A malformed, mismatched or failed read offers a read-only retry. A terminal
+job allows a new explicit start for a bound repository.
+
+For an identified stale job the page warns that work may still be running.
+An administrator must recheck the repository's latest job. The same
+repository, job ID, active status, server stale flag and exact UTC update
+stamp must match before confirmation. A cancelled review cannot be reused.
+A binding or identity change retires the review. Only an explicit confirmation
+sends a restart with the original ID and unmodified timestamp. A conflict
+or unsupported restart cannot fall back to an ordinary start.
+
+Neither write is replayed after an authentication failure. A lost or invalid
+receipt leaves the request unconfirmed in the current view. An explicit
+latest lookup shows a separate observation, including when no task is visible.
+It never attaches that task to the request or polls or restarts on its behalf.
+
+Both `GET /api/v1/repos/:id/pr-sync-job/latest` and
+`GET /api/v1/pr-sync-jobs/:id` report recorded PR write, labeling and usage
+refresh failures as `upsert_failed_prs`, `label_failed_prs` and
+`usage_failed_prs`. A completed job may still have failures. Counts are
+displayed separately because a PR may fail at more than one stage. Zero
+means no recorded failures at that stage. An omitted count in an older
+response is unknown. The detail page shows a warning for a positive count
+and reserves success for three explicit zeros.
+
+Running progress updates are best effort. The worker writes its final
+per-stage counts together with completion, even if an earlier progress
+update failed. Completion without a final snapshot preserves the recorded
+stage counts. A rejected completion write returns an error to the worker
+without another status write. Both read endpoints continue to show the
+last committed state and never repair historical counts.
 
 Finding an existing repo during normal ensure may refresh identity metadata but
 does not overwrite its binding or auto-bind an existing unbound row. Existing

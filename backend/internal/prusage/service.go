@@ -57,6 +57,19 @@ func NewService(entClient *ent.Client) *Service {
 }
 
 func (s *Service) RefreshPR(ctx context.Context, provider scm.SCMProvider, pr *ent.PrRecord) (*Result, error) {
+	return s.refreshPR(ctx, provider, pr, nil)
+}
+
+// RefreshPRWithWriteGuard checks write permission inside the transaction
+// that replaces local snapshots, after all upstream reads have finished.
+func (s *Service) RefreshPRWithWriteGuard(ctx context.Context, provider scm.SCMProvider, pr *ent.PrRecord, guard func(context.Context, *ent.Tx) error) (*Result, error) {
+	if guard == nil {
+		return nil, fmt.Errorf("refresh PR usage: write guard is required")
+	}
+	return s.refreshPR(ctx, provider, pr, guard)
+}
+
+func (s *Service) refreshPR(ctx context.Context, provider scm.SCMProvider, pr *ent.PrRecord, guard func(context.Context, *ent.Tx) error) (*Result, error) {
 	if s == nil || s.entClient == nil {
 		return nil, fmt.Errorf("refresh PR usage: ent client is required")
 	}
@@ -104,6 +117,11 @@ func (s *Service) RefreshPR(ctx context.Context, provider scm.SCMProvider, pr *e
 	defer func() {
 		_ = tx.Rollback()
 	}()
+	if guard != nil {
+		if err := guard(ctx, tx); err != nil {
+			return nil, fmt.Errorf("refresh PR usage: check write guard: %w", err)
+		}
+	}
 
 	if _, err := tx.PRCommitUsageSnapshot.Delete().
 		Where(prcommitusagesnapshot.HasPrRecordWith()).

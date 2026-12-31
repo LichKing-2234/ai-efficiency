@@ -289,6 +289,20 @@ func (s *sub2apiRelay) Authenticate(ctx context.Context, username, password stri
 }
 
 func (s *sub2apiRelay) GetUser(ctx context.Context, userID int64) (*User, error) {
+	user, err := s.GetUserForBinding(ctx, userID)
+	if err != nil || user == nil {
+		return nil, err
+	}
+	if !hasUserGroupFacts(user) {
+		if listed, err := s.getUserFromAdminList(ctx, userID); err == nil && listed != nil && hasUserGroupFacts(listed) {
+			user.AllowedGroups = listed.AllowedGroups
+			user.AllowedGroupIDs = listed.AllowedGroupIDs
+		}
+	}
+	return user, nil
+}
+
+func (s *sub2apiRelay) GetUserForBinding(ctx context.Context, userID int64) (*User, error) {
 	resp, err := s.doAdminRequest(ctx, http.MethodGet, fmt.Sprintf("/api/v1/admin/users/%d", userID), nil)
 	if err != nil {
 		return nil, fmt.Errorf("relay: get user: %w", err)
@@ -318,12 +332,6 @@ func (s *sub2apiRelay) GetUser(ctx context.Context, userID int64) (*User, error)
 		return nil, fmt.Errorf("relay: get user: decode user: %w", err)
 	}
 
-	if !hasUserGroupFacts(&user) {
-		if listed, err := s.getUserFromAdminList(ctx, userID); err == nil && listed != nil && hasUserGroupFacts(listed) {
-			user.AllowedGroups = listed.AllowedGroups
-			user.AllowedGroupIDs = listed.AllowedGroupIDs
-		}
-	}
 	return &user, nil
 }
 

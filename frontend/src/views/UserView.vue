@@ -71,8 +71,8 @@ const onboardingWorkflow = useUserOnboardingWorkflow({
   loadProviders: async () => (await getUserProviders()).data.data ?? null,
   createCredential: async (providerID, groupID) => (await createGroupCredential(providerID, groupID)).data.data ?? null,
   regenerateCredential: async (providerID, groupID) => (await regenerateGroupCredential(providerID, groupID)).data.data ?? null,
-  loadModels: async (providerID, groupID, platform) => (
-    await getUserProviderModels(providerID, groupID, platform)
+  loadModels: async (providerID, groupID, platform, signal) => (
+    await getUserProviderModels(providerID, groupID, platform, signal)
   ).data.data ?? null,
   testConnection: async (providerID, request) => (await testUserProvider(providerID, request)).data.data ?? null,
   message: workflowMessage,

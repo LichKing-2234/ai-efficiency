@@ -15,6 +15,7 @@ import (
 	"github.com/ai-efficiency/backend/ent/repoconfig"
 	"github.com/ai-efficiency/backend/internal/auth"
 	"github.com/ai-efficiency/backend/internal/pkg"
+	"github.com/ai-efficiency/backend/internal/prsync"
 	"github.com/ai-efficiency/backend/internal/prusage"
 	"github.com/ai-efficiency/backend/internal/scm"
 	"github.com/gin-gonic/gin"
@@ -105,6 +106,8 @@ func serializePRSyncJob(job *ent.PRSyncJob) gin.H {
 		"repo_config_id":      job.RepoConfigID,
 		"status":              string(job.Status),
 		"phase":               string(job.Phase),
+		"stale":               prsync.IsStaleSyncJob(job, time.Now().UTC()),
+		"updated_at":          job.UpdatedAt.UTC().Format(time.RFC3339Nano),
 		"current_page":        job.CurrentPage,
 		"page_size":           job.PageSize,
 		"fetched_prs":         job.FetchedPrs,
@@ -113,6 +116,8 @@ func serializePRSyncJob(job *ent.PRSyncJob) gin.H {
 		"created_prs":         job.CreatedPrs,
 		"changed_prs":         job.ChangedPrs,
 		"unchanged_prs":       job.UnchangedPrs,
+		"upsert_failed_prs":   job.UpsertFailedPrs,
+		"label_failed_prs":    job.LabelFailedPrs,
 		"usage_total_prs":     job.UsageTotalPrs,
 		"usage_refreshed_prs": job.UsageRefreshedPrs,
 		"usage_skipped_prs":   job.UsageSkippedPrs,
@@ -350,8 +355,44 @@ func (h *PRHandler) RefreshUsage(c *gin.Context) {
 
 // SyncPRs handles POST /api/v1/repos/:id/sync-prs
 func (h *PRHandler) SyncPRs(c *gin.Context) {
+	h.startPRSync(c, nil)
+}
+
+type restartPRSyncRequest struct {
+	JobID             int    `json:"job_id"`
+	ExpectedUpdatedAt string `json:"expected_updated_at"`
+	Confirm           bool   `json:"confirm"`
+}
+
+// RestartPRSyncJob handles POST /api/v1/repos/:id/pr-sync-job/restart.
+func (h *PRHandler) RestartPRSyncJob(c *gin.Context) {
+	var request restartPRSyncRequest
+	if err := decodeStrictJSON(c, &request); err != nil || request.JobID <= 0 || !request.Confirm {
+		pkg.Error(c, http.StatusBadRequest, "a reviewed PR sync job and explicit confirmation are required")
+		return
+	}
+	updated, err := time.Parse(time.RFC3339Nano, request.ExpectedUpdatedAt)
+	if err != nil || updated.IsZero() || updated.UTC().Format(time.RFC3339Nano) != request.ExpectedUpdatedAt {
+		pkg.Error(c, http.StatusBadRequest, "expected_updated_at must be the exact job timestamp")
+		return
+	}
+	h.startPRSync(c, &reviewedPRSyncJob{id: request.JobID, updatedAt: updated})
+}
+
+type reviewedPRSyncJob struct {
+	id        int
+	updatedAt time.Time
+}
+
+func prSyncJobConflict(c *gin.Context) {
+	pkg.ErrorWithDetails(c, http.StatusConflict, "PR sync job changed, check the latest job", gin.H{
+		"error_code": "pr_sync_job_changed",
+	})
+}
+
+func (h *PRHandler) startPRSync(c *gin.Context, reviewed *reviewedPRSyncJob) {
 	repoID, err := strconv.Atoi(c.Param("id"))
-	if err != nil {
+	if err != nil || repoID <= 0 {
 		pkg.Error(c, http.StatusBadRequest, "invalid id")
 		return
 	}
@@ -365,13 +406,43 @@ func (h *PRHandler) SyncPRs(c *gin.Context) {
 		if handleRepoBindingError(c, err) {
 			return
 		}
+		if reviewed != nil {
+			if ent.IsNotFound(err) {
+				prSyncJobConflict(c)
+				return
+			}
+			pkg.Error(c, http.StatusInternalServerError, "failed to get SCM provider")
+			return
+		}
 		pkg.Error(c, http.StatusInternalServerError, "failed to get SCM provider: "+err.Error())
 		return
 	}
+	if rc == nil || rc.ID != repoID {
+		prSyncJobConflict(c)
+		return
+	}
 
-	job, reused, err := h.syncService.StartSyncJob(c.Request.Context(), scmProvider, rc)
+	var job *ent.PRSyncJob
+	var reused bool
+	if reviewed == nil {
+		job, reused, err = h.syncService.StartSyncJob(c.Request.Context(), scmProvider, rc)
+	} else {
+		job, err = h.syncService.RestartSyncJob(c.Request.Context(), scmProvider, rc, reviewed.id, reviewed.updatedAt)
+	}
+	if errors.Is(err, prsync.ErrSyncJobChanged) {
+		prSyncJobConflict(c)
+		return
+	}
 	if err != nil {
+		if reviewed != nil {
+			pkg.Error(c, http.StatusInternalServerError, "could not confirm PR sync restart")
+			return
+		}
 		pkg.Error(c, http.StatusInternalServerError, "sync failed: "+err.Error())
+		return
+	}
+	if job == nil || job.ID <= 0 || job.RepoConfigID != repoID || (reviewed != nil && job.ID == reviewed.id) {
+		pkg.Error(c, http.StatusInternalServerError, "unexpected PR sync job")
 		return
 	}
 	if !reused {
@@ -381,15 +452,17 @@ func (h *PRHandler) SyncPRs(c *gin.Context) {
 	}
 
 	pkg.Success(c, gin.H{
-		"job_id": job.ID,
-		"status": string(job.Status),
-		"phase":  string(job.Phase),
-		"reused": reused,
+		"job_id":         job.ID,
+		"repo_config_id": job.RepoConfigID,
+		"status":         string(job.Status),
+		"phase":          string(job.Phase),
+		"reused":         reused,
 	})
 }
 
 // GetLatestSyncJobForRepo handles GET /api/v1/repos/:id/pr-sync-job/latest.
 func (h *PRHandler) GetLatestSyncJobForRepo(c *gin.Context) {
+	c.Header("Cache-Control", "private, no-store")
 	repoID, err := strconv.Atoi(c.Param("id"))
 	if err != nil {
 		pkg.Error(c, http.StatusBadRequest, "invalid id")
@@ -410,6 +483,7 @@ func (h *PRHandler) GetLatestSyncJobForRepo(c *gin.Context) {
 
 // GetSyncJob handles GET /api/v1/pr-sync-jobs/:id.
 func (h *PRHandler) GetSyncJob(c *gin.Context) {
+	c.Header("Cache-Control", "private, no-store")
 	id, err := strconv.Atoi(c.Param("id"))
 	if err != nil {
 		pkg.Error(c, http.StatusBadRequest, "invalid id")

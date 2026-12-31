@@ -1,8 +1,13 @@
 import client from './client'
+import { captureSessionOwner } from '@/auth/browserSession'
 import type { ApiResponse } from '@/types'
 import type { RelayPlanningAccountConfiguration } from './relayPlanning'
 
 const path = '/user/relay-accounts'
+let pendingOptions: {
+  current: () => boolean
+  result: Promise<RepresentativeRelayGroup[]>
+} | undefined
 
 export interface RepresentativeRelayGroup {
   provider_id: number
@@ -29,9 +34,28 @@ export interface RepresentativeRelayPool {
   create_api_key_account: boolean
 }
 
-export async function listRepresentativeRelayGroups() {
-  const response = await client.get<ApiResponse<RepresentativeRelayGroup[]>>(`${path}/options`)
-  return response.data.data ?? []
+export async function listRepresentativeRelayGroups(viewActive?: () => boolean) {
+  // The page, sidebar and drawer can mount during the same read. Never
+  // keep settled grants or let a late reply clear a replacement session.
+  if (pendingOptions?.current()) return pendingOptions.result
+  const ownsSession = captureSessionOwner()
+  const current = () => ownsSession() && (viewActive?.() ?? true)
+  const result = client.get<ApiResponse<RepresentativeRelayGroup[]>>(`${path}/options`, {
+    isRequestCurrent: current,
+  }).then(({ data }) => {
+    if (!current()) throw new Error('Representative options are no longer current')
+    // Only a successful list can establish a grant change. A missing body
+    // must not be interpreted as a confirmed empty list.
+    if (!Array.isArray(data.data) || data.data.some(row =>
+      !row?.provider_id || !row.group_id || !row.platform?.trim())) {
+      throw new Error('Missing representative group options')
+    }
+    return data.data
+  }).finally(() => {
+    if (pendingOptions?.current === current) pendingOptions = undefined
+  })
+  pendingOptions = { current, result }
+  return result
 }
 
 export async function getRepresentativeRelayPool(group: RepresentativeRelayGroup) {

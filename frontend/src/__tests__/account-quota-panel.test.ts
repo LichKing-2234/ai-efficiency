@@ -38,6 +38,13 @@ const mockListAccountQuotas = vi.mocked(listAccountQuotas)
 const mockStartSweep = vi.mocked(startAccountQuotaSweep)
 const mockLatestSweep = vi.mocked(getLatestAccountQuotaSweep)
 
+function deferredResponse() {
+  let resolve!: (value: any) => void
+  let reject!: (error: Error) => void
+  const promise = new Promise<any>((yes, no) => { resolve = yes; reject = no })
+  return { promise, resolve, reject }
+}
+
 function makeAccount(overrides: Partial<AccountQuotaAccount> = {}): AccountQuotaAccount {
   return {
     id: 11,
@@ -150,7 +157,7 @@ function cachedSnapshot(): AccountQuotaSnapshot {
 
 describe('AccountQuotaPanel', () => {
   beforeEach(() => {
-    vi.clearAllMocks()
+    vi.resetAllMocks()
   })
 
   afterEach(() => {
@@ -269,6 +276,159 @@ describe('AccountQuotaPanel', () => {
     wrapper.unmount()
   })
 
+  it.each(['completed', 'running', 'empty', 'failed'])(
+    'keeps a confirmed sweep when an older reload settles (%s)', async mode => {
+      vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
+      const old = deferredResponse()
+      const queued = makeSweep({ id: 6, status: 'queued', total_count: 3, success_count: 0, processed_count: 0, finished_at: null })
+      const running = { ...queued, status: 'running', processed_count: 2, success_count: 2 }
+      const done = makeSweep({ id: 6, total_count: 3, success_count: 3, processed_count: 3 })
+      const accounts = [11, 12, 13].map(id => makeItem({ account: { id } }))
+      const page = (sweep: AccountQuotaSweep | null) => ({ data: { data: makePage(accounts, sweep) } }) as any
+      mockListAccountQuotas
+        .mockResolvedValueOnce(page(mode === 'empty' ? null : makeSweep({ id: 4 })))
+        .mockReturnValueOnce(old.promise)
+        .mockResolvedValue(page(done))
+      mockStartSweep.mockResolvedValueOnce({ data: { data: queued } } as any)
+      mockLatestSweep.mockResolvedValueOnce({ data: { data: running } } as any).mockResolvedValue({ data: { data: done } } as any)
+      const wrapper = mountPanel()
+      try {
+        await flushPromises()
+        const reload = wrapper.get('[data-testid="quota-reload"]')
+        const start = wrapper.get<HTMLButtonElement>('[data-testid="quota-refresh-all"]')
+        await reload.trigger('click')
+        expect(start.element.disabled).toBe(false)
+        await start.trigger('click')
+        await flushPromises()
+        await wrapper.get('[data-testid="quota-confirm-start"]').trigger('click')
+        await flushPromises()
+        expect(wrapper.get('[data-testid="quota-progress-counts"]').text()).toContain('0 / 3')
+
+        if (mode === 'failed') old.reject(new Error('old read'))
+        else old.resolve(page(mode === 'empty' ? null : makeSweep({
+          id: 5, status: mode === 'running' ? 'running' : 'completed', total_count: 2,
+        })))
+        await flushPromises()
+        expect(wrapper.get('[data-testid="quota-progress-counts"]').text()).toContain('0 / 3')
+        expect(wrapper.find('[data-testid="quota-error"]').exists()).toBe(false)
+        expect(start.element.disabled).toBe(true)
+        expect(reload.classes()).not.toContain('is-loading')
+        await vi.advanceTimersByTimeAsync(2000)
+        expect(wrapper.get('[data-testid="quota-progress-counts"]').text()).toContain('2 / 3')
+        await vi.advanceTimersByTimeAsync(4000)
+        expect(mockLatestSweep).toHaveBeenCalledTimes(2)
+        expect(mockListAccountQuotas).toHaveBeenCalledTimes(3)
+        expect(mockStartSweep).toHaveBeenCalledTimes(1)
+        expect(start.element.disabled).toBe(false)
+      } finally { wrapper.unmount() }
+    },
+  )
+
+  it.each(['reload', 'poll'])('announces completion once when %s finishes before the other read', async winner => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
+    const pending = deferredResponse()
+    const active = makeSweep({ id: 6, status: 'running', total_count: 3, processed_count: 1, finished_at: null })
+    const done = makeSweep({ id: 6, total_count: 3, processed_count: 3, success_count: 3 })
+    const activePage = { data: { data: makePage([makeItem()], active) } } as any
+    const donePage = { data: { data: makePage([makeItem()], done) } } as any
+    mockListAccountQuotas.mockResolvedValueOnce(activePage)
+      .mockReturnValueOnce(winner === 'poll' ? pending.promise : Promise.resolve(donePage))
+      .mockResolvedValue(donePage)
+    mockLatestSweep.mockReturnValueOnce(winner === 'reload' ? pending.promise : Promise.resolve({ data: { data: done } } as any))
+    const success = vi.spyOn(ElMessage, 'success')
+    const wrapper = mountPanel()
+    try {
+      await flushPromises()
+      const reload = () => wrapper.get('[data-testid="quota-reload"]').trigger('click')
+      if (winner === 'poll') await reload()
+      await vi.advanceTimersByTimeAsync(2000)
+      if (winner === 'reload') await reload()
+      await flushPromises()
+      pending.resolve(winner === 'poll' ? activePage : { data: { data: active } })
+      await flushPromises()
+      await vi.advanceTimersByTimeAsync(4000)
+      expect(wrapper.get('[data-testid="quota-last-sweep"]').text()).toContain('Completed')
+      expect(success).toHaveBeenCalledTimes(1)
+      expect(mockLatestSweep).toHaveBeenCalledTimes(1)
+      expect(mockListAccountQuotas).toHaveBeenCalledTimes(3)
+      expect(mockStartSweep).not.toHaveBeenCalled()
+    } finally { wrapper.unmount() }
+  })
+
+  it('keeps newer progress and accepts a newer task from a subsequent list', async () => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
+    const oldList = deferredResponse()
+    const progress = (id: number, processed: number) => makeSweep({
+      id, status: 'running', total_count: 4, processed_count: processed, success_count: processed, finished_at: null,
+    })
+    const page = (id: number, processed: number) => ({ data: { data: makePage([makeItem()], progress(id, processed)) } }) as any
+    mockListAccountQuotas.mockResolvedValueOnce(page(6, 1)).mockReturnValueOnce(oldList.promise)
+      .mockResolvedValueOnce(page(7, 0))
+    mockLatestSweep.mockResolvedValueOnce({ data: { data: progress(6, 3) } } as any)
+    const wrapper = mountPanel()
+    try {
+      await flushPromises()
+      const label = () => wrapper.get('[data-testid="quota-progress-counts"]').text()
+      await wrapper.get('[data-testid="quota-reload"]').trigger('click')
+      await vi.advanceTimersByTimeAsync(2000)
+      oldList.resolve(page(6, 1))
+      await flushPromises()
+      expect(label()).toContain('3 / 4')
+      await wrapper.get('[data-testid="quota-reload"]').trigger('click')
+      await flushPromises()
+      expect(label()).toContain('0 / 4')
+      expect(mockStartSweep).not.toHaveBeenCalled()
+    } finally { wrapper.unmount() }
+  })
+
+  it('releases an old platform poll without letting its reply affect a new visit', async () => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
+    const oldPoll = deferredResponse()
+    const active = makeSweep({ id: 7, status: 'running', total_count: 4, processed_count: 1, finished_at: null })
+    resolvePage(makePage([makeItem()], active))
+    mockLatestSweep.mockReturnValueOnce(oldPoll.promise)
+      .mockResolvedValueOnce({ data: { data: { ...active, processed_count: 2, success_count: 2 } } } as any)
+    const wrapper = mountPanel()
+    try {
+      await flushPromises()
+      await vi.advanceTimersByTimeAsync(2000)
+      await wrapper.setProps({ platform: 'anthropic' })
+      await wrapper.setProps({ platform: 'openai' })
+      await flushPromises()
+      await vi.advanceTimersByTimeAsync(2000)
+      expect(mockLatestSweep).toHaveBeenCalledTimes(2)
+      oldPoll.resolve({ data: { data: active } })
+      await flushPromises()
+      expect(wrapper.get('[data-testid="quota-progress-counts"]').text()).toContain('2 / 4')
+    } finally { wrapper.unmount() }
+  })
+
+  it('keeps a legitimate concurrent reload after a rejected start without retrying the write', async () => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
+    const reload = deferredResponse()
+    mockListAccountQuotas.mockResolvedValueOnce({ data: { data: makePage([makeItem()]) } } as any)
+      .mockReturnValueOnce(reload.promise)
+    mockStartSweep.mockRejectedValueOnce({ response: { status: 409 } })
+    const wrapper = mountPanel()
+    try {
+      await flushPromises()
+      await wrapper.get('[data-testid="quota-reload"]').trigger('click')
+      await wrapper.get('[data-testid="quota-refresh-all"]').trigger('click')
+      await flushPromises()
+      await wrapper.get('[data-testid="quota-confirm-start"]').trigger('click')
+      await flushPromises()
+      reload.resolve({ data: { data: makePage([makeItem()], makeSweep({
+        id: 7, status: 'running', total_count: 2, processed_count: 1, finished_at: null,
+      })) } })
+      await flushPromises()
+      expect(wrapper.get('[data-testid="quota-progress-counts"]').text()).toContain('1 / 2')
+      expect(wrapper.get<HTMLButtonElement>('[data-testid="quota-refresh-all"]').element.disabled).toBe(true)
+      expect(mockStartSweep).toHaveBeenCalledTimes(1)
+    } finally { wrapper.unmount() }
+    await vi.advanceTimersByTimeAsync(4000)
+    expect(mockLatestSweep).not.toHaveBeenCalled()
+  })
+
   it('renders the sanitized message and reason code of a failed account result', async () => {
     const failedResult = makeResult({
       account_id: 11,
@@ -355,7 +515,7 @@ describe('AccountQuotaPanel', () => {
 
 describe('AdminRelayAccountsView quota tab', () => {
   beforeEach(() => {
-    vi.clearAllMocks()
+    vi.resetAllMocks()
   })
 
   afterEach(() => {
@@ -387,6 +547,66 @@ describe('AdminRelayAccountsView quota tab', () => {
       },
     })
   }
+
+  it.each([
+    { changes: ['anthropic'], expected: ['openai', 'anthropic'] },
+    { changes: ['anthropic', 'openai'], expected: ['openai', 'openai'] },
+  ])('defers configuration reads until returning from quota after $changes', async ({ changes, expected }) => {
+    const adminUsers = await import('@/api/adminUsers') as any
+    const relayPlanning = await import('@/api/relayPlanning') as any
+    const providers = [7, 8].map(id => ({
+      id, name: 'Relay ' + id, display_name: 'Relay ' + id,
+      groups: [
+        { group_id: '42', group_name: 'Group Alpha', platform: 'openai' },
+        { group_id: '43', group_name: 'Group Beta', platform: 'anthropic' },
+      ],
+    }))
+    adminUsers.listAdminUserSubscriptionOptions.mockResolvedValue({ data: { data: { providers } } })
+    const comparison = relayPlanning.listRelayAccountConfigurations
+    const stale = deferredResponse()
+    comparison.mockReturnValueOnce(stale.promise).mockResolvedValue({ data: { data: { items: [], total: 0 } } })
+    resolvePage(makePage([makeItem()]))
+    const wrapper = mountView()
+    const choose = async (platform: string) => {
+      await wrapper.get('[data-testid="platform-select"]').setValue(platform)
+      await flushPromises()
+    }
+    const switchTab = async (tab: 'quota' | 'config') => {
+      await wrapper.get('#tab-' + tab).trigger('click')
+      await flushPromises()
+    }
+    try {
+      await flushPromises()
+      await choose('openai')
+      await switchTab('quota')
+      for (const platform of changes) {
+        await choose(platform)
+        expect(wrapper.get('#pane-config').isVisible()).toBe(false)
+        expect(wrapper.find('[data-testid="quota-platform-hint"]').exists()).toBe(platform !== 'openai')
+      }
+      stale.reject(new Error('previous platform'))
+      await flushPromises()
+      expect(wrapper.text()).not.toContain('previous platform')
+      expect(comparison).toHaveBeenCalledTimes(1)
+
+      await switchTab('config')
+      expect(comparison.mock.calls.map(([params]: [{ platform: string }]) => params.platform)).toEqual(expected)
+      await switchTab('quota')
+      await switchTab('config')
+      expect(comparison).toHaveBeenCalledTimes(2)
+      await switchTab('quota')
+      await choose('anthropic')
+      await wrapper.get('[data-testid="provider-select"]').setValue(8)
+      await flushPromises()
+      expect(comparison).toHaveBeenCalledTimes(2)
+      await choose('openai')
+      expect(comparison).toHaveBeenCalledTimes(3)
+      expect(comparison).toHaveBeenLastCalledWith({ provider_id: 8, platform: 'openai' })
+      expect(wrapper.find('[data-testid="account-quota-panel"]').exists()).toBe(false)
+      expect(mockStartSweep).not.toHaveBeenCalled()
+      expect(relayPlanning.applyRelayAccountConfiguration).not.toHaveBeenCalled()
+    } finally { wrapper.unmount() }
+  })
 
   it('keeps the config tab free of quota calls and lazily mounts the quota panel', async () => {
     const adminUsers = await import('@/api/adminUsers') as any

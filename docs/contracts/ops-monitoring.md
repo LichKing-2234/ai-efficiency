@@ -374,8 +374,10 @@ the projection.
 | Configured concurrency | `concurrency` | `/admin/accounts` (unfiltered scan) |
 
 Only membership and the operator's selected value drive the filter; no
-number from the index is displayed. The index projection also carries `account_id`, which
-is used only to patch the entry after a verified concurrency save.
+number from the index is displayed. The index uses `account_id` to reconcile
+configured limits with account detail reads and verified saves. When a fresh
+index disagrees with a displayed detail, the row asks the operator to reopen
+the group to check the limit. The index never populates the editor.
 
 ### Measured egress probe
 
@@ -520,6 +522,12 @@ the same loaded collection and request state. There is no pagination.
   when that filter is active. Reopen a group to refresh its account list.
   A group failure does not remove, reorder,
   or block any other row's expansion.
+- Within one Provider and window, the latest-started successful group detail
+  read with a known configured limit updates that account's other known
+  limits. Each group retains its own live occupancy, missing fields and
+  observation time. A new editor uses the displayed account limit. An
+  existing editor keeps its draft and warns if the configured limit changes.
+  A save in another group cannot close a failed draft.
 - Account capacity state is scoped to the expansion that started the save:
   switching Provider or window resets it, and an editor closes only after its
   own save is confirmed. Verified capacity updates every open group showing

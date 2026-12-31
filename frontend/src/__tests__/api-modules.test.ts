@@ -15,7 +15,7 @@ vi.mock('@/api/client', () => {
 import client from '@/api/client'
 import { listProviders, createProvider, updateProvider, deleteProvider } from '@/api/scmProvider'
 import { listRelayProviders, createRelayProvider, updateRelayProvider, deleteRelayProvider } from '@/api/relayProvider'
-import { listPRs, getPR, syncPRs, getPRSyncJob, getLatestPRSyncJob, settlePR, refreshPRUsage } from '@/api/pr'
+import { listPRs, getPR, syncPRs, restartPRSyncJob, getPRSyncJob, getLatestPRSyncJob, settlePR, refreshPRUsage } from '@/api/pr'
 import { getDashboard } from '@/api/efficiency'
 import { getSystemVersion, checkSystemUpdate } from '@/api/system'
 import { getUserProviders, createGroupCredential, regenerateGroupCredential, getUserProviderModels, testUserProvider } from '@/api/user'
@@ -195,8 +195,20 @@ describe('pr API', () => {
 
   it('syncPRs starts a PR sync job', async () => {
     mockClient.post.mockResolvedValue({ data: { data: { job_id: 44, status: 'queued', phase: 'queued' } } })
-    await syncPRs(5)
-    expect(mockClient.post).toHaveBeenCalledWith('/repos/5/sync-prs')
+    const current = () => true
+    await syncPRs(5, current)
+    expect(mockClient.post).toHaveBeenCalledWith('/repos/5/sync-prs', undefined, {
+      skipAuthReplay: true, isRequestCurrent: current,
+    })
+  })
+
+  it('preserves the reviewed server timestamp on a non-replayable PR sync restart', async () => {
+    const stamp = '2026-01-02T03:04:05.123456789Z'
+    const current = () => true
+    await restartPRSyncJob(5, 44, stamp, current)
+    expect(mockClient.post).toHaveBeenCalledExactlyOnceWith('/repos/5/pr-sync-job/restart', {
+      job_id: 44, expected_updated_at: stamp, confirm: true,
+    }, { skipAuthReplay: true, isRequestCurrent: current })
   })
 
   it('getPRSyncJob calls GET /pr-sync-jobs/:id', async () => {

@@ -8,9 +8,12 @@ import {
   testQuotaResetNotificationSettings,
   updateQuotaResetNotificationSettings,
 } from '@/api/quotaReset'
+import SettingsLoadError from './SettingsLoadError.vue'
+import { useSettingsRead } from './useSettingsRead'
 import AdminDepartmentPicker from '@/components/admin/AdminDepartmentPicker.vue'
 import { useWideContentLayout } from '@/composables/useMediaQuery'
 import { useI18n } from '@/i18n'
+import { useSettingsResourcesStore } from '@/stores/settingsResources'
 import { quotaResetSettingsMessages } from '@/locales/quotaResetSettings'
 import { createFeatureTranslator } from '@/utils/featureI18n'
 import type {
@@ -57,12 +60,26 @@ const configForm = ref({
   enabled: true,
 })
 
-const notification = ref<QuotaResetNotificationSettings>({
-  enabled: false,
-  channel: 'generic_webhook',
-  url: '',
-  auth_type: 'none',
-  credential_id: null,
+const notification = ref<QuotaResetNotificationSettings | null>(null)
+const settingsResources = useSettingsResourcesStore()
+let savedCredentialID: number | null = null
+const {
+  loading: notificationLoading,
+  failed: notificationFailed,
+  load: reloadNotification,
+  current: notificationCurrent,
+  ownsSession,
+} = useSettingsRead(getQuotaResetNotificationSettings, ({ data }) => {
+  const saved = data.data
+  // A disabled webhook is a valid saved configuration. Missing fields are not.
+  if (!saved || typeof saved.enabled !== 'boolean' || typeof saved.url !== 'string'
+    || !['generic_webhook', 'wecom_group_robot'].includes(saved.channel)
+    || !['none', 'bearer_token'].includes(saved.auth_type)
+    || (saved.auth_type === 'bearer_token' && (!Number.isSafeInteger(saved.credential_id) || (saved.credential_id ?? 0) <= 0))) {
+    throw new Error('Missing webhook configuration')
+  }
+  savedCredentialID = saved.credential_id ?? null
+  notification.value = { ...saved }
 })
 
 const bearerCredentials = computed(() => props.credentials.filter((credential) => credential.kind === 'secret_text'))
@@ -76,37 +93,12 @@ const filteredApproverCandidates = computed(() => {
   return query ? approverCandidates.value.filter((candidate) => approverOptionLabel(candidate).toLowerCase().includes(query)) : approverCandidates.value
 })
 
-onMounted(() => {
-  void loadSettings()
-})
+onMounted(reloadSource)
 
 onBeforeUnmount(() => {
   sourceVersion.value += 1
   candidateGeneration += 1
 })
-
-async function loadSettings() {
-  loading.value = true
-  error.value = ''
-  try {
-    const [, notificationRes] = await Promise.all([
-      verifySource(),
-      getQuotaResetNotificationSettings(),
-    ])
-    notification.value = {
-      enabled: notificationRes.data.data?.enabled ?? false,
-      channel: notificationRes.data.data?.channel ?? 'generic_webhook',
-      url: notificationRes.data.data?.url ?? '',
-      auth_type: notificationRes.data.data?.auth_type ?? 'none',
-      credential_id: notificationRes.data.data?.credential_id ?? null,
-      updated_at: notificationRes.data.data?.updated_at,
-    }
-  } catch {
-    error.value = t('quotaResetSettings.loadFailed')
-  } finally {
-    loading.value = false
-  }
-}
 
 function approverOptionLabel(candidate: QuotaResetApproverCandidate) {
   const name = candidate.display_name || candidate.username || `User #${candidate.user_id}`
@@ -269,6 +261,7 @@ function removeConfig(index: number) {
 }
 
 async function saveNotification() {
+  if (!notification.value || !notificationCurrent() || savingNotification.value) return
   savingNotification.value = true
   message.value = ''
   error.value = ''
@@ -281,31 +274,36 @@ async function saveNotification() {
       credential_id: notification.value.auth_type === 'bearer_token' ? notification.value.credential_id ?? null : null,
     }
     const res = await updateQuotaResetNotificationSettings(payload)
+    const credentialID = res.data.data?.credential_id ?? payload.credential_id ?? null
+    if (credentialID !== savedCredentialID && ownsSession()) settingsResources.invalidateCredentialUsage()
+    if (!notificationCurrent()) return
+    savedCredentialID = credentialID
     notification.value = {
       enabled: res.data.data?.enabled ?? payload.enabled,
       channel: res.data.data?.channel ?? payload.channel,
       url: res.data.data?.url ?? payload.url,
       auth_type: res.data.data?.auth_type ?? payload.auth_type,
-      credential_id: res.data.data?.credential_id ?? payload.credential_id,
+      credential_id: credentialID,
       updated_at: res.data.data?.updated_at,
     }
     message.value = t('quotaResetSettings.notificationSaved')
   } catch {
-    error.value = t('quotaResetSettings.notificationSaveFailed')
+    if (notificationCurrent()) error.value = t('quotaResetSettings.notificationSaveFailed')
   } finally {
     savingNotification.value = false
   }
 }
 
 async function testNotification() {
+  if (!notification.value || !notificationCurrent() || testingNotification.value || savingNotification.value) return
   testingNotification.value = true
   message.value = ''
   error.value = ''
   try {
     await testQuotaResetNotificationSettings()
-    message.value = t('quotaResetSettings.notificationTestSent')
+    if (notificationCurrent()) message.value = t('quotaResetSettings.notificationTestSent')
   } catch (err: any) {
-    error.value = err?.response?.data?.message || err?.message || t('quotaResetSettings.notificationTestFailed')
+    if (notificationCurrent()) error.value = err?.response?.data?.message || err?.message || t('quotaResetSettings.notificationTestFailed')
   } finally {
     testingNotification.value = false
   }
@@ -529,10 +527,18 @@ function approverConfigRowKey(config: QuotaResetApproverConfig) {
 
     <div class="mt-6 border-t border-gray-200 pt-5">
       <h4 class="text-sm font-semibold text-gray-900">{{ t('quotaResetSettings.webhook') }}</h4>
-      <div class="mt-3 grid gap-3 md:grid-cols-2">
+      <p v-if="notificationLoading" role="status">{{ t('settings.loading') }}</p>
+      <SettingsLoadError
+        v-else-if="notificationFailed"
+        data-testid="quota-reset-webhook-error"
+        :resource="t('quotaResetSettings.webhook')"
+        @retry="reloadNotification"
+      />
+      <div v-else-if="notification" class="mt-3 grid gap-3 md:grid-cols-2">
         <label class="flex items-center gap-2 text-sm text-gray-700">
           <ElSwitch
             v-model="notification.enabled"
+            :disabled="savingNotification"
             data-testid="quota-reset-webhook-enabled"
           />
           {{ t('settings.enabled') }}
@@ -541,6 +547,7 @@ function approverConfigRowKey(config: QuotaResetApproverConfig) {
           <span class="text-sm font-medium text-gray-700">{{ t('quotaResetSettings.channel') }}</span>
           <ElSelect
             v-model="notification.channel"
+            :disabled="savingNotification"
             data-testid="quota-reset-webhook-channel"
             class="mt-1 w-full"
             :teleported="false"
@@ -554,6 +561,7 @@ function approverConfigRowKey(config: QuotaResetApproverConfig) {
           <span class="text-sm font-medium text-gray-700">{{ t('quotaResetSettings.webhookURL') }}</span>
           <ElInput
             v-model="notification.url"
+            :disabled="savingNotification"
             data-testid="quota-reset-webhook-url"
             placeholder="https://hooks.example.com/ai-efficiency"
             class="mt-1 w-full"
@@ -561,21 +569,22 @@ function approverConfigRowKey(config: QuotaResetApproverConfig) {
         </label>
         <div class="block">
           <span class="text-sm font-medium text-gray-700">{{ t('quotaResetSettings.authType') }}</span>
-          <ElSelect v-model="notification.auth_type" data-testid="quota-reset-webhook-auth-type" class="mt-1 w-full" :teleported="false" :aria-label="t('quotaResetSettings.authType')">
+          <ElSelect v-model="notification.auth_type" :disabled="savingNotification" data-testid="quota-reset-webhook-auth-type" class="mt-1 w-full" :teleported="false" :aria-label="t('quotaResetSettings.authType')">
             <ElOption value="none" :label="t('quotaResetSettings.authNone')" />
             <ElOption value="bearer_token" :label="t('quotaResetSettings.authBearer')" />
           </ElSelect>
         </div>
         <div class="block">
           <span class="text-sm font-medium text-gray-700">{{ t('quotaResetSettings.credential') }}</span>
-          <ElSelect v-model="notification.credential_id" data-testid="quota-reset-webhook-credential" class="mt-1 w-full" :placeholder="t('settings.selectApiCredential')" :disabled="notification.auth_type !== 'bearer_token'" :teleported="false" :aria-label="t('quotaResetSettings.credential')" clearable>
+          <ElSelect v-model="notification.credential_id" data-testid="quota-reset-webhook-credential" class="mt-1 w-full" :placeholder="t('settings.selectApiCredential')" :disabled="savingNotification || notification.auth_type !== 'bearer_token'" :teleported="false" :aria-label="t('quotaResetSettings.credential')" clearable>
             <ElOption v-for="credential in bearerCredentials" :key="credential.id" :value="credential.id" :label="credentialOptionLabel(credential)" />
           </ElSelect>
         </div>
       </div>
-      <div class="mt-4 flex flex-wrap justify-end gap-2">
+      <div v-if="notification" class="mt-4 flex flex-wrap justify-end gap-2">
         <ElButton
           :loading="testingNotification"
+          :disabled="savingNotification"
           @click="testNotification"
         >
           {{ t('quotaResetSettings.testWebhook') }}

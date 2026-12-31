@@ -85,6 +85,24 @@ describe('UsageGroupQuotaSection range usage and quota window', () => {
     expect(chip.text()).toContain('(60%)')
   })
 
+  it('shows an independent caller measurement when there are no quota rows', async () => {
+    const poolUsage = { status: 'empty', groups: [], user_concurrency: { current_in_use: 0, max_capacity: 20 } }
+    const wrapper = mount(UsageGroupQuotaSection, {
+      props: { quotas: { status: 'empty', groups: [] }, poolUsage },
+    })
+    expect(wrapper.get('[data-testid="usage-user-concurrency"]').text()).toContain('0 / 20')
+    expect(wrapper.find('[data-testid="quota-window-used"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="open-quota-reset-request"]').exists()).toBe(false)
+    expect(wrapper.text()).not.toContain('reusable API keys')
+    await wrapper.setProps({ memberRoute: true })
+    expect(wrapper.text()).toBe('')
+    await wrapper.setProps({ memberRoute: false, poolUsage: { status: 'empty', groups: [] } })
+    expect(wrapper.text()).toBe('')
+    await wrapper.setProps({ poolUsage: { ...poolUsage, user_concurrency_unavailable: true } })
+    expect(wrapper.text()).toBe('')
+    wrapper.unmount()
+  })
+
   it('distinguishes a failed concurrency read from no activity', async () => {
     await setLocale('zh-CN')
     const failed = mount(UsageGroupQuotaSection, {

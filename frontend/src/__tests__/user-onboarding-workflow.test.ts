@@ -206,7 +206,7 @@ describe('useUserOnboardingWorkflow', () => {
     staleModels.resolve({ models: [{ id: 'claude-stale', display_name: 'Claude Stale' }] })
     await Promise.resolve()
 
-    expect(loadModels).toHaveBeenLastCalledWith(2, '42', 'openai')
+    expect(loadModels).toHaveBeenLastCalledWith(2, '42', 'openai', expect.any(AbortSignal))
     expect(workflow.models.value).toEqual([
       { id: 'gpt-current', display_name: 'GPT Current' },
       { id: 'gpt-manual', display_name: 'GPT Manual' },

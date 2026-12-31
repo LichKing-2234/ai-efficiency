@@ -116,6 +116,25 @@ describe('SelectedSubjectSubscriptionRows', () => {
     expect(wrapper.find('[data-subscription-list="mobile"]').classes()).not.toContain('overflow-x-auto')
   })
 
+  it('closes a stale editor and disables both layouts during revalidation', async () => {
+    const wrapper = await mountRows({ props: { subjectUserId: 101, rows: [editableRow] } })
+    const edit = '[data-testid="edit-multiplier-42"]'
+    await wrapper.get(edit).trigger('click')
+    expect(wrapper.findComponent(ElDialog).props('modelValue')).toBe(true)
+    await wrapper.setProps({ refreshing: true })
+    await flushPromises()
+    expect(wrapper.findComponent(ElDialog).exists()).toBe(false)
+    expect(wrapper.get(edit).attributes('disabled')).toBeDefined()
+    matchMediaController.change(false)
+    await flushPromises()
+    expect(wrapper.get(edit).attributes('disabled')).toBeDefined()
+    expect(wrapper.text()).toContain('Monthly usage / quota')
+    expect(wrapper.text()).toContain('$80.00 / $500.00')
+    await wrapper.setProps({ refreshing: false })
+    expect(wrapper.get(edit).attributes('disabled')).toBeUndefined()
+    wrapper.unmount()
+  })
+
   it('keeps Used / Quota in enforcement units when draft multiplier changes', async () => {
     const wrapper = await mountRows({
       props: {
@@ -279,7 +298,7 @@ describe('SelectedSubjectSubscriptionRows', () => {
 
     expect(wrapper.text()).toContain('订阅组')
     const headers = wrapper.findAll('th').map((header) => header.text())
-    expect(headers).toEqual(['组', '状态', '倍率', '已使用 / 配额', '操作'])
+    expect(headers).toEqual(['组', '状态', '倍率', '月周期已用 / 配额', '操作'])
     expect(wrapper.findAll('button').map((button) => button.text())).toContain('编辑')
     expect(wrapper.text()).not.toContain('Subscription groups')
     expect(headers).not.toContain('Group')

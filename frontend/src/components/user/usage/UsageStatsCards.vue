@@ -17,6 +17,9 @@ const props = withDefaults(defineProps<{
   statsPending?: boolean
   previousAverage?: number
   credits?: number | null
+  requestsTarget?: HTMLElement | null
+  recentTarget?: HTMLElement | null
+  hideRecentErrorCard?: boolean
 }>(), {
   hideCost: false,
   loading: false,
@@ -103,13 +106,19 @@ function formatDuration(ms: number): string {
           <p class="mt-1 text-xs text-gray-500">{{ t('usageDashboard.standard') }}: ${{ formatCost(rangeTotals.cost) }}</p>
         </section>
 
-        <section class="rounded-lg border border-gray-200 bg-white p-4 shadow-sm">
-          <p class="text-xs font-medium uppercase text-gray-500">{{ t('usageDashboard.rangeRequests', { range: rangeLabel }) }}</p>
-          <p class="mt-2 text-xl font-semibold sm:text-2xl text-gray-900">
-            {{ formatNumber(rangeTotals.requests) }}
-          </p>
-          <p class="mt-1 text-xs text-gray-500">{{ t('usageDashboard.selectedRange') }}</p>
-        </section>
+        <Teleport :to="props.requestsTarget ?? 'body'" :disabled="!props.requestsTarget">
+          <section data-testid="usage-range-requests" :class="props.requestsTarget
+            ? 'grid grid-cols-2 items-baseline gap-x-3 px-3 py-1'
+            : 'rounded-lg border border-gray-200 bg-white p-4 shadow-sm'">
+            <p :class="props.requestsTarget ? 'text-sm font-medium leading-5 text-slate-700' : 'text-xs font-medium uppercase text-gray-500'">
+              {{ t('usageDashboard.rangeRequests', { range: rangeLabel }) }}
+            </p>
+            <p class="font-semibold text-gray-900" :class="props.requestsTarget ? 'text-right text-base leading-5 tabular-nums' : 'mt-2 text-xl sm:text-2xl'">
+              {{ props.requestsTarget && props.trend.length === 0 ? t('usageDashboard.noRequests') : formatNumber(rangeTotals.requests) }}
+            </p>
+            <p v-if="!props.requestsTarget" class="mt-1 text-xs text-gray-500">{{ t('usageDashboard.selectedRange') }}</p>
+          </section>
+        </Teleport>
 
         <section
           class="rounded-lg border border-gray-200 bg-white p-4 shadow-sm"
@@ -128,30 +137,35 @@ function formatDuration(ms: number): string {
         </section>
       </template>
     </template>
-    <section v-if="!props.loading || props.statsScope" class="rounded-lg border border-gray-200 bg-white p-4 shadow-sm" data-testid="usage-stats-duration">
-      <p class="text-xs font-medium uppercase text-gray-500">
-        {{ t('usageDashboard.avgResponse') }}<span v-if="durationLabel"> · {{ durationLabel }}</span>
-      </p>
-      <template v-if="statsScope === 'all' && previousAverage != null && (statsPending || !stats)">
-        <p class="mt-2 text-xl font-semibold text-gray-900 sm:text-2xl">{{ formatDuration(previousAverage) }}</p>
-        <p v-if="statsPending" class="mt-1 text-xs text-gray-500" role="status">{{ t('usageDashboard.previousAverage') }}</p>
-      </template>
-      <template v-else-if="stats">
-        <p v-if="stats.average_duration_ms != null" class="mt-2 text-xl font-semibold text-gray-900 sm:text-2xl">
-          {{ formatDuration(stats.average_duration_ms) }}
+    <Teleport :to="props.recentTarget ?? 'body'" :disabled="!props.recentTarget">
+      <section v-if="!props.hideRecentErrorCard && (!props.loading || props.statsScope)" :class="props.recentTarget
+        ? 'grid grid-cols-2 items-baseline gap-x-3 px-3 py-1'
+        : 'rounded-lg border border-gray-200 bg-white p-4 shadow-sm'" data-testid="usage-stats-duration">
+        <p :class="props.recentTarget ? 'text-sm font-medium leading-5 text-slate-700' : 'text-xs font-medium uppercase text-gray-500'">
+          {{ t('usageDashboard.avgResponse') }}<span v-if="durationLabel"> · {{ durationLabel }}</span>
         </p>
-        <p v-else class="mt-2 text-base font-medium text-gray-500">
-          {{ 'requests' in stats && stats.requests === 0 ? t('usageDashboard.noRequests') : t('usageDashboard.noTimings') }}
-        </p>
-        <p class="mt-1 text-xs text-gray-500">
-          <span v-if="statsScope === 'all'">{{ t('usageDashboard.recentStats') }} · </span>
-          {{ t('usageDashboard.rpm') }} {{ formatTokenCount(stats.rpm) }} · {{ t('usageDashboard.tpm') }} {{ formatTokenCount(stats.tpm) }}
-        </p>
-      </template>
-      <template v-else>
-        <p class="mt-2 text-xl font-semibold text-gray-400 sm:text-2xl">--</p>
-        <p class="mt-1 text-xs text-gray-500" role="status">{{ statsMessage }}</p>
-      </template>
-    </section>
+        <template v-if="statsScope === 'all' && previousAverage != null && (statsPending || !stats)">
+          <p class="mt-2 text-xl font-semibold text-gray-900 sm:text-2xl">{{ formatDuration(previousAverage) }}</p>
+          <p v-if="statsPending" class="mt-1 text-xs text-gray-500" role="status">{{ t('usageDashboard.previousAverage') }}</p>
+        </template>
+        <template v-else-if="stats">
+          <p v-if="stats.average_duration_ms != null" class="font-semibold text-gray-900"
+            :class="props.recentTarget ? 'text-right text-base leading-5 tabular-nums' : 'mt-2 text-xl sm:text-2xl'">
+            {{ formatDuration(stats.average_duration_ms) }}
+          </p>
+          <p v-else class="font-medium text-gray-500" :class="props.recentTarget ? 'text-right text-sm leading-5' : 'mt-2 text-base'">
+            {{ 'requests' in stats && stats.requests === 0 ? t('usageDashboard.noRequests') : t('usageDashboard.noTimings') }}
+          </p>
+          <p class="text-xs text-gray-500" :class="props.recentTarget ? 'col-span-2 leading-4' : 'mt-1'">
+            <span v-if="statsScope === 'all'">{{ t('usageDashboard.recentStats') }} · </span>
+            {{ t('usageDashboard.rpm') }} {{ formatTokenCount(stats.rpm) }} · {{ t('usageDashboard.tpm') }} {{ formatTokenCount(stats.tpm) }}
+          </p>
+        </template>
+        <template v-else>
+          <p class="mt-2 text-xl font-semibold text-gray-400 sm:text-2xl">--</p>
+          <p class="mt-1 text-xs text-gray-500" role="status">{{ statsMessage }}</p>
+        </template>
+      </section>
+    </Teleport>
   </div>
 </template>

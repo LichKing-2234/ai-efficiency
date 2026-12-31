@@ -2,6 +2,7 @@ import { ref } from 'vue'
 import { defineStore } from 'pinia'
 import { listCredentials } from '@/api/credential'
 import { listDirectorySources } from '@/api/directory'
+import { captureSessionOwner } from '@/auth/browserSession'
 import { registerSessionResourceReset } from '@/stores/sessionResources'
 import type { Credential, DirectorySource } from '@/types'
 
@@ -17,10 +18,16 @@ export const useSettingsResourcesStore = defineStore('settingsResources', () => 
   const credentialsLoading = ref(false)
   const credentialsLoaded = ref(false)
   const credentialsError = ref('')
+  // Binding changes affect usage counts, not the options shown by credential pickers.
+  const credentialUsageRevision = ref(0)
+  let credentialReadRevision = 0
   const directorySources = ref<DirectorySource[]>([])
   const directorySourcesLoading = ref(false)
   const directorySourcesLoaded = ref(false)
   const directorySourcesError = ref('')
+  const directorySourcesRevision = ref(0)
+  const createdDirectorySourceId = ref<number | null>(null)
+  let directoryReadRevision = 0
 
   let credentialsFreshUntil = 0
   let directorySourcesFreshUntil = 0
@@ -33,10 +40,17 @@ export const useSettingsResourcesStore = defineStore('settingsResources', () => 
   let resolveCredentialsForceDrain: (() => void) | null = null
   let resolveDirectorySourcesForceDrain: (() => void) | null = null
   let generation = 0
+  let ownsSession = captureSessionOwner()
 
-  function loadCredentials(options: { force?: boolean } = {}): Promise<void> {
+  function invalidateCredentialUsage() {
+    credentialUsageRevision.value++
+  }
+
+  function loadCredentials(options: { force?: boolean; withUsage?: boolean } = {}): Promise<void> {
+    if (!ownsSession()) resetSettingsResources()
+    const refresh = options.force || (options.withUsage && credentialReadRevision !== credentialUsageRevision.value)
     if (credentialsRequest) {
-      if (!options.force) return credentialsRequest
+      if (!refresh) return credentialsForceDrain ?? credentialsRequest
       credentialsForceRequested = true
       if (!credentialsForceDrain) {
         credentialsForceDrain = new Promise<void>((resolve) => {
@@ -45,7 +59,7 @@ export const useSettingsResourcesStore = defineStore('settingsResources', () => 
       }
       return credentialsForceDrain
     }
-    if (!options.force && credentialsLoaded.value && Date.now() < credentialsFreshUntil) {
+    if (!refresh && credentialsLoaded.value && Date.now() < credentialsFreshUntil) {
       return Promise.resolve()
     }
     return startCredentialsRequest()
@@ -53,24 +67,30 @@ export const useSettingsResourcesStore = defineStore('settingsResources', () => 
 
   function startCredentialsRequest() {
     const requestGeneration = generation
+    credentialReadRevision = credentialUsageRevision.value
     credentialsLoading.value = true
     credentialsError.value = ''
     let request!: Promise<void>
     request = listCredentials()
       .then((response) => {
-        if (requestGeneration !== generation) return
+        if (requestGeneration !== generation || !ownsSession() || credentialsForceRequested) return
         const data = response.data.data
         credentials.value = Array.isArray(data) ? [...data] : []
         credentialsLoaded.value = true
         credentialsFreshUntil = Date.now() + settingsResourceFreshnessMs
       })
       .catch((error: unknown) => {
-        if (requestGeneration !== generation) return
+        if (requestGeneration !== generation || !ownsSession() || credentialsForceRequested) return
         credentialsError.value = errorMessage(error)
         credentialsFreshUntil = 0
       })
       .finally(() => {
         if (credentialsRequest !== request) return
+        // Storage can change before the app processes the session transition.
+        if (!ownsSession()) {
+          resetSettingsResources()
+          return
+        }
         credentialsRequest = null
         if (credentialsForceRequested && requestGeneration === generation) {
           credentialsForceRequested = false
@@ -87,8 +107,9 @@ export const useSettingsResourcesStore = defineStore('settingsResources', () => 
   }
 
   function loadDirectorySources(options: { force?: boolean } = {}): Promise<void> {
-    if (directorySourcesRequest) {
-      if (!options.force) return directorySourcesRequest
+    if (!ownsSession()) resetSettingsResources()
+    if (directorySourcesRequest && directoryReadRevision === directorySourcesRevision.value) {
+      if (!options.force) return directorySourcesForceDrain ?? directorySourcesRequest
       directorySourcesForceRequested = true
       if (!directorySourcesForceDrain) {
         directorySourcesForceDrain = new Promise<void>((resolve) => {
@@ -105,29 +126,39 @@ export const useSettingsResourcesStore = defineStore('settingsResources', () => 
 
   function startDirectorySourcesRequest() {
     const requestGeneration = generation
+    const revision = directorySourcesRevision.value
+    directoryReadRevision = revision
+    directorySourcesForceRequested = false
+    const current = () => requestGeneration === generation && revision === directorySourcesRevision.value && ownsSession()
     directorySourcesLoading.value = true
     directorySourcesError.value = ''
     let request!: Promise<void>
     request = listDirectorySources()
       .then((response) => {
-        if (requestGeneration !== generation) return
-        directorySources.value = [...(response.data.data?.items ?? [])]
+        if (!current() || directorySourcesForceRequested) return
+        const items = response.data.data?.items
+        if (!Array.isArray(items)) throw new Error('Missing directory sources')
+        directorySources.value = [...items]
         directorySourcesLoaded.value = true
         directorySourcesFreshUntil = Date.now() + settingsResourceFreshnessMs
       })
       .catch((error: unknown) => {
-        if (requestGeneration !== generation) return
+        if (!current() || directorySourcesForceRequested) return
         directorySourcesError.value = errorMessage(error)
         directorySourcesFreshUntil = 0
       })
       .finally(() => {
         if (directorySourcesRequest !== request) return
+        if (!ownsSession()) {
+          resetSettingsResources()
+          return
+        }
         directorySourcesRequest = null
-        if (directorySourcesForceRequested && requestGeneration === generation) {
-          directorySourcesForceRequested = false
+        if (directorySourcesForceRequested && current()) {
           void startDirectorySourcesRequest()
           return
         }
+        directorySourcesForceRequested = false
         directorySourcesLoading.value = false
         resolveDirectorySourcesForceDrain?.()
         resolveDirectorySourcesForceDrain = null
@@ -148,12 +179,16 @@ export const useSettingsResourcesStore = defineStore('settingsResources', () => 
     credentialsFreshUntil = 0
   }
 
-  function invalidateDirectorySources() {
+  function invalidateDirectorySources(createdId: number | null = null) {
     directorySourcesFreshUntil = 0
+    createdDirectorySourceId.value = createdId
+    // A late save retires pre-save reads. Only a visible section starts the next GET.
+    directorySourcesRevision.value++
   }
 
   function resetSettingsResources() {
     generation += 1
+    ownsSession = captureSessionOwner()
     credentialsRequest = null
     directorySourcesRequest = null
     credentialsForceRequested = false
@@ -171,6 +206,7 @@ export const useSettingsResourcesStore = defineStore('settingsResources', () => 
     credentialsLoaded.value = false
     credentialsError.value = ''
     directorySources.value = []
+    createdDirectorySourceId.value = null
     directorySourcesLoading.value = false
     directorySourcesLoaded.value = false
     directorySourcesError.value = ''
@@ -183,10 +219,14 @@ export const useSettingsResourcesStore = defineStore('settingsResources', () => 
     credentialsLoading,
     credentialsLoaded,
     credentialsError,
+    credentialUsageRevision,
+    invalidateCredentialUsage,
     directorySources,
     directorySourcesLoading,
     directorySourcesLoaded,
     directorySourcesError,
+    directorySourcesRevision,
+    createdDirectorySourceId,
     loadCredentials,
     loadDirectorySources,
     replaceDirectorySources,

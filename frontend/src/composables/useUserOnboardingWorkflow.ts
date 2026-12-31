@@ -35,7 +35,7 @@ export interface UserOnboardingWorkflowOptions {
   loadProviders: () => Promise<UserProvidersResponse | null>
   createCredential: (providerID: number, groupID: string) => Promise<GroupCredentialMutationResult | null>
   regenerateCredential: (providerID: number, groupID: string) => Promise<GroupCredentialMutationResult | null>
-  loadModels: (providerID: number, groupID: string, platform: string) => Promise<UserProviderModelsResponse | null>
+  loadModels: (providerID: number, groupID: string, platform: string, signal: AbortSignal) => Promise<UserProviderModelsResponse | null>
   testConnection: (providerID: number, request: UserProviderTestRequest) => Promise<UserProviderTestResult | null>
   message: (key: UserOnboardingMessageKey) => string
   errorMessage: (error: unknown, fallbackKey: UserOnboardingMessageKey) => string
@@ -63,6 +63,7 @@ export function useUserOnboardingWorkflow(options: UserOnboardingWorkflowOptions
   let loadGeneration = 0
   let credentialGeneration = 0
   let modelsGeneration = 0
+  let modelRead: AbortController | undefined
   let connectionGeneration = 0
 
   const selectedProvider = computed(() => (
@@ -144,7 +145,6 @@ export function useUserOnboardingWorkflow(options: UserOnboardingWorkflowOptions
     protocol.value = selectedGroup.value?.recommended_protocol
       || selectedGroup.value?.supported_protocols?.[0]
       || ''
-    modelsGeneration += 1
     models.value = []
     model.value = ''
     modelsLoading.value = false
@@ -155,12 +155,19 @@ export function useUserOnboardingWorkflow(options: UserOnboardingWorkflowOptions
     visibleStep.value = 0
   }
 
+  function cancelModelRead() {
+    modelsGeneration += 1
+    modelRead?.abort()
+    modelRead = undefined
+    modelsLoading.value = false
+  }
+
   async function loadModels() {
+    cancelModelRead()
     const provider = selectedProvider.value
     const group = selectedGroup.value
-    const generation = ++modelsGeneration
+    const generation = modelsGeneration
     models.value = []
-    modelsLoading.value = false
     modelsMessage.value = ''
     if (!provider || !group) {
       model.value = ''
@@ -171,9 +178,10 @@ export function useUserOnboardingWorkflow(options: UserOnboardingWorkflowOptions
       modelsMessage.value = options.message('createKeyBeforeModelList')
       return
     }
+    modelRead = new AbortController()
     modelsLoading.value = true
     try {
-      const data = await options.loadModels(provider.id, group.group_id, group.platform)
+      const data = await options.loadModels(provider.id, group.group_id, group.platform, modelRead.signal)
       if (generation !== modelsGeneration) return
       models.value = data?.models ?? []
       const selectedModel = model.value.trim()
@@ -189,11 +197,15 @@ export function useUserOnboardingWorkflow(options: UserOnboardingWorkflowOptions
       model.value = ''
       modelsMessage.value = options.errorMessage(requestError, 'modelLoadFailed')
     } finally {
-      if (generation === modelsGeneration) modelsLoading.value = false
+      if (generation === modelsGeneration) {
+        modelRead = undefined
+        modelsLoading.value = false
+      }
     }
   }
 
   async function load() {
+    cancelModelRead()
     const generation = ++loadGeneration
     credentialGeneration += 1
     credentialLoading.value = false
@@ -391,7 +403,7 @@ export function useUserOnboardingWorkflow(options: UserOnboardingWorkflowOptions
   function dispose() {
     loadGeneration += 1
     credentialGeneration += 1
-    modelsGeneration += 1
+    cancelModelRead()
     connectionGeneration += 1
   }
 

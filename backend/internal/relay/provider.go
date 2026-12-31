@@ -86,6 +86,12 @@ type Provider interface {
 	GetUserUsageDashboard(ctx context.Context, login, password string, params UserUsageDashboardParams) (*UserUsageDashboardResponse, error)
 }
 
+// UserBindingReader preserves GetUser's identity, validation and not-found
+// semantics without looking up missing group relationships in the directory.
+type UserBindingReader interface {
+	GetUserForBinding(ctx context.Context, userID int64) (*User, error)
+}
+
 // PlatformChatCompleter is an optional extension for relay implementations that
 // need platform-native protocol probes instead of a single OpenAI-compatible path.
 type PlatformChatCompleter interface {

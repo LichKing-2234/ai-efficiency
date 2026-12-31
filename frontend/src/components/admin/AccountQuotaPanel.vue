@@ -74,14 +74,11 @@ const includeAutoReset = ref(false)
 let listRequest = 0
 let sweepContext = 0
 let pollTimer: ReturnType<typeof setInterval> | null = null
-let pollInFlight = false
+let pollInFlight: symbol | null = null
 let disposed = false
 
 const isOpenAI = computed(() => props.platform === 'openai')
-const isSweepActive = computed(() => {
-  const status = latestSweep.value?.status
-  return status === 'queued' || status === 'running'
-})
+const isSweepActive = computed(() => activeSweep(latestSweep.value))
 const busy = computed(() => starting.value || isSweepActive.value)
 const eligibleCount = computed(() => items.value.filter((item) => !item.account.auto_reset_credit_enabled).length)
 const selectedCount = computed(() => selectedIDs.value.size)
@@ -125,8 +122,8 @@ const confirmScopeLabel = computed(() => (confirmMode.value === 'all'
   : t('accountQuota.confirmScopeSelected', { count: confirmItems.value.length })))
 const confirmCallsNote = computed(() => t('accountQuota.confirmCallsNote', { count: confirmTargetCount.value }))
 
-function normalizeSweep(value: AccountQuotaSweep | null | undefined): AccountQuotaSweep | null {
-  return value ?? null
+function activeSweep(sweep: AccountQuotaSweep | null) {
+  return sweep?.status === 'queued' || sweep?.status === 'running'
 }
 
 function sweepStatusLabel(status: AccountQuotaSweepStatus): string {
@@ -147,6 +144,7 @@ function sweepStatusLabel(status: AccountQuotaSweepStatus): string {
 }
 
 function stopPolling() {
+  pollInFlight = null
   if (pollTimer != null) {
     clearInterval(pollTimer)
     pollTimer = null
@@ -162,27 +160,36 @@ function ensurePolling() {
 
 async function pollLatestSweep() {
   if (disposed || pollInFlight || !isOpenAI.value || !props.providerId) return
-  const context = sweepContext
-  pollInFlight = true
+  const request = Symbol()
+  pollInFlight = request
   try {
     const response = await getLatestAccountQuotaSweep({ provider_id: props.providerId })
-    if (disposed || context !== sweepContext) return
-    applySweep(normalizeSweep(response.data.data), { announceTerminal: true })
+    if (disposed || pollInFlight !== request) return
+    applySweep(response.data.data ?? null)
   } catch {
     // A transient poll failure keeps the interval alive; the next tick retries.
   } finally {
-    pollInFlight = false
+    if (pollInFlight === request) pollInFlight = null
   }
 }
 
-function applySweep(next: AccountQuotaSweep | null, options: { announceTerminal?: boolean } = {}) {
+function applySweep(next: AccountQuotaSweep | null, fromStart = false) {
+  const previous = latestSweep.value
+  const wasActive = isSweepActive.value
+  // Both GETs return the provider's latest sweep by ID. Their replies can cross.
+  if (previous && (!next || next.id < previous.id)) return
+  if (next && previous?.id === next.id && activeSweep(next)) {
+    if (!wasActive || next.processed_count < previous.processed_count) return
+    if (previous.status === 'running' && next.status === 'queued') return
+  }
+  if (previous?.id !== next?.id) stopPolling()
   latestSweep.value = next
   if (isSweepActive.value) {
     ensurePolling()
     return
   }
   stopPolling()
-  if (options.announceTerminal && next) finishSweep(next)
+  if (next && (wasActive || (fromStart && previous?.id !== next.id))) finishSweep(next)
 }
 
 function finishSweep(sweep: AccountQuotaSweep) {
@@ -238,9 +245,7 @@ async function loadList() {
     const page = response.data.data
     items.value = page?.items ?? []
     pruneSelection()
-    const pageSweep = normalizeSweep(page?.latest_sweep)
-    // Do not drop a locally tracked running sweep when the page read predates it.
-    if (pageSweep != null || !isSweepActive.value) applySweep(pageSweep)
+    applySweep(page?.latest_sweep ?? null)
   } catch (err: any) {
     if (disposed || request !== listRequest) return
     items.value = []
@@ -300,17 +305,23 @@ async function confirmStart() {
   if (confirmMode.value === 'selected') payload.account_ids = targets.map((item) => item.account.id)
   if (includeAutoReset.value) payload.include_auto_reset = true
   const context = sweepContext
+  const previousList = listRequest
   starting.value = true
   try {
     const response = await startAccountQuotaSweep(payload)
     if (disposed || context !== sweepContext) return
     confirmOpen.value = false
-    applySweep(normalizeSweep(response.data.data), { announceTerminal: true })
+    // A reload already pending at confirmation cannot invalidate this receipt.
+    if (response.data.data && previousList === listRequest) {
+      ++listRequest
+      loading.value = false
+    }
+    applySweep(response.data.data ?? null, true)
   } catch (err: any) {
     if (disposed || context !== sweepContext) return
     ElMessage.error(err?.response?.data?.message || err?.message || t('accountQuota.sweepStartFailed'))
   } finally {
-    if (!disposed) starting.value = false
+    if (!disposed && context === sweepContext) starting.value = false
   }
 }
 

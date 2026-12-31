@@ -1,5 +1,7 @@
 export const quotaResetMessages = {
   'en-US': {
+    'quotaReset.requester': 'Requester',
+    'quotaReset.commentBlank': 'Spaces alone do not count. Enter a reason for your decision.',
     'quotaReset.drafts': 'Other drafts are kept until you close this dialog.',
     'quotaReset.backToGroup': 'Back to {name}',
     'quotaReset.submitFor': 'Submit for {name}',
@@ -29,6 +31,8 @@ export const quotaResetMessages = {
     'quotaReset.adminApprovalNotice': 'This skips the remaining approvals and starts the quota reset immediately.',
   },
   'zh-CN': {
+    'quotaReset.requester': '申请人',
+    'quotaReset.commentBlank': '审批意见不能只填空白，请说明原因。',
     'quotaReset.drafts': '其他组的理由已暂存，关闭窗口后清除。',
     'quotaReset.backToGroup': '返回 {name}',
     'quotaReset.submitFor': '为 {name} 提交申请',

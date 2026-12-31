@@ -1,3 +1,4 @@
+import type { RepoSyncMessageKey } from './repoSync'
 import type { RelayPlanningMessageKey } from './relayPlanning'
 import type { DirectoryOffboardingMessageKey } from './directoryOffboarding'
 import type { OpsMonitoringMessageKey } from './opsMonitoring'
@@ -234,7 +235,7 @@ const enUS = {
   'quotaReset.reject': 'Reject',
   'quotaReset.approveTitle': 'Approve quota reset',
   'quotaReset.rejectTitle': 'Reject quota reset',
-  'quotaReset.decisionComment': 'Approval comment',
+  'quotaReset.decisionComment': 'Approval comment (required)',
   'quotaReset.decisionCommentPlaceholder': 'Record the reason for this decision.',
   'quotaReset.workflow': 'Approval progress',
   'quotaReset.adminFallback': 'Admin fallback',
@@ -472,7 +473,7 @@ const enUS = {
   'teamUsage.multiplierHelp': "Future requests will consume this quota at {multiplier}x speed. It does not change this member's quota limit or recalculate existing Used / Quota values.",
   'teamUsage.multiplier': 'Multiplier',
   'teamUsage.multiplierUnavailable': 'Multiplier unavailable',
-  'teamUsage.usedOverQuota': 'Used / Quota',
+  'teamUsage.usedOverQuota': 'Monthly usage / quota',
   'teamUsage.editMultiplier': 'Edit',
   'teamUsage.close': 'Close',
   'teamUsage.setMultiplier': 'Set',
@@ -728,6 +729,7 @@ const enUS = {
   'repos.invalidUrl': 'Please enter a valid repo URL',
   'repos.addFailed': 'Failed to add repo',
   'repoDetail.backToRepos': 'Back to Repos',
+  'repoDetail.loadFailed': 'Could not load details for repository #{id}.',
   'repoDetail.syncPrs': 'Sync PRs',
   'repoDetail.syncing': 'Syncing...',
   'repoDetail.syncDisabledUnbound': 'Bind this repository to a code platform before syncing PRs.',
@@ -753,7 +755,7 @@ const enUS = {
   'repoDetail.bound': 'Bound',
   'repoDetail.unbound': 'Unbound',
   'repoDetail.needsBinding': 'Needs binding',
-  'repoDetail.bindingUnboundHelp': 'This repo was auto-discovered by ae-cli and still needs a code platform binding.',
+  'repoDetail.bindingUnboundHelp': 'Select a code platform and save the binding before syncing PRs.',
   'repoDetail.bindingBoundHelp': 'This repo is currently bound to a code platform.',
   'repoDetail.saveBinding': 'Save Binding',
   'repoDetail.clearBinding': 'Clear Binding',
@@ -799,18 +801,24 @@ const enUS = {
   'repoDetail.usageUnknownHelp': 'The system has not determined a specific usage state yet.',
   'repoDetail.prSyncJobMissing': 'PR sync job was not created',
   'repoDetail.syncFailed': 'Failed to sync PRs',
+  'repoDetail.syncCancelled': 'PR sync was cancelled.',
+  'repoDetail.syncAbandoned': 'PR sync stopped because no progress was recorded for over an hour. You can start a new sync.',
   'repoDetail.syncProgressFailed': 'Failed to load PR sync progress',
   'repoDetail.syncCompleted': 'Sync completed: {created} created, {changed} changed, {unchanged} unchanged',
+  'repoDetail.syncFailureCounts': 'PR updates failed {upsert} · Labeling failed {label} · Usage refresh failed {usage}',
+  'repoDetail.syncFailuresUnknown': 'A dash means the server did not report that count.',
   'repoDetail.syncStatusSummary': 'Sync {status}',
   'repoDetail.bindingSaved': 'Code platform binding saved',
   'repoDetail.bindingSaveFailed': 'Failed to save code platform binding',
   'repoDetail.repairWebhook': 'Repair webhook',
   'repoDetail.webhookRepairing': 'Repairing webhook...',
   'repoDetail.webhookRepairNeeded': 'Webhook is missing or failed for this bound repository.',
+  'repoDetail.webhookRequiresBinding': 'Bind a code platform before repairing the webhook.',
   'repoDetail.forceReplaceWebhook': 'Force replace',
   'repoDetail.webhookRepaired': 'Webhook repaired',
   'repoDetail.webhookRepairComplete': 'Webhook repair complete',
   'repoDetail.webhookRepairFailed': 'Webhook repair failed',
+  'repoDetail.webhookUnverified': 'Could not verify the webhook repair. Retry checks the repository without resubmitting the repair.',
   'repoDetail.phaseQueued': 'Queued',
   'repoDetail.phaseFetchingPrs': 'Fetching PRs',
   'repoDetail.phaseUpsertingPrs': 'Updating PRs',
@@ -1161,6 +1169,7 @@ export type MessageKey =
   | OnboardingMessageKey
   | UsageReadMessageKey
   | AdminReviewMessageKey
+  | RepoSyncMessageKey
 export type Messages = { readonly [Key in keyof typeof enUS]: string }
 
 export default enUS

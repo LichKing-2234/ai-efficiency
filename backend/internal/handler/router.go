@@ -460,6 +460,7 @@ func setupRouter(
 		adminRepoGroup.GET("/:id/prs", prHandler.ListByRepo)
 		adminRepoGroup.POST("/:id/sync-prs", prHandler.SyncPRs)
 		adminRepoGroup.GET("/:id/pr-sync-job/latest", prHandler.GetLatestSyncJobForRepo)
+		adminRepoGroup.POST("/:id/pr-sync-job/restart", prHandler.RestartPRSyncJob)
 	}
 
 	// PRs

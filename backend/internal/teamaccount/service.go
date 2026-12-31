@@ -1084,13 +1084,37 @@ func (s *Service) listManagers(ctx context.Context, accountID int) ([]Manager, e
 	if err != nil {
 		return nil, fmt.Errorf("list managers: %w", err)
 	}
-	out := make([]Manager, 0, len(rows))
+	if len(rows) == 0 {
+		return []Manager{}, nil
+	}
+
+	ids := make([]int, 0, len(rows))
+	roles := make(map[int]string, len(rows))
 	for _, row := range rows {
-		u, err := s.client.User.Get(ctx, row.UserID)
-		if err != nil {
-			continue
+		ids = append(ids, row.UserID)
+		roles[row.UserID] = string(row.Role)
+	}
+	users, err := s.client.User.Query().Where(entuser.IDIn(ids...)).
+		Select(entuser.FieldID, entuser.FieldUsername, entuser.FieldEmail).All(ctx)
+	if err != nil {
+		if len(ids) == 1 || ctx.Err() != nil {
+			return []Manager{}, nil
 		}
-		out = append(out, Manager{UserID: row.UserID, Username: u.Username, Email: u.Email, Role: string(row.Role)})
+		// User details are best effort. A failed batch must not hide the
+		// other managers when only one user cannot be read.
+		users = nil
+		for _, id := range ids {
+			if ctx.Err() != nil {
+				break
+			}
+			if u, err := s.client.User.Get(ctx, id); err == nil {
+				users = append(users, u)
+			}
+		}
+	}
+	out := make([]Manager, 0, len(users))
+	for _, u := range users {
+		out = append(out, Manager{UserID: u.ID, Username: u.Username, Email: u.Email, Role: roles[u.ID]})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].UserID < out[j].UserID })
 	return out, nil

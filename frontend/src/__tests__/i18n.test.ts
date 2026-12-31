@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
+import { repoSyncMessages } from '@/locales/repoSync'
 import enUS from '@/locales/en-US'
 import zhCN from '@/locales/zh-CN'
 import { relayPlanningMessages } from '@/locales/relayPlanning'
@@ -234,6 +235,7 @@ describe('i18n locale loading', () => {
       ...Object.keys(usageReadMessages['en-US']),
       ...Object.keys(adminReviewMessages['en-US']),
       ...Object.keys(quotaResetMessages['en-US']),
+      ...Object.keys(repoSyncMessages['en-US']),
       ...Object.keys(poolUsageMessages['en-US']).map(key => 'poolUsage.' + key),
     ].sort()
     const chineseKeys = [
@@ -247,13 +249,15 @@ describe('i18n locale loading', () => {
       ...Object.keys(usageReadMessages['zh-CN']),
       ...Object.keys(adminReviewMessages['zh-CN']),
       ...Object.keys(quotaResetMessages['zh-CN']),
+      ...Object.keys(repoSyncMessages['zh-CN']),
       ...Object.keys(poolUsageMessages['zh-CN']).map(key => 'poolUsage.' + key),
     ].sort()
 
-    expect(englishKeys).toHaveLength(2278)
-    expect(chineseKeys).toHaveLength(2278)
+    expect(englishKeys).toHaveLength(2306)
+    expect(chineseKeys).toHaveLength(2306)
     expect(englishKeys).toContain('onboarding.copyNext')
     expect(englishKeys).toContain('usageRead.retryMembers')
+    expect(englishKeys).toContain('usageRead.retryStatsBelow')
     expect(englishKeys).toContain('usageRead.historySnapshot')
     expect(englishKeys).toContain('usageRead.snapshotHint')
     expect(englishKeys).toContain('usageRead.refreshHistory')
@@ -267,7 +271,17 @@ describe('i18n locale loading', () => {
     expect(englishKeys).toContain('usageDashboard.allStats')
     expect(englishKeys).toContain('usageDashboard.incompleteStats')
     expect(englishKeys).toContain('adminReview.changed')
+    expect(englishKeys).toContain('adminReview.latestFailed')
     expect(englishKeys).toContain('quotaReset.backToGroup')
+    expect(englishKeys).toContain('quotaReset.requester')
+    expect(englishKeys).toContain('quotaReset.commentBlank')
+    expect(englishKeys).toContain('repoDetail.loadFailed')
+    expect(englishKeys).toContain('repoDetail.webhookRequiresBinding')
+    expect(englishKeys).toContain('repoDetail.webhookUnverified')
+    expect(englishKeys).toContain('repoDetail.syncCancelled')
+    expect(englishKeys).toContain('repoDetail.syncAbandoned')
+    expect(englishKeys).toContain('repoDetail.syncFailureCounts')
+    expect(englishKeys).toContain('repoDetail.syncFailuresUnknown')
     expect(englishKeys).toContain('ownerAccounts.reviewedUpdate')
     expect(englishKeys).toContain('relayPlanning.renewalBlockedCount')
     expect(englishKeys).toContain('relayPlanning.renewalSummary')
@@ -331,6 +345,8 @@ describe('i18n locale loading', () => {
     expect(englishKeys).toContain('opsMonitoring.cancel')
     expect(englishKeys).toContain('opsMonitoring.concurrencyInvalid')
     expect(englishKeys).toContain('opsMonitoring.concurrencyUpdated')
+    expect(englishKeys).toContain('opsMonitoring.concurrencyChanged')
+    expect(englishKeys).toContain('opsMonitoring.concurrencyStale')
     expect(englishKeys).toContain('opsMonitoring.concurrencyUpdateFailed')
     expect(englishKeys).toContain('opsMonitoring.concurrencyFilterLabel')
     expect(englishKeys).toContain('opsMonitoring.concurrencyFilterFailed')

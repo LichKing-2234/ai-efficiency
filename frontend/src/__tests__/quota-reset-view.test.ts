@@ -174,6 +174,83 @@ beforeEach(async () => {
 })
 
 describe('QuotaResetView', () => {
+  it.each(['approve', 'reject'] as const)('explains why %s needs a non-blank comment in both languages', async action => {
+    const api = await import('@/api/quotaReset') as any
+    const wrapper = await mountQuotaResetView('user', '/usage/quota-reset?queue=approvals')
+    await wrapper.get(`[data-testid="quota-reset-${action}-2"]`).trigger('click')
+    const form = wrapper.get('form[role="dialog"]')
+    const comment = form.get('textarea')
+    const submit = form.get('[data-testid="quota-reset-decision-confirm"]')
+    expect(form.text()).toContain('Approval comment (required)')
+    expect(comment.attributes('required')).toBeDefined()
+    expect(submit.attributes('disabled')).toBeDefined()
+    await comment.setValue('  \n　')
+    await form.trigger('submit')
+    expect(form.text()).toContain('Spaces alone')
+    expect(comment.attributes('aria-invalid')).toBe('true')
+    expect(comment.attributes('aria-describedby')).toBe(form.get('[role="alert"]').attributes('id'))
+    expect(api[action + 'QuotaResetRequest']).not.toHaveBeenCalled()
+    await setLocale('zh-CN')
+    await flushPromises()
+    expect(form.text()).toContain('审批意见（必填）')
+    expect(form.text()).toContain('不能只填空白')
+    await comment.setValue('  已核对  ')
+    expect(submit.attributes('disabled')).toBeUndefined()
+    expect(comment.attributes('aria-invalid')).toBeUndefined()
+    expect(form.text()).not.toContain('不能只填空白')
+    await form.trigger('submit')
+    await flushPromises()
+    expect(api[action + 'QuotaResetRequest']).toHaveBeenCalledExactlyOnceWith(2, { decision_reason: '已核对' })
+  })
+
+  it.each(['approve', 'reject'] as const)('identifies the selected request before %s and submits only that request', async action => {
+    const api = await import('@/api/quotaReset') as any
+    const other = { ...approvalRequest, id: 3, requester_user_id: 31, requester_display_name: 'carol',
+      requester_email: 'carol@example.org', reason: 'Test environment' }
+    api.listQuotaResetApprovals.mockResolvedValue({ data: { data: { items: [other, approvalRequest], total: 2 } } })
+    const wrapper = await mountQuotaResetView('user', '/usage/quota-reset?queue=approvals')
+    await wrapper.get(`[data-testid="quota-reset-${action}-2"]`).trigger('click')
+    const dialog = wrapper.get('form[role="dialog"]')
+    expect(dialog.text()).toContain('bob@example.org')
+    expect(dialog.text()).toContain('Group Beta')
+    expect(dialog.text()).toContain(approvalRequest.reason)
+    expect(dialog.text()).not.toContain('carol@example.org')
+    await wrapper.get('textarea').setValue('Reviewed')
+    await setLocale('zh-CN')
+    await flushPromises()
+    expect(dialog.text()).toContain('申请人')
+    expect(dialog.text()).toContain('接入组')
+    await dialog.trigger('submit')
+    await flushPromises()
+    expect(api[action + 'QuotaResetRequest']).toHaveBeenCalledExactlyOnceWith(2, { decision_reason: 'Reviewed' })
+  })
+
+  it('identifies an administrator decision even if the requester profile and group name are missing', async () => {
+    const api = await import('@/api/quotaReset') as any
+    const item = { ...approvalRequest, requester_display_name: '', requester_email: '', group_name: '' }
+    api.listAdminQuotaResetRequests.mockResolvedValue({ data: { data: { items: [item], total: 1 } } })
+    const wrapper = await mountQuotaResetView('admin', '/usage/quota-reset?queue=admin')
+    await wrapper.get('[data-testid="quota-reset-approve-2"]').trigger('click')
+    const dialog = wrapper.get('form[role="dialog"]')
+    expect(dialog.text()).toContain('#10')
+    expect(dialog.text()).toContain('#42')
+    expect(dialog.text()).toContain('skips the remaining approvals')
+  })
+
+  it('offers retry to assigned legacy approvers and only the final approver for multi-step failures', async () => {
+    const api = await import('@/api/quotaReset') as any
+    const legacy = { ...failedApprovalRequest, workflow_version: 1, workflow_steps: undefined, approved_by_user_id: 30 }
+    const items = [legacy, { ...failedApprovalRequest, id: 3, approved_by_user_id: 30 },
+      { ...legacy, id: 4, requester_user_id: 20 }, { ...legacy, id: 5, resolved_approver_user_ids: [30] }]
+    api.listQuotaResetApprovals.mockResolvedValue({ data: { data: { items, total: items.length } } })
+    const wrapper = await mountQuotaResetView('user', '/usage/quota-reset?queue=approvals')
+    expect(wrapper.findAll('[data-testid^="quota-reset-retry-"]').map(button => button.attributes('data-testid')))
+      .toEqual(['quota-reset-retry-2'])
+    await wrapper.get('[data-testid="quota-reset-retry-2"]').trigger('click')
+    await flushPromises()
+    expect(api.retryQuotaResetRequest).toHaveBeenCalledExactlyOnceWith(2)
+  })
+
   it('opens the application on demand and shows the created request in My requests', async () => {
     const api = await import('@/api/quotaReset')
     const counts = await import('@/api/workItems')

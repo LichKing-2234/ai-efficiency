@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import type { SubjectSubscriptionGroup, UpdateTeamUsageRateMultiplierRequest } from '@/types'
 import TeamRateMultiplierModal from '@/components/user/usage/TeamRateMultiplierModal.vue'
 import { useWideContentLayout } from '@/composables/useMediaQuery'
@@ -8,6 +8,7 @@ import { useI18n } from '@/i18n'
 const props = defineProps<{
   subjectUserId: number
   rows: SubjectSubscriptionGroup[]
+  refreshing?: boolean
   updateMultiplier?: (event: { subjectUserId: number; groupID: string; payload: UpdateTeamUsageRateMultiplierRequest }) => Promise<void>
 }>()
 
@@ -29,7 +30,12 @@ function formatCurrency(amount: number | null | undefined, unlimited = false) {
   return `$${amount.toFixed(2)}`
 }
 
+watch(() => props.refreshing, refreshing => {
+  if (refreshing) activeRow.value = null
+})
+
 function openModal(row: unknown) {
+  if (props.refreshing) return
   activeRow.value = row as SubjectSubscriptionGroup
   errorMessage.value = ''
 }
@@ -79,8 +85,11 @@ async function confirm(payload: UpdateTeamUsageRateMultiplierRequest) {
 
 <template>
   <section v-if="props.rows.length > 0" class="rounded-lg border border-slate-200 bg-white shadow-sm">
-    <div class="border-b border-slate-200 px-4 py-3">
+    <div class="flex items-center justify-between gap-2 border-b border-slate-200 px-4 py-3">
       <h2 class="text-base font-semibold text-slate-950">{{ t('teamUsage.subscriptionGroups') }}</h2>
+      <span v-if="props.refreshing" data-testid="member-subscription-progress" role="status" class="text-sm text-blue-700">
+        <slot name="progress">{{ t('settings.loading') }}</slot>
+      </span>
     </div>
     <div v-if="isDesktop" data-subscription-list="desktop">
       <ElTable :data="sortedRows" row-key="group_id">
@@ -116,7 +125,7 @@ async function confirm(payload: UpdateTeamUsageRateMultiplierRequest) {
           <template #default="{ row }">
               <ElButton
                 :data-testid="`edit-multiplier-${row.group_id}`"
-                :disabled="!row.editable || isMultiplierMetadataUnavailable(row)"
+                :disabled="props.refreshing || !row.editable || isMultiplierMetadataUnavailable(row)"
                 @click="openModal(row)"
               >
                 {{ t('teamUsage.editMultiplier') }}
@@ -165,7 +174,7 @@ async function confirm(payload: UpdateTeamUsageRateMultiplierRequest) {
         <div class="mt-4 flex justify-end border-t border-slate-100 pt-3">
           <ElButton
             :data-testid="`edit-multiplier-${row.group_id}`"
-            :disabled="!row.editable || isMultiplierMetadataUnavailable(row)"
+            :disabled="props.refreshing || !row.editable || isMultiplierMetadataUnavailable(row)"
             @click="openModal(row)"
           >
             {{ t('teamUsage.editMultiplier') }}

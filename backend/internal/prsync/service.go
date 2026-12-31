@@ -2,6 +2,7 @@ package prsync
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"time"
@@ -30,10 +31,6 @@ const (
 	UpsertChanged   UpsertState = "changed"
 	UpsertUnchanged UpsertState = "unchanged"
 )
-
-const staleSyncJobThreshold = time.Hour
-
-const staleSyncJobMessage = "PR sync job was abandoned after no progress was recorded for more than 1h."
 
 type SyncProgress struct {
 	Phase             string
@@ -82,71 +79,6 @@ func NewService(entClient *ent.Client, labeler *efficiency.Labeler, logger *zap.
 	}
 }
 
-func (s *Service) StartSyncJob(ctx context.Context, scmProvider scm.SCMProvider, rc *ent.RepoConfig) (*ent.PRSyncJob, bool, error) {
-	if s == nil || s.entClient == nil {
-		return nil, false, fmt.Errorf("start PR sync job: ent client is required")
-	}
-	if scmProvider == nil {
-		return nil, false, fmt.Errorf("start PR sync job: scm provider is required")
-	}
-	if rc == nil {
-		return nil, false, fmt.Errorf("start PR sync job: repo config is required")
-	}
-
-	existing, err := s.entClient.PRSyncJob.Query().
-		Where(
-			prsyncjob.RepoConfigIDEQ(rc.ID),
-			prsyncjob.StatusIn(prsyncjob.StatusQueued, prsyncjob.StatusRunning),
-		).
-		Order(ent.Desc(prsyncjob.FieldCreatedAt)).
-		First(ctx)
-	if err == nil {
-		if s.isStaleSyncJob(existing, time.Now().UTC()) {
-			if err := s.abandonStaleSyncJob(ctx, existing.ID); err != nil {
-				return nil, false, err
-			}
-		} else {
-			return existing, true, nil
-		}
-	} else if !ent.IsNotFound(err) {
-		return nil, false, fmt.Errorf("query running PR sync job: %w", err)
-	}
-
-	job, err := s.entClient.PRSyncJob.Create().
-		SetRepoConfigID(rc.ID).
-		SetStatus(prsyncjob.StatusQueued).
-		SetPhase(prsyncjob.PhaseQueued).
-		SetPageSize(100).
-		Save(ctx)
-	if err != nil {
-		return nil, false, fmt.Errorf("create PR sync job: %w", err)
-	}
-	return job, false, nil
-}
-
-func (s *Service) isStaleSyncJob(job *ent.PRSyncJob, now time.Time) bool {
-	if job == nil || job.CompletedAt != nil {
-		return false
-	}
-	if job.Status != prsyncjob.StatusQueued && job.Status != prsyncjob.StatusRunning {
-		return false
-	}
-	return now.Sub(job.UpdatedAt.UTC()) > staleSyncJobThreshold
-}
-
-func (s *Service) abandonStaleSyncJob(ctx context.Context, jobID int) error {
-	msg := staleSyncJobMessage
-	if err := s.entClient.PRSyncJob.UpdateOneID(jobID).
-		SetStatus(prsyncjob.StatusAbandoned).
-		SetPhase(prsyncjob.PhaseFailed).
-		SetLastError(msg).
-		SetCompletedAt(time.Now().UTC()).
-		Exec(ctx); err != nil {
-		return fmt.Errorf("abandon stale PR sync job: %w", err)
-	}
-	return nil
-}
-
 func (s *Service) UpdateProgress(ctx context.Context, jobID int, p SyncProgress) error {
 	update := s.entClient.PRSyncJob.Update().
 		Where(
@@ -154,7 +86,16 @@ func (s *Service) UpdateProgress(ctx context.Context, jobID int, p SyncProgress)
 			prsyncjob.StatusIn(prsyncjob.StatusQueued, prsyncjob.StatusRunning),
 		).
 		SetStatus(prsyncjob.StatusRunning).
-		SetPhase(prsyncjob.Phase(p.Phase)).
+		SetPhase(prsyncjob.Phase(p.Phase))
+	setSyncJobCounts(update, p)
+	if p.Phase == string(prsyncjob.PhaseFetchingPrs) || p.Phase == string(prsyncjob.PhaseUpsertingPrs) {
+		update.SetStartedAt(time.Now().UTC())
+	}
+	return update.Exec(ctx)
+}
+
+func setSyncJobCounts(update *ent.PRSyncJobUpdate, p SyncProgress) {
+	update.
 		SetCurrentPage(p.CurrentPage).
 		SetPageSize(p.PageSize).
 		SetFetchedPrs(p.FetchedPRs).
@@ -170,10 +111,6 @@ func (s *Service) UpdateProgress(ctx context.Context, jobID int, p SyncProgress)
 		SetUsageRefreshedPrs(p.UsageRefreshedPRs).
 		SetUsageSkippedPrs(p.UsageSkippedPRs).
 		SetUsageFailedPrs(p.UsageFailedPRs)
-	if p.Phase == string(prsyncjob.PhaseFetchingPrs) || p.Phase == string(prsyncjob.PhaseUpsertingPrs) {
-		update.SetStartedAt(time.Now().UTC())
-	}
-	return update.Exec(ctx)
 }
 
 func (s *Service) FailJob(ctx context.Context, jobID int, phase string, err error) error {
@@ -194,16 +131,33 @@ func (s *Service) FailJob(ctx context.Context, jobID int, phase string, err erro
 }
 
 func (s *Service) CompleteJob(ctx context.Context, jobID int, result SyncResult) error {
-	return s.entClient.PRSyncJob.Update().
+	return s.completeJob(ctx, jobID, result, nil)
+}
+
+func (s *Service) completeJob(ctx context.Context, jobID int, result SyncResult, final *SyncProgress) error {
+	update := s.entClient.PRSyncJob.Update().
 		Where(
 			prsyncjob.IDEQ(jobID),
 			prsyncjob.StatusIn(prsyncjob.StatusQueued, prsyncjob.StatusRunning),
 		).
 		SetStatus(prsyncjob.StatusCompleted).
 		SetPhase(prsyncjob.PhaseCompleted).
-		SetTotalPrs(result.Total).
-		SetCompletedAt(time.Now().UTC()).
-		Exec(ctx)
+		SetCompletedAt(time.Now().UTC())
+	if final != nil {
+		// Running updates are best effort. Persist the worker's own final
+		// counters in the same guarded write as its completion.
+		setSyncJobCounts(update, *final)
+	} else {
+		update.SetTotalPrs(result.Total)
+	}
+	affected, err := update.Save(ctx)
+	if err != nil {
+		return err
+	}
+	if final != nil && affected == 0 {
+		return fmt.Errorf("PR sync job is no longer active")
+	}
+	return nil
 }
 
 // Sync fetches all PRs from the SCM provider and upserts them into pr_records.
@@ -212,12 +166,31 @@ func (s *Service) Sync(ctx context.Context, scmProvider scm.SCMProvider, rc *ent
 }
 
 func (s *Service) RunSyncJob(ctx context.Context, jobID int, scmProvider scm.SCMProvider, rc *ent.RepoConfig) (*SyncResult, error) {
-	result, err := s.SyncWithProgress(ctx, scmProvider, rc, jobID, s)
+	if rc == nil || rc.ID <= 0 || jobID <= 0 {
+		return nil, fmt.Errorf("run PR sync job: repository and job are required")
+	}
+	active, err := activeSyncJob(s.entClient.PRSyncJob.Query(), rc.ID, jobID).Exist(ctx)
 	if err != nil {
-		_ = s.FailJob(context.Background(), jobID, "failed", err)
+		return nil, fmt.Errorf("find active PR sync job: %w", err)
+	}
+	if !active {
+		return nil, errSyncJobInactive
+	}
+	result, final, err := s.syncWithProgress(ctx, scmProvider, rc, jobID, s)
+	if err != nil {
+		if errors.Is(err, errSyncJobInactive) {
+			return nil, err
+		}
+		if writeErr := s.FailJob(context.Background(), jobID, "failed", err); writeErr != nil {
+			s.logger.Error("could not persist PR sync failure", zap.Int("job_id", jobID), zap.Error(writeErr))
+			return nil, fmt.Errorf("%w: persist PR sync failure: %w", err, writeErr)
+		}
 		return nil, err
 	}
-	_ = s.CompleteJob(context.Background(), jobID, *result)
+	if err := s.completeJob(context.Background(), jobID, *result, &final); err != nil {
+		s.logger.Error("could not persist PR sync completion", zap.Int("job_id", jobID), zap.Error(err))
+		return nil, fmt.Errorf("persist PR sync completion: %w", err)
+	}
 	return result, nil
 }
 
@@ -236,10 +209,7 @@ func (s *Service) GetLatestSyncJobForRepo(ctx context.Context, repoID int) (*ent
 	if s == nil || s.entClient == nil {
 		return nil, fmt.Errorf("get latest PR sync job: ent client is required")
 	}
-	job, err := s.entClient.PRSyncJob.Query().
-		Where(prsyncjob.RepoConfigIDEQ(repoID)).
-		Order(ent.Desc(prsyncjob.FieldCreatedAt)).
-		First(ctx)
+	job, err := repoSyncJobs(s.entClient, repoID).First(ctx)
 	if err != nil {
 		if ent.IsNotFound(err) {
 			return nil, nil
@@ -250,10 +220,19 @@ func (s *Service) GetLatestSyncJobForRepo(ctx context.Context, repoID int) (*ent
 }
 
 func (s *Service) SyncWithProgress(ctx context.Context, scmProvider scm.SCMProvider, rc *ent.RepoConfig, jobID int, sink ProgressSink) (*SyncResult, error) {
+	result, _, err := s.syncWithProgress(ctx, scmProvider, rc, jobID, sink)
+	return result, err
+}
+
+func (s *Service) syncWithProgress(ctx context.Context, scmProvider scm.SCMProvider, rc *ent.RepoConfig, jobID int, sink ProgressSink) (*SyncResult, SyncProgress, error) {
 	progress := SyncProgress{Phase: string(prsyncjob.PhaseFetchingPrs), PageSize: 100}
+	var guard syncWriteGuard
+	if jobID > 0 {
+		guard = syncJobWriteGuard(rc, jobID)
+	}
 	allPRs, err := s.fetchAllPRsWithProgress(ctx, scmProvider, rc.FullName, jobID, sink, &progress)
 	if err != nil {
-		return nil, fmt.Errorf("fetch PRs from SCM: %w", err)
+		return nil, progress, fmt.Errorf("fetch PRs from SCM: %w", err)
 	}
 
 	result := &SyncResult{Total: len(allPRs)}
@@ -265,7 +244,10 @@ func (s *Service) SyncWithProgress(ctx context.Context, scmProvider scm.SCMProvi
 	progress.Phase = string(prsyncjob.PhaseUpsertingPrs)
 	progress.TotalPRs = len(allPRs)
 	for _, pr := range allPRs {
-		recordID, state, err := s.upsertPR(ctx, rc.ID, pr)
+		recordID, state, err := s.upsertSyncPR(ctx, guard, rc.ID, pr)
+		if syncJobWriteLost(err) {
+			return nil, progress, err
+		}
 		if err != nil {
 			progress.UpsertFailedPRs++
 			progress.ProcessedPRs++
@@ -299,7 +281,11 @@ func (s *Service) SyncWithProgress(ctx context.Context, scmProvider scm.SCMProvi
 	progress.Phase = string(prsyncjob.PhaseLabeling)
 	if s.labeler != nil {
 		for _, id := range labelIDs {
-			if _, err := s.labeler.LabelPR(ctx, id); err != nil {
+			err := s.labelSyncPR(ctx, guard, id)
+			if syncJobWriteLost(err) {
+				return nil, progress, err
+			}
+			if err != nil {
 				progress.LabelFailedPRs++
 				s.logger.Warn("failed to label PR", zap.Int("pr_record_id", id), zap.Error(err))
 			} else {
@@ -320,7 +306,15 @@ func (s *Service) SyncWithProgress(ctx context.Context, scmProvider scm.SCMProvi
 				s.logger.Warn("failed to load PR for usage refresh", zap.Int("pr_record_id", prID), zap.Error(err))
 				continue
 			}
-			if _, err := s.usageRefresher.RefreshPR(ctx, scmProvider, pr); err != nil {
+			if guard == nil {
+				_, err = s.usageRefresher.RefreshPR(ctx, scmProvider, pr)
+			} else {
+				_, err = s.usageRefresher.RefreshPRWithWriteGuard(ctx, scmProvider, pr, guard)
+			}
+			if syncJobWriteLost(err) {
+				return nil, progress, err
+			}
+			if err != nil {
 				progress.UsageFailedPRs++
 				s.logger.Warn("failed to refresh PR usage", zap.Int("pr_record_id", prID), zap.Error(err))
 			} else {
@@ -333,14 +327,14 @@ func (s *Service) SyncWithProgress(ctx context.Context, scmProvider scm.SCMProvi
 		s.updateProgress(ctx, jobID, sink, progress)
 	}
 
-	s.logger.Info("PR sync completed",
+	s.logger.Info("PR sync processing finished",
 		zap.String("repo", rc.FullName),
 		zap.Int("created", result.Created),
 		zap.Int("updated", result.Updated),
 		zap.Int("total", result.Total),
 	)
 
-	return result, nil
+	return result, progress, nil
 }
 
 func (s *Service) fetchAllPRsWithProgress(ctx context.Context, provider scm.SCMProvider, repoFullName string, jobID int, sink ProgressSink, progress *SyncProgress) ([]*scm.PR, error) {
@@ -388,6 +382,7 @@ func (s *Service) updateProgress(ctx context.Context, jobID int, sink ProgressSi
 
 type usageRefresher interface {
 	RefreshPR(ctx context.Context, provider scm.SCMProvider, pr *ent.PrRecord) (*prusage.Result, error)
+	RefreshPRWithWriteGuard(ctx context.Context, provider scm.SCMProvider, pr *ent.PrRecord, guard func(context.Context, *ent.Tx) error) (*prusage.Result, error)
 }
 
 func (s *Service) fetchAllPRs(ctx context.Context, provider scm.SCMProvider, repoFullName string) ([]*scm.PR, error) {
@@ -414,7 +409,11 @@ func (s *Service) fetchAllPRs(ctx context.Context, provider scm.SCMProvider, rep
 }
 
 func (s *Service) upsertPR(ctx context.Context, repoConfigID int, pr *scm.PR) (int, UpsertState, error) {
-	existing, err := s.entClient.PrRecord.Query().
+	return upsertPR(ctx, s.entClient, repoConfigID, pr)
+}
+
+func upsertPR(ctx context.Context, client *ent.Client, repoConfigID int, pr *scm.PR) (int, UpsertState, error) {
+	existing, err := client.PrRecord.Query().
 		Where(
 			prrecord.ScmPrIDEQ(pr.ID),
 			prrecord.HasRepoConfigWith(repoconfig.IDEQ(repoConfigID)),
@@ -431,7 +430,7 @@ func (s *Service) upsertPR(ctx context.Context, repoConfigID int, pr *scm.PR) (i
 		if !prChanged(existing, pr) {
 			return existing.ID, UpsertUnchanged, nil
 		}
-		update := s.entClient.PrRecord.UpdateOneID(existing.ID).
+		update := client.PrRecord.UpdateOneID(existing.ID).
 			SetTitle(pr.Title).
 			SetAuthor(pr.Author).
 			SetSourceBranch(pr.SourceBranch).
@@ -457,7 +456,7 @@ func (s *Service) upsertPR(ctx context.Context, repoConfigID int, pr *scm.PR) (i
 		return existing.ID, UpsertChanged, nil
 	}
 
-	create := s.entClient.PrRecord.Create().
+	create := client.PrRecord.Create().
 		SetRepoConfigID(repoConfigID).
 		SetScmPrID(pr.ID).
 		SetScmPrURL(pr.URL).

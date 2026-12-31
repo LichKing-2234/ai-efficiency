@@ -607,7 +607,7 @@ describe('TeamOverviewView', () => {
 
     expect(wrapper.find('[data-testid="team-overview-department-department-alpha"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="team-overview-department-department-product"]').exists()).toBe(true)
-    expect(mockGetTeamUsageOrganization).toHaveBeenNthCalledWith(3, expect.objectContaining({ department_cursor: 'root-page-2' }), expect.any(Function))
+    expect(mockGetTeamUsageOrganization).toHaveBeenNthCalledWith(3, expect.objectContaining({ department_cursor: 'root-page-2' }), expect.any(Function), expect.any(AbortSignal))
   })
 
   it('loads only the expanded branch and reuses it after collapse', async () => {
@@ -942,6 +942,30 @@ describe('TeamOverviewView', () => {
     expect(mockGetTeamUsageCredits).toHaveBeenCalledTimes(2)
   })
 
+  it('releases all five reads when the requested dates change or the representative leaves', async () => {
+    const reads = [mockGetTeamUsageSummary, mockGetTeamUsageCredits, mockGetTeamUsageTrend,
+      mockGetTeamUsageMembers, mockGetTeamUsageOrganization]
+    for (const read of reads) {
+      for (let i = 0; i < 3; i++) read.mockImplementationOnce(() => new Promise<never>(() => {}))
+    }
+    const router = createTestRouter()
+    await router.push('/usage/team')
+    const wrapper = mount(TeamOverviewView, { global: { plugins: [createPinia(), router] } })
+    await flushPromises()
+    for (const preset of ['7d', 'today']) {
+      const previous = reads.map(read => read.mock.lastCall![2])
+      await wrapper.get('[data-test="range-' + preset + '"]').trigger('click')
+      await flushPromises()
+      for (const signal of previous) expect(signal?.aborted).toBe(true)
+      for (const read of reads) expect(read.mock.lastCall![2]?.aborted).toBe(false)
+    }
+    wrapper.unmount()
+    for (const read of reads) {
+      expect(read).toHaveBeenCalledTimes(3)
+      expect(read.mock.lastCall![2]?.aborted).toBe(true)
+    }
+  })
+
   it('dates each snapshot independently and recovers summary and organization separately', async () => {
     mockGetTeamUsageTrend.mockResolvedValueOnce({ data: { data: { ...trendFixture, cache_status: 'stale' } } } as any)
     mockGetTeamUsageSummary.mockRejectedValueOnce(new Error('summary'))
@@ -1243,9 +1267,9 @@ describe('TeamOverviewView', () => {
     })
     await flushPromises()
 
-    expect(mockGetTeamUsageSummary).toHaveBeenCalledWith(expect.objectContaining({ granularity: 'day' }), expect.any(Function))
-    expect(mockGetTeamUsageTrend).toHaveBeenCalledWith(expect.objectContaining({ granularity: 'day' }), expect.any(Function))
-    expect(mockGetTeamUsageOrganization).toHaveBeenCalledWith(expect.objectContaining({ granularity: 'day' }), expect.any(Function))
+    expect(mockGetTeamUsageSummary).toHaveBeenCalledWith(expect.objectContaining({ granularity: 'day' }), expect.any(Function), expect.any(AbortSignal))
+    expect(mockGetTeamUsageTrend).toHaveBeenCalledWith(expect.objectContaining({ granularity: 'day' }), expect.any(Function), expect.any(AbortSignal))
+    expect(mockGetTeamUsageOrganization).toHaveBeenCalledWith(expect.objectContaining({ granularity: 'day' }), expect.any(Function), expect.any(AbortSignal))
     expect(wrapper.text()).toContain('28.00 USD')
     expect(wrapper.text()).toContain('12.9K')
     expect(wrapper.find('[data-testid="team-overview-member-user-101"]').exists()).toBe(true)
@@ -1425,7 +1449,7 @@ describe('TeamOverviewView', () => {
     })
     await flushPromises()
 
-    expect(mockGetTeamUsageOrganization).toHaveBeenCalledWith(expect.objectContaining({ granularity: 'day' }), expect.any(Function))
+    expect(mockGetTeamUsageOrganization).toHaveBeenCalledWith(expect.objectContaining({ granularity: 'day' }), expect.any(Function), expect.any(AbortSignal))
     expect(wrapper.text()).toContain('Usage Trends')
     expect(wrapper.text()).not.toContain('Team and Top 12 token usage trend')
     expect(wrapper.find('header h1').exists()).toBe(false)
@@ -1637,10 +1661,10 @@ describe('TeamOverviewView', () => {
       end_date: expect.any(String),
       timezone: expect.any(String),
     })
-    expect(mockGetTeamUsageSummary).toHaveBeenCalledWith(params, expect.any(Function))
-    expect(mockGetTeamUsageTrend).toHaveBeenCalledWith(params, expect.any(Function))
-    expect(mockGetTeamUsageMembers).toHaveBeenCalledWith(params, expect.any(Function))
-    expect(mockGetTeamUsageOrganization).toHaveBeenCalledWith(params, expect.any(Function))
+    expect(mockGetTeamUsageSummary).toHaveBeenCalledWith(params, expect.any(Function), expect.any(AbortSignal))
+    expect(mockGetTeamUsageTrend).toHaveBeenCalledWith(params, expect.any(Function), expect.any(AbortSignal))
+    expect(mockGetTeamUsageMembers).toHaveBeenCalledWith(params, expect.any(Function), expect.any(AbortSignal))
+    expect(mockGetTeamUsageOrganization).toHaveBeenCalledWith(params, expect.any(Function), expect.any(AbortSignal))
     expect((wrapper.get('[data-test="range-today"] input').element as HTMLInputElement).checked).toBe(true)
   })
 

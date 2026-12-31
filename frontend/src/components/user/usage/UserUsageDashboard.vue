@@ -11,7 +11,8 @@
       </RouterLink>
     </div>
 
-    <div class="mb-6 flex flex-col gap-4 md:flex-row md:items-center md:justify-between">
+    <div class="flex flex-col gap-4 md:flex-row md:items-center md:justify-between"
+      :class="props.memberRoute ? 'mb-6' : 'mb-3 md:mb-6'">
       <div v-if="!props.embedded || props.memberRoute" class="min-w-0">
         <h1 class="text-2xl font-semibold text-gray-900">
           {{ dashboardTitle }}
@@ -25,11 +26,31 @@
         />
         <ElButton
           :disabled="usageLoading"
-          :loading="usageLoading"
+          :loading="usageLoading && !props.memberRoute"
+          :aria-busy="usageLoading"
           @click="loadDashboard()"
         >
           {{ t('usageDashboard.refresh') }}
         </ElButton>
+      </div>
+    </div>
+
+    <div v-if="!props.memberRoute" data-testid="compact-usage-summary"
+      class="!mt-3 rounded-lg border border-slate-200 bg-white [overflow-wrap:anywhere] md:hidden">
+      <!-- Reserve two text lines and the recent rate line with compact padding. -->
+      <div ref="requestsSummary" data-testid="compact-usage-requests-slot" class="min-h-12">
+        <div v-if="!desktopLayout && !compactRequestsTarget" data-testid="compact-usage-requests-state"
+          class="grid grid-cols-2 items-baseline gap-x-3 px-3 py-1 text-sm leading-5">
+          <p class="font-medium text-slate-700">{{ t('usageDashboard.rangeRequests', { range: selectedRangeLabel }) }}</p>
+          <p class="text-right text-slate-600">{{ t(usageLoading && !accessDenied ? 'usageRead.progress' : 'usageRead.failed') }}</p>
+        </div>
+      </div>
+      <div ref="recentSummary" data-testid="compact-usage-recent-slot" class="min-h-16">
+        <div v-if="!desktopLayout && !compactRecentTarget && statsScope === 'recent'" data-testid="compact-usage-recent-state"
+          class="grid grid-cols-2 items-baseline gap-x-3 px-3 py-1 text-sm leading-5">
+          <p class="font-medium text-slate-700">{{ t('usageDashboard.avgResponse') }} · {{ t('usageDashboard.recentStats') }}</p>
+          <p class="text-right text-slate-600">{{ compactRecentStateLabel }}</p>
+        </div>
       </div>
     </div>
 
@@ -38,8 +59,11 @@
         <SelectedSubjectSubscriptionRows
           :subject-user-id="selectedMemberSubject.user_id"
           :rows="selectedSubjectSubscriptions"
+          :refreshing="usageLoading"
           :update-multiplier="handleMultiplierConfirm"
-        />
+        >
+          <template #progress>{{ t('usageRead.progress') }}</template>
+        </SelectedSubjectSubscriptionRows>
         <template #fallback>
           <div class="rounded-lg border border-slate-200 bg-white p-4 text-sm text-slate-500">
             {{ t('usageDashboard.loading') }}
@@ -48,7 +72,9 @@
       </Suspense>
       <Suspense>
         <UsageGroupQuotaSection
+          :class="!props.memberRoute && 'max-md:!mt-3'"
           :quotas="currentGroupQuotas"
+          :member-route="props.memberRoute"
           :pool-loading="poolLoading"
           :pool-stale="poolStale"
           :pool-details="poolDetails"
@@ -60,7 +86,8 @@
           :show-reset-request="canRequestQuotaReset"
         />
         <template #fallback>
-          <div class="rounded-lg border border-gray-200 bg-white p-4 text-sm text-gray-500" data-testid="usage-group-quotas-loading">
+          <div class="rounded-lg border border-gray-200 bg-white p-4 text-sm text-gray-500"
+            :class="!props.memberRoute && 'max-md:!mt-3'" data-testid="usage-group-quotas-loading">
             {{ t('usageDashboard.loading') }}
           </div>
         </template>
@@ -124,7 +151,7 @@
         show-icon
         :title="t('usageDashboard.staleSnapshot')"
       />
-      <section v-if="!props.memberRoute && (currentSnapshot?.configured || showIndependentStats)" class="divide-y divide-slate-100 rounded-lg border border-gray-200 bg-white px-3 py-1 sm:px-4">
+      <section v-if="showPersonalReadStatus" class="divide-y divide-slate-100 rounded-lg border border-gray-200 bg-white px-3 py-1 sm:px-4">
         <p v-if="currentSnapshot?.configured" class="py-2 text-xs text-slate-500">
           {{ t('usageRead.window', { start: snapshotSelection.startDate, end: snapshotSelection.endDate }) }}
         </p>
@@ -161,6 +188,9 @@
         :stats-pending="statsPending"
         :previous-average="previousAverage?.average_duration_ms"
         :credits="creditsForCard"
+        :requests-target="compactRequestsTarget"
+        :recent-target="compactRecentTarget"
+        :hide-recent-error-card="recentFailureInStatus && statsError === 'unavailable' && !usageStats"
       />
       <div v-if="hasUsableUsage || showRangePlaceholders" class="grid min-w-0 grid-cols-1 gap-6 xl:grid-cols-[minmax(0,1.35fr)_minmax(0,1fr)]">
         <UsageTrendChart
@@ -188,6 +218,7 @@
 <script setup lang="ts">
 import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, ref } from 'vue'
 import { usePersonalPool } from '@/composables/usePersonalPool'
+import { useDesktopLayout } from '@/composables/useMediaQuery'
 import { usePageOwner } from '@/composables/usePageSession'
 import { useRoute } from 'vue-router'
 import { getUserKiroUsage, getUserUsageDashboard, getUserUsageStats, getUserUsageGroupQuotas } from '@/api/userUsage'
@@ -260,6 +291,7 @@ const { locale, t: baseT } = useI18n()
 const t = createFeatureTranslator(locale, baseT, 'usageRead.', usageReadMessages)
 const route = useRoute()
 const pageCurrent = usePageOwner()
+let disposed = false
 let requestGeneration = 0
 let usageController: AbortController | null = null
 let statsController: AbortController | null = null
@@ -290,6 +322,29 @@ const currentGroupQuotas = computed(() => props.memberRoute ? currentSnapshot.va
 const setupRequired = computed(() => !props.homeMode && currentSnapshot.value?.configured === false)
 const accessDenied = computed(() => usageErrorKind.value === 'credential' || usageErrorKind.value === 'forbidden')
 const usageIsStale = computed(() => currentSnapshot.value?.usage_freshness?.cache_status === 'stale')
+const desktopLayout = useDesktopLayout()
+const requestsSummary = ref<HTMLElement | null>(null)
+const recentSummary = ref<HTMLElement | null>(null)
+const compactRequestsTarget = computed(() => {
+  if (desktopLayout.value || props.memberRoute || usageLoading.value || usageErrorKind.value || usageIsStale.value) return null
+  const current = currentSnapshot.value
+  return current?.configured && Array.isArray(current.trend) && !current.section_errors?.trend ? requestsSummary.value : null
+})
+const compactRecentTarget = computed(() => {
+  if (desktopLayout.value || props.memberRoute || accessDenied.value || setupRequired.value
+    || statsScope.value !== 'recent' || statsLoading.value || statsPending.value || statsError.value || statsStale.value) return null
+  return usageStats.value ? recentSummary.value : null
+})
+const showPersonalReadStatus = computed(() => !props.memberRoute && (currentSnapshot.value?.configured || showIndependentStats.value))
+// When the retry row already reports the recent failure, keep it as the
+// announcement source and leave the summary slot in place.
+const recentFailureInStatus = computed(() => !desktopLayout.value && showPersonalReadStatus.value
+  && !accessDenied.value && !setupRequired.value && statsScope.value === 'recent'
+  && !statsLoading.value && !statsPending.value && !!statsError.value)
+const compactRecentStateLabel = computed(() => {
+  if (recentFailureInStatus.value) return t('usageRead.retryStatsBelow')
+  return t(!accessDenied.value && (statsLoading.value || statsPending.value) ? 'usageRead.progress' : 'usageRead.failed')
+})
 const hasUsableUsage = computed(() => {
   const snapshot = currentSnapshot.value
   if (snapshot?.configured !== true) return false
@@ -430,10 +485,24 @@ function loadDashboard({ keepStats = false } = {}): Promise<void> {
 }
 
 async function loadMemberDashboard(generation: number, requestedRange: UsageRangeSelection) {
+  const routeUserID = routeSubjectUserID()
+  const params = buildParams(requestedRange)
+  const controller = new AbortController()
+  usageController = controller
+  const current = () => generation === requestGeneration && !controller.signal.aborted && pageCurrent()
+  const read = { signal: controller.signal, isRequestCurrent: current }
+  // Member quotas come from the snapshot. Never relabel a previous
+  // month's allowance with the newly selected daily or weekly window.
+  if (snapshotSelection.value.startDate !== requestedRange.startDate
+    || snapshotSelection.value.endDate !== requestedRange.endDate || params.timezone !== snapshotTimezone) {
+    snapshot.value = null
+  }
   usageLoading.value = true
   quotaLoading.value = false
   usageErrorKind.value = ''
-  selectedSubjectSubscriptions.value = []
+  // These are monthly subscription facts, independent of the chart window.
+  // Keep the same member's rows read-only until the new read confirms them.
+  if (memberRouteSubject.value?.user_id !== routeUserID) selectedSubjectSubscriptions.value = []
   usageStats.value = null
   statsError.value = ''
   kiroUsage.value = null
@@ -443,30 +512,39 @@ async function loadMemberDashboard(generation: number, requestedRange: UsageRang
   memberKiroByDay.value = []
   memberKiroAvailable.value = false
   try {
-    const routeUserID = routeSubjectUserID()
     if (routeUserID == null) throw new Error('invalid member route')
-    const response = await getTeamUsageSubjectDashboard(routeUserID, buildParams(requestedRange))
-    if (generation !== requestGeneration) return
-    snapshot.value = response.data.data ?? null
-    memberRouteSubject.value = (response.data.data as any)?.subject ?? null
-    selectedSubjectSubscriptions.value = (response.data.data as any)?.subject_subscription_groups ?? []
+    const response = await getTeamUsageSubjectDashboard(routeUserID, params, read)
+    if (!current()) return
+    const next = response.data.data
+    if (!next || next.subject?.user_id !== routeUserID) throw new Error('Missing member snapshot')
+    snapshot.value = next
+    memberRouteSubject.value = next.subject
+    selectedSubjectSubscriptions.value = next.subject_subscription_groups ?? []
     snapshotSelection.value = requestedRange
+    snapshotTimezone = params.timezone
     usageLoading.value = false
+    // Team accounts are added to dashboard scope only. The Credits endpoint
+    // rechecks directory membership and cannot serve these accounts.
+    if (next.subject.subject_type === 'team_account') return
     kiroLoading.value = true
-    const creditsResponse = await getTeamUsageSubjectCredits(routeUserID, buildParams(requestedRange)).catch(() => null)
-    if (generation !== requestGeneration) return
-    const creditsUser = creditsResponse?.data?.data?.users?.[0]
+    const creditsResponse = await getTeamUsageSubjectCredits(routeUserID, params, read).catch(error => {
+      if (error?.response?.status === 401 || error?.response?.status === 403) throw error
+      return null
+    })
+    if (!current()) return
+    const creditsUser = creditsResponse?.data?.data?.users?.find(user => user.user_id === routeUserID)
     memberCredits.value = creditsUser?.key_found ? creditsUser.credits : null
     memberKiroModels.value = creditsUser?.by_model ?? []
     memberKiroByDay.value = creditsUser?.by_day ?? []
     memberKiroAvailable.value = creditsUser?.key_found === true
   } catch (error: any) {
-    if (generation !== requestGeneration) return
+    if (!current()) return
     memberRouteSubject.value = null
     selectedSubjectSubscriptions.value = []
     handleUsageFailure(error, requestedRange)
   } finally {
-    if (generation === requestGeneration) {
+    if (usageController === controller) {
+      usageController = null
       usageLoading.value = false
       kiroLoading.value = false
     }
@@ -668,6 +746,12 @@ async function loadPersonalDashboard(generation: number, requestedRange: UsageRa
 
 async function handleMultiplierConfirm(event: { subjectUserId: number; groupID: string; payload: UpdateTeamUsageRateMultiplierRequest }) {
   await updateTeamUsageRateMultiplier(event.subjectUserId, event.groupID, event.payload)
+  // The session and even the route ID may match again after leaving and
+  // reopening this member. Only the original mounted view owns the refresh.
+  if (disposed || !pageCurrent() || routeSubjectUserID() !== event.subjectUserId
+    || memberRouteSubject.value?.user_id !== event.subjectUserId) return
+  // A confirmed write invalidates the old multiplier, unlike a date change.
+  selectedSubjectSubscriptions.value = []
   await loadDashboard()
 }
 
@@ -681,6 +765,7 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  disposed = true
   document.removeEventListener('visibilitychange', checkActiveStats)
   stopStatsClock()
   requestGeneration++

@@ -10,12 +10,14 @@ vi.mock('@/api/client', () => ({
 import client from '@/api/client'
 import {
   getTeamUsageAudit,
+  getTeamUsageCredits,
   getTeamUsageMembers,
   getTeamUsageOrganization,
   getTeamUsageSummary,
   getTeamUsageTrend,
   getTeamUsageScope,
   getTeamUsageSubjectDashboard,
+  getTeamUsageSubjectCredits,
   listTeamUsageSubjects,
   updateTeamUsageRateMultiplier,
 } from '@/api/teamUsage'
@@ -131,6 +133,30 @@ describe('team usage API', () => {
         timezone: 'Asia/Shanghai',
       },
     })
+  })
+
+  it('keeps hourly granularity and cancellation on both selected member reads', async () => {
+    const read = { signal: new AbortController().signal, isRequestCurrent: () => true }
+    const params = { start_date: '2026-06-01', end_date: '2026-06-01', granularity: 'hour' as const, timezone: 'UTC' }
+    for (const request of [getTeamUsageSubjectDashboard, getTeamUsageSubjectCredits]) {
+      await request(101, params, read)
+      const config = mockClient.get.mock.lastCall![1]
+      expect(config.signal).toBe(read.signal)
+      expect(config.isRequestCurrent).toBe(read.isRequestCurrent)
+      expect(config.params).toEqual(params)
+    }
+  })
+
+  it('passes both the session guard and the date signal through all overview reads', async () => {
+    const { signal } = new AbortController()
+    const current = () => true
+    const reads = [getTeamUsageSummary, getTeamUsageTrend, getTeamUsageCredits, getTeamUsageMembers, getTeamUsageOrganization]
+    for (const read of reads) {
+      await read({}, current, signal)
+      const config = mockClient.get.mock.lastCall![1]
+      expect(config.signal).toBe(signal)
+      expect(config.isRequestCurrent).toBe(current)
+    }
   })
 
   it('fetches the split team summary with the standard client timeout', async () => {

@@ -28,45 +28,47 @@ export function listTeamUsageSubjects(params?: { q?: string; page?: number; page
   return client.get<ApiResponse<ListTeamUsageSubjectsResponse>>('/user/team-usage/subjects', { params })
 }
 
-export function getTeamUsageSubjectDashboard(userID: number, params: UserUsageDashboardParams) {
-  return client.get<ApiResponse<SelectedSubjectUsageSnapshot>>(`/user/team-usage/subjects/${userID}/usage/dashboard`, { params })
+type MemberRead = { signal: AbortSignal; isRequestCurrent: () => boolean }
+
+export function getTeamUsageSubjectDashboard(userID: number, params: UserUsageDashboardParams, read?: MemberRead) {
+  return client.get<ApiResponse<SelectedSubjectUsageSnapshot>>(`/user/team-usage/subjects/${userID}/usage/dashboard`, { params, ...read })
 }
 
-export function getTeamUsageCredits(params?: TeamUsageOverviewParams, isRequestCurrent?: () => boolean) {
+export function getTeamUsageCredits(params?: TeamUsageOverviewParams, isRequestCurrent?: () => boolean, signal?: AbortSignal) {
   return client.get<ApiResponse<TeamCredits>>('/user/team-usage/credits', {
-    params, isRequestCurrent,
+    params, isRequestCurrent, signal,
     timeout: 45000,
   })
 }
 
-export function getTeamUsageSubjectCredits(userID: number, params: UserUsageDashboardParams) {
+export function getTeamUsageSubjectCredits(userID: number, params: UserUsageDashboardParams, read?: MemberRead) {
   return client.get<ApiResponse<TeamCredits>>(`/user/team-usage/subjects/${userID}/usage/credits`, {
-    params: { start_date: params.start_date, end_date: params.end_date, timezone: params.timezone },
+    params, ...read,
     timeout: 45000,
   })
 }
 
-export function getTeamUsageSummary(params?: TeamUsageOverviewParams, isRequestCurrent?: () => boolean) {
-  return client.get<ApiResponse<TeamUsageSummaryResponse>>('/user/team-usage/summary', { params, isRequestCurrent })
+export function getTeamUsageSummary(params?: TeamUsageOverviewParams, isRequestCurrent?: () => boolean, signal?: AbortSignal) {
+  return client.get<ApiResponse<TeamUsageSummaryResponse>>('/user/team-usage/summary', { params, isRequestCurrent, signal })
 }
 
-export function getTeamUsageTrend(params?: TeamUsageOverviewParams, isRequestCurrent?: () => boolean) {
+export function getTeamUsageTrend(params?: TeamUsageOverviewParams, isRequestCurrent?: () => boolean, signal?: AbortSignal) {
   return client.get<ApiResponse<TeamUsageTrendResponse>>('/user/team-usage/trend', {
-    params, isRequestCurrent,
+    params, isRequestCurrent, signal,
     timeout: 45000,
   })
 }
 
-export function getTeamUsageMembers(params?: TeamUsageMembersParams, isRequestCurrent?: () => boolean) {
+export function getTeamUsageMembers(params?: TeamUsageMembersParams, isRequestCurrent?: () => boolean, signal?: AbortSignal) {
   return client.get<ApiResponse<TeamUsageMembersResponse>>('/user/team-usage/members', {
-    params, isRequestCurrent,
+    params, isRequestCurrent, signal,
     timeout: 45000,
   })
 }
 
-export function getTeamUsageOrganization(params?: TeamUsageOrganizationParams, isRequestCurrent?: () => boolean) {
+export function getTeamUsageOrganization(params?: TeamUsageOrganizationParams, isRequestCurrent?: () => boolean, signal?: AbortSignal) {
   return client.get<ApiResponse<TeamUsageOrganizationResponse>>('/user/team-usage/organization', {
-    params, isRequestCurrent,
+    params, isRequestCurrent, signal,
     timeout: 45000,
   })
 }

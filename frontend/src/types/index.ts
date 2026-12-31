@@ -277,6 +277,9 @@ export interface CommitFreshness {
 }
 
 export interface PRSyncJob {
+  /** Server evaluation and exact timestamp. Older servers may omit both. */
+  stale?: boolean
+  updated_at?: string
   id: number
   repo_config_id: number
   status: 'queued' | 'running' | 'completed' | 'failed' | 'cancelled' | 'abandoned'
@@ -289,6 +292,8 @@ export interface PRSyncJob {
   created_prs: number
   changed_prs: number
   unchanged_prs: number
+  upsert_failed_prs?: number
+  label_failed_prs?: number
   usage_total_prs: number
   usage_refreshed_prs: number
   usage_skipped_prs: number

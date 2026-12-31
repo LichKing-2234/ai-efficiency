@@ -10,6 +10,7 @@ const UsagePoolSnapshot = defineAsyncComponent(() => import('./UsagePoolSnapshot
 const emit = defineEmits<{ 'open-pool-details': [] }>()
 const props = defineProps<{
   quotas?: UserUsageGroupQuotaState | null
+  memberRoute?: boolean
   poolLoading?: boolean
   poolStale?: boolean
   poolDetails?: 'idle' | 'loading' | 'error'
@@ -25,7 +26,7 @@ const { t } = useI18n()
 const now = ref(Date.now())
 let resetTimer: ReturnType<typeof setInterval> | null = null
 
-const shouldHide = computed(() => {
+const hideQuotas = computed(() => {
   if (props.loading) return false
   if (!props.quotas) return true
   if (props.quotas.status === 'empty') return true
@@ -117,6 +118,13 @@ function poolItem(groupID: string) {
 const userConcurrency = computed(() => props.poolUsage?.user_concurrency ?? null)
 const userConcurrencyUnavailable = computed(() => !props.poolUsage || props.poolUsage.status === 'unavailable' || props.poolUsage.user_concurrency_unavailable === true)
 
+// A configured user may have a live Relay limit without any active key.
+const showConcurrencyOnly = computed(() => {
+  if (props.memberRoute || props.quotas?.status !== 'empty' || props.poolLoading || userConcurrencyUnavailable.value) return false
+  const row = userConcurrency.value
+  return row?.current_in_use != null || row?.max_capacity != null || row?.load_percentage != null || (row?.waiting_in_queue ?? 0) > 0
+})
+
 function concurrencyPercent(value?: number | null, current?: number | null, max?: number | null) {
   if (value != null && Number.isFinite(value)) return Math.round(value)
   if (current != null && max != null && max > 0) return Math.round((current / max) * 100)
@@ -149,11 +157,13 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <section v-if="!shouldHide" class="rounded-lg border border-gray-200 bg-white p-4 shadow-sm" data-testid="usage-group-quotas">
+  <section v-if="!hideQuotas || showConcurrencyOnly" :class="{ 'rounded-lg border border-gray-200 bg-white p-4 shadow-sm': !hideQuotas }"
+    :data-testid="hideQuotas ? undefined : 'usage-group-quotas'">
     <div class="flex items-start justify-between gap-3">
       <div>
-        <h2 class="text-base font-semibold text-gray-900">{{ t('usageDashboard.groupUsageQuotasTitle') }}</h2>
+        <h2 v-if="!hideQuotas" class="text-base font-semibold text-gray-900">{{ t('usageDashboard.groupUsageQuotasTitle') }}</h2>
         <p
+          v-if="!props.memberRoute"
           data-testid="usage-user-concurrency"
           class="mt-2 inline-flex flex-wrap items-baseline gap-x-2 rounded-md border border-gray-200 bg-gray-50 px-2.5 py-1 text-sm"
         >
@@ -180,9 +190,9 @@ onBeforeUnmount(() => {
         <p v-if="props.poolStale" data-testid="pool-snapshot-status" role="status" class="mt-1 text-xs text-amber-700">
           {{ t(props.poolLoading ? 'usageDashboard.poolUpdating' : 'usageDashboard.poolPrevious') }}
         </p>
-        <p class="mt-1 text-sm text-gray-500">{{ t('usageDashboard.groupQuotasHelp') }}</p>
+        <p v-if="!hideQuotas && !props.memberRoute" class="mt-1 text-sm text-gray-500">{{ t('usageDashboard.groupQuotasHelp') }}</p>
       </div>
-      <QuotaResetRequestAction v-if="props.showResetRequest" plain />
+      <QuotaResetRequestAction v-if="!hideQuotas && props.showResetRequest" plain />
     </div>
 
     <div v-if="props.loading" class="mt-4 grid grid-cols-1 gap-4 lg:grid-cols-2 2xl:grid-cols-3" data-testid="usage-group-quotas-loading">
@@ -207,7 +217,7 @@ onBeforeUnmount(() => {
     />
 
     <div
-      v-else
+      v-else-if="!hideQuotas"
       class="mt-4 grid grid-cols-1 gap-4 lg:grid-cols-2 2xl:grid-cols-3"
       :class="(props.quotas?.groups?.length ?? 0) === 1 ? 'max-w-xl lg:grid-cols-1 2xl:grid-cols-1' : ''"
     >

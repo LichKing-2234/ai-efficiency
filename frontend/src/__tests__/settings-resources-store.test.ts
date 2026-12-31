@@ -168,6 +168,46 @@ describe('settings resources store', () => {
     expect(store.credentials).toEqual([afterSecondMutation])
   })
 
+  it('lets only a post-change read refresh usage and coalesces overlapping binding receipts', async () => {
+    const { listCredentials } = await import('@/api/credential')
+    const old = deferred<any>()
+    const fresh = deferred<any>()
+    vi.mocked(listCredentials).mockReturnValueOnce(old.promise).mockReturnValueOnce(fresh.promise)
+    const store = useSettingsResourcesStore()
+    const names = store.loadCredentials()
+    store.invalidateCredentialUsage()
+    const first = store.loadCredentials({ withUsage: true })
+    store.invalidateCredentialUsage()
+    const second = store.loadCredentials({ withUsage: true })
+
+    old.resolve({ data: { data: [credential] } })
+    await names
+    expect(store.credentialsLoaded).toBe(false)
+    expect(store.credentialsLoading).toBe(true)
+    expect(listCredentials).toHaveBeenCalledTimes(2)
+    fresh.resolve({ data: { data: [{ ...credential, usage_count: 2 }] } })
+    await Promise.all([first, second])
+    expect(store.credentials[0].usage_count).toBe(2)
+    await store.loadCredentials({ withUsage: true })
+    expect(listCredentials).toHaveBeenCalledTimes(2)
+  })
+
+  it('does not start a queued usage refresh after another tab changes the session', async () => {
+    const { listCredentials } = await import('@/api/credential')
+    const pending = deferred<any>()
+    vi.mocked(listCredentials).mockReturnValueOnce(pending.promise)
+    const store = useSettingsResourcesStore()
+    const old = store.loadCredentials()
+    store.invalidateCredentialUsage()
+    const refresh = store.loadCredentials({ withUsage: true })
+    localStorage.setItem('token', 'test-new-session')
+    pending.resolve({ data: { data: [credential] } })
+    await Promise.all([old, refresh])
+    expect(listCredentials).toHaveBeenCalledTimes(1)
+    expect(store.credentials).toEqual([])
+    expect(store.credentialsLoading).toBe(false)
+  })
+
   it('drains Directory source forces through the last mutation', async () => {
     const { listDirectorySources } = await import('@/api/directory')
     const initialRequest = deferred<any>()

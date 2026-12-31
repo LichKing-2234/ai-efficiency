@@ -8,8 +8,10 @@ import {
   getRepresentativeRelayPool,
   listRepresentativeRelayGroups,
   previewRepresentativeRelayRename,
+  saveRepresentativeRelayDraft,
 } from '@/api/representativeRelayAccounts'
 import { clearBrowserSession, replaceBrowserSession } from '@/auth/browserSession'
+import { setLocale } from '@/i18n'
 import RepresentativeRelayAccountsView from '@/views/RepresentativeRelayAccountsView.vue'
 
 vi.mock('@/api/representativeRelayAccounts', () => ({
@@ -117,6 +119,169 @@ it('keeps the pending group options when changing pages before selection', async
 beforeEach(() => {
   vi.resetAllMocks()
   vi.mocked(listRepresentativeRelayGroups).mockResolvedValue([group])
+})
+
+it.each([true, false])('keeps narrow account choices with their identities through filtering and resize (planning=%s)', async planning => {
+  let resize!: (event: { matches: boolean }) => void
+  vi.stubGlobal('matchMedia', vi.fn(() => ({
+    matches: false,
+    addEventListener: (_name: string, listener: typeof resize) => { resize = listener },
+    removeEventListener: vi.fn(),
+  })))
+  const groups = [group, { ...group, group_id: '8' }]
+  const prefix = 'Shared verification account with a long prefix '
+  const data = {
+    ...pool, accounts: [
+      { id: 110, name: prefix + '01', type: 'oauth', status: 'active', attached: true, desired: true },
+      { id: 111, name: prefix + '02', type: 'oauth', status: 'active', attached: false, desired: false },
+    ],
+  }
+  vi.mocked(listRepresentativeRelayGroups).mockResolvedValue(groups)
+  vi.mocked(getRepresentativeRelayPool).mockResolvedValue(data)
+  vi.mocked(getRepresentativeRelayPlan).mockResolvedValue({ ...data, planned_members: [], rename_available: true })
+  const load = planning ? getRepresentativeRelayPlan : getRepresentativeRelayPool
+  const view = mountView(planning)
+  try {
+    await flushPromises()
+    const groupInfo = () => view.get('[data-testid="representative-current-group"]').text()
+    const checks = () => view.findAll<HTMLInputElement>('input[type="checkbox"]')
+    expect(groupInfo()).toContain('#7')
+    view.getComponent({ name: 'ElSelect' }).vm.$emit('update:modelValue', '2/8')
+    await flushPromises()
+    expect(groupInfo()).toContain('#8')
+    expect(groupInfo()).toContain(group.provider_name)
+    const row = view.get('[data-testid="representative-account-111"]')
+    expect(row.text()).toContain(prefix + '02')
+    expect(row.text()).toContain('#111')
+    expect(row.text()).toContain('Other assigned groups')
+    expect(row.find('button').exists()).toBe(false)
+    expect(view.get('[data-testid="representative-account-110"] button').text()).toContain(prefix + '01')
+    expect(checks()).toHaveLength(2)
+    expect(checks()[1].element.labels?.[0]?.textContent).toContain('#111')
+    await checks()[1].setValue(true)
+    const search = view.get('input[placeholder]')
+    await search.setValue('111')
+    expect(checks()).toHaveLength(1)
+    expect(checks()[0].element.checked).toBe(true)
+    resize({ matches: true })
+    await flushPromises()
+    expect(view.find('[data-testid="representative-account-111"]').exists()).toBe(false)
+    expect(checks()).toHaveLength(1)
+    expect(checks()[0].element.checked).toBe(true)
+    expect(load).toHaveBeenCalledTimes(2)
+    expect(saveRepresentativeRelayDraft).not.toHaveBeenCalled()
+    resize({ matches: false })
+    await flushPromises()
+    await view.findAll('button').find(b => b.text() === 'Save account draft')!.trigger('click')
+    expect(saveRepresentativeRelayDraft).toHaveBeenCalledExactlyOnceWith(groups[1], pool.revision, [110, 111])
+  } finally {
+    view.unmount()
+    vi.unstubAllGlobals()
+  }
+})
+
+it('keeps an uneditable narrow account draft locked and searchable', async () => {
+  vi.stubGlobal('matchMedia', () => ({ matches: false, addEventListener() {}, removeEventListener() {} }))
+  vi.mocked(getRepresentativeRelayPool).mockResolvedValue({
+    ...pool, editable: false,
+    accounts: [{ id: 112, name: 'Account Alpha', type: 'oauth', status: 'active', attached: true, desired: true }],
+  })
+  const view = mountView()
+  try {
+    await flushPromises()
+    const input = view.get('input[placeholder]')
+    expect(view.get('input[type="checkbox"]').attributes('disabled')).toBeDefined()
+    await input.setValue('not-in-pool')
+    expect(view.find('input[type="checkbox"]').exists()).toBe(false)
+    expect(view.find('.el-empty').exists()).toBe(true)
+    await input.setValue('')
+    expect(view.get('input[type="checkbox"]').attributes('disabled')).toBeDefined()
+    expect(saveRepresentativeRelayDraft).not.toHaveBeenCalled()
+    expect(getRepresentativeRelayPool).toHaveBeenCalledTimes(1)
+  } finally {
+    view.unmount()
+    vi.unstubAllGlobals()
+  }
+})
+
+it.each([
+  [false, 'en-US'], [true, 'en-US'], [false, 'zh-CN'], [true, 'zh-CN'],
+] as const)('keeps the draft target with each narrow checkbox and the save action (planning=%s, %s)', async (planning, locale) => {
+  await setLocale(locale)
+  let resize!: (event: { matches: boolean }) => void
+  vi.stubGlobal('matchMedia', () => ({
+    matches: false,
+    addEventListener: (_: string, listener: typeof resize) => { resize = listener },
+    removeEventListener() {},
+  }))
+  const groups = ['Alpha', 'Beta', 'Gamma'].map((suffix, index) => ({
+    ...group, provider_id: index + 3, provider_name: 'Service ' + suffix, group_id: String(index + 101),
+    department_name: 'Review team · 独立跨区域项目交付验证组 ' + suffix,
+  }))
+  const read = (target: typeof group) => ({
+    ...pool, group_name: 'Group ' + target.provider_name.slice(8), revision: 'fixture-' + target.group_id,
+    editable: target.group_id !== '103', create_api_key_account: false, planned_members: [], rename_available: false,
+    accounts: Array.from({ length: 12 }, (_, i) => {
+      const id = Number(target.group_id) * 1000 + i + 1
+      return { id, name: 'Shared delivery verification account · 同名前缀验收账号 ' + id,
+        type: 'oauth', status: 'active', attached: id % 3 !== 0, desired: i === 0 }
+    }),
+  })
+  vi.mocked(listRepresentativeRelayGroups).mockResolvedValue(groups)
+  vi.mocked(getRepresentativeRelayPool).mockImplementation(async target => read(target))
+  vi.mocked(getRepresentativeRelayPlan).mockImplementation(async target => read(target))
+  const load = planning ? getRepresentativeRelayPlan : getRepresentativeRelayPool
+  const view = mountView(planning)
+  try {
+    await flushPromises()
+    document.body.appendChild(view.element)
+    const select = view.getComponent({ name: 'ElSelect' })
+    select.vm.$emit('update:modelValue', '4/102')
+    await flushPromises()
+    const row = (id: number) => view.get(`[data-testid="representative-account-${id}"]`)
+    const check = (id: number) => row(id).get<HTMLInputElement>('input[type="checkbox"]')
+    for (const id of [102002, 102007, 102012]) {
+      const item = row(id)
+      expect(item.text().indexOf('#' + id)).toBeLessThan(item.text().indexOf('Shared delivery'))
+      const label = check(id).element.labels![0]
+      expect(label.textContent).toContain('Group Beta')
+      expect(label.textContent).toContain('#102')
+      expect(label.textContent).toContain('#' + id)
+    }
+    const save = view.get('[data-testid="representative-save-draft"]')
+    const savedFor = () => view.get('[data-testid="representative-save-target"]').text()
+    expect(savedFor()).toContain('#102')
+    expect(savedFor()).toContain('Group Beta')
+    expect(save.attributes('aria-describedby')).toBe(view.get('[data-testid="representative-save-target"]').attributes('id'))
+    check(102002).element.focus()
+    expect(document.activeElement).toBe(check(102002).element)
+    check(102002).element.labels![0].click()
+    await flushPromises()
+    expect(check(102002).element.checked).toBe(true)
+    expect(check(102007).element.checked).toBe(false)
+    resize({ matches: true })
+    await flushPromises()
+    expect(view.find('[data-testid="representative-save-target"]').exists()).toBe(false)
+    resize({ matches: false })
+    await flushPromises()
+    expect(check(102002).element.checked).toBe(true)
+    expect(load).toHaveBeenCalledTimes(2)
+    expect(listRepresentativeRelayGroups).toHaveBeenCalledTimes(1)
+    expect(saveRepresentativeRelayDraft).not.toHaveBeenCalled()
+    await save.trigger('click')
+    expect(saveRepresentativeRelayDraft).toHaveBeenCalledExactlyOnceWith(groups[1], 'fixture-102', [102001, 102002])
+    await flushPromises()
+    select.vm.$emit('update:modelValue', '5/103')
+    await flushPromises()
+    expect(savedFor()).toContain('Group Gamma')
+    expect(savedFor()).not.toContain('Group Beta')
+    expect(check(103007).element.disabled).toBe(true)
+  } finally {
+    view.element.remove()
+    view.unmount()
+    vi.unstubAllGlobals()
+    await setLocale('en-US')
+  }
 })
 
 it('does not offer creation when the current group lacks the capability', async () => {

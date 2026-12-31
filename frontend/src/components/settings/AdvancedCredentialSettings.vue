@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onMounted, ref } from 'vue'
+import { ref, watch } from 'vue'
 import { captureSessionOwner } from '@/auth/browserSession'
 import { storeToRefs } from 'pinia'
 import { createCredential, deleteCredential, updateCredential } from '@/api/credential'
@@ -32,9 +32,10 @@ const credentialForm = ref({
 const credentialFormError = ref('')
 const credentialFormLoading = ref(false)
 
-onMounted(() => {
-  void settingsResources.loadCredentials()
-})
+// A successful binding receipt can arrive after switching to this section.
+watch(() => settingsResources.credentialUsageRevision, () => {
+  if (current()) void settingsResources.loadCredentials({ withUsage: true })
+}, { immediate: true })
 
 function tableCredential(row: unknown) {
   return row as Credential
@@ -168,7 +169,7 @@ function cancelCredentialDelete(event: MouseEvent, close: (event: MouseEvent) =>
       </ElButton>
     </div>
 
-    <SettingsLoadError v-if="credentialsError" :resource="t('settings.credentialStore')" @retry="settingsResources.loadCredentials()" />
+    <SettingsLoadError v-if="credentialsError" :resource="t('settings.credentialStore')" @retry="settingsResources.loadCredentials({ withUsage: true })" />
     <p v-else-if="credentialsLoading || !credentialsLoaded">{{ t('settings.loading') }}</p>
     <div v-else class="rounded-lg bg-white shadow">
       <ElEmpty

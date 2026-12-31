@@ -211,6 +211,49 @@ describe('production auth navigation hydration', () => {
     expect(getMe).toHaveBeenCalledTimes(1)
   })
 
+  it.each([true, false])('preserves a complete settings target when the profile is already available: %s', async (ready) => {
+    replaceBrowserSession({ accessToken: 'test-access', refreshToken: null })
+    vi.mocked(getMe).mockResolvedValue(userResponse(alice) as any)
+    const { router, pinia } = createHarness()
+    if (ready) useAuthStore(pinia).user = alice
+    const target = '/settings?section=code-platforms&filter=a%26b&filter=c#details'
+
+    await router.push({ path: '/login', query: { redirect: target } })
+
+    await vi.waitFor(() => expect(router.currentRoute.value.fullPath).toBe(target))
+    expect(router.currentRoute.value.query.filter).toEqual(['a&b', 'c'])
+    expect(getMe).toHaveBeenCalledTimes(ready ? 0 : 1)
+  })
+
+  it('keeps the selected section when Back revisits the login entry after form sign-in', async () => {
+    vi.mocked(apiLogin).mockResolvedValue(tokenResponse('test-access', null) as any)
+    vi.mocked(getMe).mockResolvedValue(userResponse(alice) as any)
+    const { router, wrapper } = createHarness({ loginComponent: LoginView })
+    const target = '/settings?section=organization-login#webhook'
+    await router.push(target)
+    await flushPromises()
+    expect(router.currentRoute.value.query.redirect).toBe(target)
+    await wrapper.get('input#username').setValue('alice')
+    await wrapper.get('input#password').setValue('test-password')
+    await wrapper.get('form').trigger('submit')
+    await vi.waitFor(() => expect(router.currentRoute.value.fullPath).toBe(target))
+
+    router.back()
+    await flushPromises()
+    expect(router.currentRoute.value.fullPath).toBe(target)
+    expect(apiLogin).toHaveBeenCalledTimes(1)
+    expect(getMe).toHaveBeenCalledTimes(1)
+  })
+
+  it('still checks the admin role on a login redirect with query and hash', async () => {
+    replaceBrowserSession({ accessToken: 'test-access', refreshToken: null })
+    const { router, pinia, loaders } = createHarness()
+    useAuthStore(pinia).user = bob
+    await router.push({ path: '/login', query: { redirect: '/settings?section=organization-login#webhook' } })
+    expect(router.currentRoute.value.fullPath).toBe('/')
+    expect(loaders.settings).not.toHaveBeenCalled()
+  })
+
   it('renders OAuth Authorize before hydration and keeps it visible after verified identity', async () => {
     const identity = deferred<ReturnType<typeof userResponse>>()
     replaceBrowserSession({ accessToken: 'token-a', refreshToken: 'refresh-a' })

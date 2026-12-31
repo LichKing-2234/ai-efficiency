@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"testing"
+	"time"
 
 	"github.com/ai-efficiency/backend/ent"
 	"github.com/ai-efficiency/backend/ent/prsyncjob"
@@ -26,6 +27,10 @@ func (m *mockPRSyncJobber) Sync(ctx context.Context, provider scm.SCMProvider, r
 
 func (m *mockPRSyncJobber) StartSyncJob(ctx context.Context, provider scm.SCMProvider, rc *ent.RepoConfig) (*ent.PRSyncJob, bool, error) {
 	return m.startFn(ctx, provider, rc)
+}
+
+func (m *mockPRSyncJobber) RestartSyncJob(context.Context, scm.SCMProvider, *ent.RepoConfig, int, time.Time) (*ent.PRSyncJob, error) {
+	return nil, fmt.Errorf("unexpected restart")
 }
 
 func (m *mockPRSyncJobber) RunSyncJob(ctx context.Context, jobID int, provider scm.SCMProvider, rc *ent.RepoConfig) (*prsync.SyncResult, error) {
@@ -52,6 +57,7 @@ func attachPRSyncJobRoutes(t *testing.T, env *mockTestEnv, repoSCM repoSCMProvid
 	api := env.router.Group("/api/v1")
 	api.Use(auth.RequireAuth(env.authSvc))
 	api.POST("/repos/:id/sync-prs", prHandler.SyncPRs)
+	api.POST("/repos/:id/pr-sync-job/restart", auth.RequireAdmin(), prHandler.RestartPRSyncJob)
 	api.GET("/repos/:id/pr-sync-job/latest", prHandler.GetLatestSyncJobForRepo)
 	api.GET("/pr-sync-jobs/:id", prHandler.GetSyncJob)
 }
