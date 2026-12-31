@@ -18,6 +18,8 @@ type Tx struct {
 	AccountQuotaSweep *AccountQuotaSweepClient
 	// AdminSubscriptionJob is the client for interacting with the AdminSubscriptionJob builders.
 	AdminSubscriptionJob *AdminSubscriptionJobClient
+	// AgoraConnectorGrant is the client for interacting with the AgoraConnectorGrant builders.
+	AgoraConnectorGrant *AgoraConnectorGrantClient
 	// AttributionClaimGroup is the client for interacting with the AttributionClaimGroup builders.
 	AttributionClaimGroup *AttributionClaimGroupClient
 	// AttributionRequestClaim is the client for interacting with the AttributionRequestClaim builders.
@@ -238,6 +240,7 @@ func (tx *Tx) init() {
 	tx.AccountQuotaObservation = NewAccountQuotaObservationClient(tx.config)
 	tx.AccountQuotaSweep = NewAccountQuotaSweepClient(tx.config)
 	tx.AdminSubscriptionJob = NewAdminSubscriptionJobClient(tx.config)
+	tx.AgoraConnectorGrant = NewAgoraConnectorGrantClient(tx.config)
 	tx.AttributionClaimGroup = NewAttributionClaimGroupClient(tx.config)
 	tx.AttributionRequestClaim = NewAttributionRequestClaimClient(tx.config)
 	tx.AttributionUsagePool = NewAttributionUsagePoolClient(tx.config)

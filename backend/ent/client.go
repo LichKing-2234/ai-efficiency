@@ -18,6 +18,7 @@ import (
 	"github.com/ai-efficiency/backend/ent/accountquotaobservation"
 	"github.com/ai-efficiency/backend/ent/accountquotasweep"
 	"github.com/ai-efficiency/backend/ent/adminsubscriptionjob"
+	"github.com/ai-efficiency/backend/ent/agoraconnectorgrant"
 	"github.com/ai-efficiency/backend/ent/attributionclaimgroup"
 	"github.com/ai-efficiency/backend/ent/attributionrequestclaim"
 	"github.com/ai-efficiency/backend/ent/attributionusagepool"
@@ -74,6 +75,8 @@ type Client struct {
 	AccountQuotaSweep *AccountQuotaSweepClient
 	// AdminSubscriptionJob is the client for interacting with the AdminSubscriptionJob builders.
 	AdminSubscriptionJob *AdminSubscriptionJobClient
+	// AgoraConnectorGrant is the client for interacting with the AgoraConnectorGrant builders.
+	AgoraConnectorGrant *AgoraConnectorGrantClient
 	// AttributionClaimGroup is the client for interacting with the AttributionClaimGroup builders.
 	AttributionClaimGroup *AttributionClaimGroupClient
 	// AttributionRequestClaim is the client for interacting with the AttributionRequestClaim builders.
@@ -174,6 +177,7 @@ func (c *Client) init() {
 	c.AccountQuotaObservation = NewAccountQuotaObservationClient(c.config)
 	c.AccountQuotaSweep = NewAccountQuotaSweepClient(c.config)
 	c.AdminSubscriptionJob = NewAdminSubscriptionJobClient(c.config)
+	c.AgoraConnectorGrant = NewAgoraConnectorGrantClient(c.config)
 	c.AttributionClaimGroup = NewAttributionClaimGroupClient(c.config)
 	c.AttributionRequestClaim = NewAttributionRequestClaimClient(c.config)
 	c.AttributionUsagePool = NewAttributionUsagePoolClient(c.config)
@@ -312,6 +316,7 @@ func (c *Client) Tx(ctx context.Context) (*Tx, error) {
 		AccountQuotaObservation:       NewAccountQuotaObservationClient(cfg),
 		AccountQuotaSweep:             NewAccountQuotaSweepClient(cfg),
 		AdminSubscriptionJob:          NewAdminSubscriptionJobClient(cfg),
+		AgoraConnectorGrant:           NewAgoraConnectorGrantClient(cfg),
 		AttributionClaimGroup:         NewAttributionClaimGroupClient(cfg),
 		AttributionRequestClaim:       NewAttributionRequestClaimClient(cfg),
 		AttributionUsagePool:          NewAttributionUsagePoolClient(cfg),
@@ -377,6 +382,7 @@ func (c *Client) BeginTx(ctx context.Context, opts *sql.TxOptions) (*Tx, error) 
 		AccountQuotaObservation:       NewAccountQuotaObservationClient(cfg),
 		AccountQuotaSweep:             NewAccountQuotaSweepClient(cfg),
 		AdminSubscriptionJob:          NewAdminSubscriptionJobClient(cfg),
+		AgoraConnectorGrant:           NewAgoraConnectorGrantClient(cfg),
 		AttributionClaimGroup:         NewAttributionClaimGroupClient(cfg),
 		AttributionRequestClaim:       NewAttributionRequestClaimClient(cfg),
 		AttributionUsagePool:          NewAttributionUsagePoolClient(cfg),
@@ -450,20 +456,20 @@ func (c *Client) Close() error {
 func (c *Client) Use(hooks ...Hook) {
 	for _, n := range []interface{ Use(...Hook) }{
 		c.AccountQuotaObservation, c.AccountQuotaSweep, c.AdminSubscriptionJob,
-		c.AttributionClaimGroup, c.AttributionRequestClaim, c.AttributionUsagePool,
-		c.AttributionUsagePoolCommit, c.AutoWonderTaskGrant, c.AutoWonderTaskOperation,
-		c.CommitCheckpoint, c.CommitRewrite, c.Credential, c.DirectoryDepartment,
-		c.DirectoryMember, c.DirectoryMemberDepartment, c.DirectoryOffboardingAction,
-		c.DirectoryOffboardingWhitelist, c.DirectorySource, c.DirectorySyncRun,
-		c.OwnerAccountOperation, c.PRCommitUsageSnapshot, c.PRSyncJob,
-		c.PrAttributionRun, c.PrRecord, c.QuotaResetApproverConfig,
-		c.QuotaResetNotificationSetting, c.QuotaResetRequest, c.QuotaResetRequestEvent,
-		c.RelationshipOperation, c.RelationshipOperationAttempt,
-		c.RelationshipOperationMapping, c.RelationshipOperationStep,
-		c.RelayGroupMapping, c.RelayProvider, c.RepoConfig, c.ReportingInstallation,
-		c.ScmProvider, c.SystemSetting, c.TeamAccount, c.TeamAccountEvent,
-		c.TeamAccountKey, c.TeamAccountManager, c.TeamUsageRateMultiplierAudit,
-		c.ToolUsageEvent, c.User, c.WebhookDeadLetter,
+		c.AgoraConnectorGrant, c.AttributionClaimGroup, c.AttributionRequestClaim,
+		c.AttributionUsagePool, c.AttributionUsagePoolCommit, c.AutoWonderTaskGrant,
+		c.AutoWonderTaskOperation, c.CommitCheckpoint, c.CommitRewrite, c.Credential,
+		c.DirectoryDepartment, c.DirectoryMember, c.DirectoryMemberDepartment,
+		c.DirectoryOffboardingAction, c.DirectoryOffboardingWhitelist,
+		c.DirectorySource, c.DirectorySyncRun, c.OwnerAccountOperation,
+		c.PRCommitUsageSnapshot, c.PRSyncJob, c.PrAttributionRun, c.PrRecord,
+		c.QuotaResetApproverConfig, c.QuotaResetNotificationSetting,
+		c.QuotaResetRequest, c.QuotaResetRequestEvent, c.RelationshipOperation,
+		c.RelationshipOperationAttempt, c.RelationshipOperationMapping,
+		c.RelationshipOperationStep, c.RelayGroupMapping, c.RelayProvider,
+		c.RepoConfig, c.ReportingInstallation, c.ScmProvider, c.SystemSetting,
+		c.TeamAccount, c.TeamAccountEvent, c.TeamAccountKey, c.TeamAccountManager,
+		c.TeamUsageRateMultiplierAudit, c.ToolUsageEvent, c.User, c.WebhookDeadLetter,
 	} {
 		n.Use(hooks...)
 	}
@@ -474,20 +480,20 @@ func (c *Client) Use(hooks ...Hook) {
 func (c *Client) Intercept(interceptors ...Interceptor) {
 	for _, n := range []interface{ Intercept(...Interceptor) }{
 		c.AccountQuotaObservation, c.AccountQuotaSweep, c.AdminSubscriptionJob,
-		c.AttributionClaimGroup, c.AttributionRequestClaim, c.AttributionUsagePool,
-		c.AttributionUsagePoolCommit, c.AutoWonderTaskGrant, c.AutoWonderTaskOperation,
-		c.CommitCheckpoint, c.CommitRewrite, c.Credential, c.DirectoryDepartment,
-		c.DirectoryMember, c.DirectoryMemberDepartment, c.DirectoryOffboardingAction,
-		c.DirectoryOffboardingWhitelist, c.DirectorySource, c.DirectorySyncRun,
-		c.OwnerAccountOperation, c.PRCommitUsageSnapshot, c.PRSyncJob,
-		c.PrAttributionRun, c.PrRecord, c.QuotaResetApproverConfig,
-		c.QuotaResetNotificationSetting, c.QuotaResetRequest, c.QuotaResetRequestEvent,
-		c.RelationshipOperation, c.RelationshipOperationAttempt,
-		c.RelationshipOperationMapping, c.RelationshipOperationStep,
-		c.RelayGroupMapping, c.RelayProvider, c.RepoConfig, c.ReportingInstallation,
-		c.ScmProvider, c.SystemSetting, c.TeamAccount, c.TeamAccountEvent,
-		c.TeamAccountKey, c.TeamAccountManager, c.TeamUsageRateMultiplierAudit,
-		c.ToolUsageEvent, c.User, c.WebhookDeadLetter,
+		c.AgoraConnectorGrant, c.AttributionClaimGroup, c.AttributionRequestClaim,
+		c.AttributionUsagePool, c.AttributionUsagePoolCommit, c.AutoWonderTaskGrant,
+		c.AutoWonderTaskOperation, c.CommitCheckpoint, c.CommitRewrite, c.Credential,
+		c.DirectoryDepartment, c.DirectoryMember, c.DirectoryMemberDepartment,
+		c.DirectoryOffboardingAction, c.DirectoryOffboardingWhitelist,
+		c.DirectorySource, c.DirectorySyncRun, c.OwnerAccountOperation,
+		c.PRCommitUsageSnapshot, c.PRSyncJob, c.PrAttributionRun, c.PrRecord,
+		c.QuotaResetApproverConfig, c.QuotaResetNotificationSetting,
+		c.QuotaResetRequest, c.QuotaResetRequestEvent, c.RelationshipOperation,
+		c.RelationshipOperationAttempt, c.RelationshipOperationMapping,
+		c.RelationshipOperationStep, c.RelayGroupMapping, c.RelayProvider,
+		c.RepoConfig, c.ReportingInstallation, c.ScmProvider, c.SystemSetting,
+		c.TeamAccount, c.TeamAccountEvent, c.TeamAccountKey, c.TeamAccountManager,
+		c.TeamUsageRateMultiplierAudit, c.ToolUsageEvent, c.User, c.WebhookDeadLetter,
 	} {
 		n.Intercept(interceptors...)
 	}
@@ -502,6 +508,8 @@ func (c *Client) Mutate(ctx context.Context, m Mutation) (Value, error) {
 		return c.AccountQuotaSweep.mutate(ctx, m)
 	case *AdminSubscriptionJobMutation:
 		return c.AdminSubscriptionJob.mutate(ctx, m)
+	case *AgoraConnectorGrantMutation:
+		return c.AgoraConnectorGrant.mutate(ctx, m)
 	case *AttributionClaimGroupMutation:
 		return c.AttributionClaimGroup.mutate(ctx, m)
 	case *AttributionRequestClaimMutation:
@@ -989,6 +997,155 @@ func (c *AdminSubscriptionJobClient) mutate(ctx context.Context, m *AdminSubscri
 		return (&AdminSubscriptionJobDelete{config: c.config, hooks: c.Hooks(), mutation: m}).Exec(ctx)
 	default:
 		return nil, fmt.Errorf("ent: unknown AdminSubscriptionJob mutation op: %q", m.Op())
+	}
+}
+
+// AgoraConnectorGrantClient is a client for the AgoraConnectorGrant schema.
+type AgoraConnectorGrantClient struct {
+	config
+}
+
+// NewAgoraConnectorGrantClient returns a client for the AgoraConnectorGrant from the given config.
+func NewAgoraConnectorGrantClient(c config) *AgoraConnectorGrantClient {
+	return &AgoraConnectorGrantClient{config: c}
+}
+
+// Use adds a list of mutation hooks to the hooks stack.
+// A call to `Use(f, g, h)` equals to `agoraconnectorgrant.Hooks(f(g(h())))`.
+func (c *AgoraConnectorGrantClient) Use(hooks ...Hook) {
+	c.hooks.AgoraConnectorGrant = append(c.hooks.AgoraConnectorGrant, hooks...)
+}
+
+// Intercept adds a list of query interceptors to the interceptors stack.
+// A call to `Intercept(f, g, h)` equals to `agoraconnectorgrant.Intercept(f(g(h())))`.
+func (c *AgoraConnectorGrantClient) Intercept(interceptors ...Interceptor) {
+	c.inters.AgoraConnectorGrant = append(c.inters.AgoraConnectorGrant, interceptors...)
+}
+
+// Create returns a builder for creating a AgoraConnectorGrant entity.
+func (c *AgoraConnectorGrantClient) Create() *AgoraConnectorGrantCreate {
+	mutation := newAgoraConnectorGrantMutation(c.config, OpCreate)
+	return &AgoraConnectorGrantCreate{config: c.config, hooks: c.Hooks(), mutation: mutation}
+}
+
+// CreateBulk returns a builder for creating a bulk of AgoraConnectorGrant entities.
+func (c *AgoraConnectorGrantClient) CreateBulk(builders ...*AgoraConnectorGrantCreate) *AgoraConnectorGrantCreateBulk {
+	return &AgoraConnectorGrantCreateBulk{config: c.config, builders: builders}
+}
+
+// MapCreateBulk creates a bulk creation builder from the given slice. For each item in the slice, the function creates
+// a builder and applies setFunc on it.
+func (c *AgoraConnectorGrantClient) MapCreateBulk(slice any, setFunc func(*AgoraConnectorGrantCreate, int)) *AgoraConnectorGrantCreateBulk {
+	rv := reflect.ValueOf(slice)
+	if rv.Kind() != reflect.Slice {
+		return &AgoraConnectorGrantCreateBulk{err: fmt.Errorf("calling to AgoraConnectorGrantClient.MapCreateBulk with wrong type %T, need slice", slice)}
+	}
+	builders := make([]*AgoraConnectorGrantCreate, rv.Len())
+	for i := 0; i < rv.Len(); i++ {
+		builders[i] = c.Create()
+		setFunc(builders[i], i)
+	}
+	return &AgoraConnectorGrantCreateBulk{config: c.config, builders: builders}
+}
+
+// Update returns an update builder for AgoraConnectorGrant.
+func (c *AgoraConnectorGrantClient) Update() *AgoraConnectorGrantUpdate {
+	mutation := newAgoraConnectorGrantMutation(c.config, OpUpdate)
+	return &AgoraConnectorGrantUpdate{config: c.config, hooks: c.Hooks(), mutation: mutation}
+}
+
+// UpdateOne returns an update builder for the given entity.
+func (c *AgoraConnectorGrantClient) UpdateOne(acg *AgoraConnectorGrant) *AgoraConnectorGrantUpdateOne {
+	mutation := newAgoraConnectorGrantMutation(c.config, OpUpdateOne, withAgoraConnectorGrant(acg))
+	return &AgoraConnectorGrantUpdateOne{config: c.config, hooks: c.Hooks(), mutation: mutation}
+}
+
+// UpdateOneID returns an update builder for the given id.
+func (c *AgoraConnectorGrantClient) UpdateOneID(id int) *AgoraConnectorGrantUpdateOne {
+	mutation := newAgoraConnectorGrantMutation(c.config, OpUpdateOne, withAgoraConnectorGrantID(id))
+	return &AgoraConnectorGrantUpdateOne{config: c.config, hooks: c.Hooks(), mutation: mutation}
+}
+
+// Delete returns a delete builder for AgoraConnectorGrant.
+func (c *AgoraConnectorGrantClient) Delete() *AgoraConnectorGrantDelete {
+	mutation := newAgoraConnectorGrantMutation(c.config, OpDelete)
+	return &AgoraConnectorGrantDelete{config: c.config, hooks: c.Hooks(), mutation: mutation}
+}
+
+// DeleteOne returns a builder for deleting the given entity.
+func (c *AgoraConnectorGrantClient) DeleteOne(acg *AgoraConnectorGrant) *AgoraConnectorGrantDeleteOne {
+	return c.DeleteOneID(acg.ID)
+}
+
+// DeleteOneID returns a builder for deleting the given entity by its id.
+func (c *AgoraConnectorGrantClient) DeleteOneID(id int) *AgoraConnectorGrantDeleteOne {
+	builder := c.Delete().Where(agoraconnectorgrant.ID(id))
+	builder.mutation.id = &id
+	builder.mutation.op = OpDeleteOne
+	return &AgoraConnectorGrantDeleteOne{builder}
+}
+
+// Query returns a query builder for AgoraConnectorGrant.
+func (c *AgoraConnectorGrantClient) Query() *AgoraConnectorGrantQuery {
+	return &AgoraConnectorGrantQuery{
+		config: c.config,
+		ctx:    &QueryContext{Type: TypeAgoraConnectorGrant},
+		inters: c.Interceptors(),
+	}
+}
+
+// Get returns a AgoraConnectorGrant entity by its id.
+func (c *AgoraConnectorGrantClient) Get(ctx context.Context, id int) (*AgoraConnectorGrant, error) {
+	return c.Query().Where(agoraconnectorgrant.ID(id)).Only(ctx)
+}
+
+// GetX is like Get, but panics if an error occurs.
+func (c *AgoraConnectorGrantClient) GetX(ctx context.Context, id int) *AgoraConnectorGrant {
+	obj, err := c.Get(ctx, id)
+	if err != nil {
+		panic(err)
+	}
+	return obj
+}
+
+// QueryUser queries the user edge of a AgoraConnectorGrant.
+func (c *AgoraConnectorGrantClient) QueryUser(acg *AgoraConnectorGrant) *UserQuery {
+	query := (&UserClient{config: c.config}).Query()
+	query.path = func(context.Context) (fromV *sql.Selector, _ error) {
+		id := acg.ID
+		step := sqlgraph.NewStep(
+			sqlgraph.From(agoraconnectorgrant.Table, agoraconnectorgrant.FieldID, id),
+			sqlgraph.To(user.Table, user.FieldID),
+			sqlgraph.Edge(sqlgraph.M2O, false, agoraconnectorgrant.UserTable, agoraconnectorgrant.UserColumn),
+		)
+		fromV = sqlgraph.Neighbors(acg.driver.Dialect(), step)
+		return fromV, nil
+	}
+	return query
+}
+
+// Hooks returns the client hooks.
+func (c *AgoraConnectorGrantClient) Hooks() []Hook {
+	return c.hooks.AgoraConnectorGrant
+}
+
+// Interceptors returns the client interceptors.
+func (c *AgoraConnectorGrantClient) Interceptors() []Interceptor {
+	return c.inters.AgoraConnectorGrant
+}
+
+func (c *AgoraConnectorGrantClient) mutate(ctx context.Context, m *AgoraConnectorGrantMutation) (Value, error) {
+	switch m.Op() {
+	case OpCreate:
+		return (&AgoraConnectorGrantCreate{config: c.config, hooks: c.Hooks(), mutation: m}).Save(ctx)
+	case OpUpdate:
+		return (&AgoraConnectorGrantUpdate{config: c.config, hooks: c.Hooks(), mutation: m}).Save(ctx)
+	case OpUpdateOne:
+		return (&AgoraConnectorGrantUpdateOne{config: c.config, hooks: c.Hooks(), mutation: m}).Save(ctx)
+	case OpDelete, OpDeleteOne:
+		return (&AgoraConnectorGrantDelete{config: c.config, hooks: c.Hooks(), mutation: m}).Exec(ctx)
+	default:
+		return nil, fmt.Errorf("ent: unknown AgoraConnectorGrant mutation op: %q", m.Op())
 	}
 }
 
@@ -7438,35 +7595,35 @@ func (c *WebhookDeadLetterClient) mutate(ctx context.Context, m *WebhookDeadLett
 type (
 	hooks struct {
 		AccountQuotaObservation, AccountQuotaSweep, AdminSubscriptionJob,
-		AttributionClaimGroup, AttributionRequestClaim, AttributionUsagePool,
-		AttributionUsagePoolCommit, AutoWonderTaskGrant, AutoWonderTaskOperation,
-		CommitCheckpoint, CommitRewrite, Credential, DirectoryDepartment,
-		DirectoryMember, DirectoryMemberDepartment, DirectoryOffboardingAction,
-		DirectoryOffboardingWhitelist, DirectorySource, DirectorySyncRun,
-		OwnerAccountOperation, PRCommitUsageSnapshot, PRSyncJob, PrAttributionRun,
-		PrRecord, QuotaResetApproverConfig, QuotaResetNotificationSetting,
-		QuotaResetRequest, QuotaResetRequestEvent, RelationshipOperation,
-		RelationshipOperationAttempt, RelationshipOperationMapping,
-		RelationshipOperationStep, RelayGroupMapping, RelayProvider, RepoConfig,
-		ReportingInstallation, ScmProvider, SystemSetting, TeamAccount,
-		TeamAccountEvent, TeamAccountKey, TeamAccountManager,
+		AgoraConnectorGrant, AttributionClaimGroup, AttributionRequestClaim,
+		AttributionUsagePool, AttributionUsagePoolCommit, AutoWonderTaskGrant,
+		AutoWonderTaskOperation, CommitCheckpoint, CommitRewrite, Credential,
+		DirectoryDepartment, DirectoryMember, DirectoryMemberDepartment,
+		DirectoryOffboardingAction, DirectoryOffboardingWhitelist, DirectorySource,
+		DirectorySyncRun, OwnerAccountOperation, PRCommitUsageSnapshot, PRSyncJob,
+		PrAttributionRun, PrRecord, QuotaResetApproverConfig,
+		QuotaResetNotificationSetting, QuotaResetRequest, QuotaResetRequestEvent,
+		RelationshipOperation, RelationshipOperationAttempt,
+		RelationshipOperationMapping, RelationshipOperationStep, RelayGroupMapping,
+		RelayProvider, RepoConfig, ReportingInstallation, ScmProvider, SystemSetting,
+		TeamAccount, TeamAccountEvent, TeamAccountKey, TeamAccountManager,
 		TeamUsageRateMultiplierAudit, ToolUsageEvent, User,
 		WebhookDeadLetter []ent.Hook
 	}
 	inters struct {
 		AccountQuotaObservation, AccountQuotaSweep, AdminSubscriptionJob,
-		AttributionClaimGroup, AttributionRequestClaim, AttributionUsagePool,
-		AttributionUsagePoolCommit, AutoWonderTaskGrant, AutoWonderTaskOperation,
-		CommitCheckpoint, CommitRewrite, Credential, DirectoryDepartment,
-		DirectoryMember, DirectoryMemberDepartment, DirectoryOffboardingAction,
-		DirectoryOffboardingWhitelist, DirectorySource, DirectorySyncRun,
-		OwnerAccountOperation, PRCommitUsageSnapshot, PRSyncJob, PrAttributionRun,
-		PrRecord, QuotaResetApproverConfig, QuotaResetNotificationSetting,
-		QuotaResetRequest, QuotaResetRequestEvent, RelationshipOperation,
-		RelationshipOperationAttempt, RelationshipOperationMapping,
-		RelationshipOperationStep, RelayGroupMapping, RelayProvider, RepoConfig,
-		ReportingInstallation, ScmProvider, SystemSetting, TeamAccount,
-		TeamAccountEvent, TeamAccountKey, TeamAccountManager,
+		AgoraConnectorGrant, AttributionClaimGroup, AttributionRequestClaim,
+		AttributionUsagePool, AttributionUsagePoolCommit, AutoWonderTaskGrant,
+		AutoWonderTaskOperation, CommitCheckpoint, CommitRewrite, Credential,
+		DirectoryDepartment, DirectoryMember, DirectoryMemberDepartment,
+		DirectoryOffboardingAction, DirectoryOffboardingWhitelist, DirectorySource,
+		DirectorySyncRun, OwnerAccountOperation, PRCommitUsageSnapshot, PRSyncJob,
+		PrAttributionRun, PrRecord, QuotaResetApproverConfig,
+		QuotaResetNotificationSetting, QuotaResetRequest, QuotaResetRequestEvent,
+		RelationshipOperation, RelationshipOperationAttempt,
+		RelationshipOperationMapping, RelationshipOperationStep, RelayGroupMapping,
+		RelayProvider, RepoConfig, ReportingInstallation, ScmProvider, SystemSetting,
+		TeamAccount, TeamAccountEvent, TeamAccountKey, TeamAccountManager,
 		TeamUsageRateMultiplierAudit, ToolUsageEvent, User,
 		WebhookDeadLetter []ent.Interceptor
 	}

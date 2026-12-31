@@ -26,6 +26,36 @@ Admin Relay credentials are not user credentials. They may resolve and manage
 Relay identities, but a user-scoped operation that requires an upstream user
 JWT uses a stored or generated Relay user password.
 
+## Agora Connector personal access
+
+`agora_connector.enabled` defaults to false. Enabling it registers the
+personal grant controls and requires the ID of the current full-company
+directory source. An optional list of local AE user IDs restricts eligibility.
+The equivalent deployment variables are `AE_AGORA_CONNECTOR_ENABLED`,
+`AE_AGORA_CONNECTOR_DIRECTORY_SOURCE_ID` and
+`AE_AGORA_CONNECTOR_PILOT_USER_IDS` (comma-separated).
+
+The AI Setup and Configuration page lets the authenticated employee issue,
+rotate or revoke one Agora Connector credential through
+`GET/PUT/DELETE /api/v1/user/connections/agora`. A credential is shown once,
+expires 30 days after issue and is stored by AE only as a digest. Rotation
+invalidates the previous credential and retains the connector-specific subject.
+The browser manages the grant using its ordinary AE session.
+
+Only three self-read routes accept the Connector credential. The handler derives
+the AE employee from the grant and verifies the active directory membership,
+directory email, pilot eligibility and offboarding or disable state on each
+read. The Connector backend compares `GET /api/v1/connectors/agora/me`
+(`subject`, `employee_email`) with its verified company SSO account before
+binding and keeps the stable subject pinned to the same account on reconnect.
+The identity response is for binding and must stay out of chat actions.
+Connector requests cannot choose a user. AE browser and CLI tokens, refresh
+tokens and Relay keys cannot authenticate to these routes. The Connector
+credential is not accepted by the ordinary AE routes. Grant results and the
+three Connector reads use `Cache-Control: no-store`. Admin disable and
+directory offboarding revoke the grant. A restored employee issues a new
+credential. See [Connector usage reads](usage-and-quota.md#agora-connector-personal-reads).
+
 ## Private Tibo identity lookup
 
 The optional Tibo listener accepts a dedicated service bearer and a pinned TLS

@@ -15,6 +15,9 @@ type AccountQuotaSweep func(*sql.Selector)
 // AdminSubscriptionJob is the predicate function for adminsubscriptionjob builders.
 type AdminSubscriptionJob func(*sql.Selector)
 
+// AgoraConnectorGrant is the predicate function for agoraconnectorgrant builders.
+type AgoraConnectorGrant func(*sql.Selector)
+
 // AttributionClaimGroup is the predicate function for attributionclaimgroup builders.
 type AttributionClaimGroup func(*sql.Selector)
 

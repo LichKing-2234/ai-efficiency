@@ -12,21 +12,28 @@ import (
 )
 
 type Config struct {
-	Server       ServerConfig         `mapstructure:"server"`
-	Metrics      MetricsConfig        `mapstructure:"metrics"`
-	HTTPClient   HTTPClientConfig     `mapstructure:"http_client"`
-	DB           DBConfig             `mapstructure:"db"`
-	Redis        RedisConfig          `mapstructure:"redis"`
-	Prewarmer    PrewarmerConfig      `mapstructure:"prewarmer"`
-	Auth         AuthConfig           `mapstructure:"auth"`
-	Encryption   EncryptionConfig     `mapstructure:"encryption"`
-	Relay        RelayConfig          `mapstructure:"relay"`
-	Attribution  AttributionConfig    `mapstructure:"attribution"`
-	VersionCheck VersionCheckConfig   `mapstructure:"version_check"`
-	Guides       GuidesConfig         `mapstructure:"guides"`
-	Directory    DirectoryConfig      `mapstructure:"directory"`
-	AutoWonder   AutoWonderTaskConfig `mapstructure:"autowonder"`
-	TiboIdentity TiboIdentityConfig   `mapstructure:"tibo_identity"`
+	Server         ServerConfig         `mapstructure:"server"`
+	Metrics        MetricsConfig        `mapstructure:"metrics"`
+	HTTPClient     HTTPClientConfig     `mapstructure:"http_client"`
+	DB             DBConfig             `mapstructure:"db"`
+	Redis          RedisConfig          `mapstructure:"redis"`
+	Prewarmer      PrewarmerConfig      `mapstructure:"prewarmer"`
+	Auth           AuthConfig           `mapstructure:"auth"`
+	Encryption     EncryptionConfig     `mapstructure:"encryption"`
+	Relay          RelayConfig          `mapstructure:"relay"`
+	Attribution    AttributionConfig    `mapstructure:"attribution"`
+	VersionCheck   VersionCheckConfig   `mapstructure:"version_check"`
+	Guides         GuidesConfig         `mapstructure:"guides"`
+	Directory      DirectoryConfig      `mapstructure:"directory"`
+	AutoWonder     AutoWonderTaskConfig `mapstructure:"autowonder"`
+	TiboIdentity   TiboIdentityConfig   `mapstructure:"tibo_identity"`
+	AgoraConnector AgoraConnectorConfig `mapstructure:"agora_connector"`
+}
+
+type AgoraConnectorConfig struct {
+	Enabled           bool  `mapstructure:"enabled"`
+	DirectorySourceID int   `mapstructure:"directory_source_id"`
+	PilotUserIDs      []int `mapstructure:"pilot_user_ids"`
 }
 
 type TiboIdentityConfig struct {
@@ -259,6 +266,7 @@ func Load(path string) (*Config, error) {
 	v.SetDefault("autowonder.operation_maximum_micros", 0)
 	v.SetDefault("autowonder.grant_maximum_micros", 0)
 	v.SetDefault("directory.auto_disable.enabled", false)
+	v.SetDefault("agora_connector.enabled", false)
 	v.SetDefault("relay.owner_account_impersonation_enabled", false)
 	v.SetDefault("attribution.ledger_epoch", "shadow_v2")
 	v.SetDefault("attribution.v1_write_policy", "accept")
@@ -305,6 +313,9 @@ func Load(path string) (*Config, error) {
 		"server.readiness_timeout_seconds",
 		"server.request_timeout_seconds",
 		"metrics.listen_address",
+		"agora_connector.enabled",
+		"agora_connector.directory_source_id",
+		"agora_connector.pilot_user_ids",
 		"tibo_identity.enabled",
 		"tibo_identity.listen_address",
 		"tibo_identity.tls_cert_file",
@@ -398,6 +409,14 @@ func Load(path string) (*Config, error) {
 	var cfg Config
 	if err := v.Unmarshal(&cfg); err != nil {
 		return nil, err
+	}
+	if cfg.AgoraConnector.Enabled && cfg.AgoraConnector.DirectorySourceID <= 0 {
+		return nil, fmt.Errorf("agora_connector.directory_source_id is required when enabled")
+	}
+	for _, id := range cfg.AgoraConnector.PilotUserIDs {
+		if id <= 0 {
+			return nil, fmt.Errorf("agora_connector.pilot_user_ids must be positive")
+		}
 	}
 	if _, err := AttributionCutoverTime(cfg.Attribution); err != nil {
 		return nil, err

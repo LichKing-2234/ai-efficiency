@@ -132,6 +132,37 @@ var (
 			},
 		},
 	}
+	// AgoraConnectorGrantsColumns holds the columns for the "agora_connector_grants" table.
+	AgoraConnectorGrantsColumns = []*schema.Column{
+		{Name: "id", Type: field.TypeInt, Increment: true},
+		{Name: "subject", Type: field.TypeString, Unique: true},
+		{Name: "employee_email", Type: field.TypeString},
+		{Name: "token_digest", Type: field.TypeString, Unique: true, Nullable: true},
+		{Name: "expires_at", Type: field.TypeTime},
+		{Name: "revoked_at", Type: field.TypeTime, Nullable: true},
+		{Name: "user_id", Type: field.TypeInt},
+	}
+	// AgoraConnectorGrantsTable holds the schema information for the "agora_connector_grants" table.
+	AgoraConnectorGrantsTable = &schema.Table{
+		Name:       "agora_connector_grants",
+		Columns:    AgoraConnectorGrantsColumns,
+		PrimaryKey: []*schema.Column{AgoraConnectorGrantsColumns[0]},
+		ForeignKeys: []*schema.ForeignKey{
+			{
+				Symbol:     "agora_connector_grants_users_user",
+				Columns:    []*schema.Column{AgoraConnectorGrantsColumns[6]},
+				RefColumns: []*schema.Column{UsersColumns[0]},
+				OnDelete:   schema.Cascade,
+			},
+		},
+		Indexes: []*schema.Index{
+			{
+				Name:    "agoraconnectorgrant_user_id",
+				Unique:  true,
+				Columns: []*schema.Column{AgoraConnectorGrantsColumns[6]},
+			},
+		},
+	}
 	// AttributionClaimGroupsColumns holds the columns for the "attribution_claim_groups" table.
 	AttributionClaimGroupsColumns = []*schema.Column{
 		{Name: "id", Type: field.TypeInt, Increment: true},
@@ -2006,6 +2037,7 @@ var (
 		AccountQuotaObservationsTable,
 		AccountQuotaSweepsTable,
 		AdminSubscriptionJobsTable,
+		AgoraConnectorGrantsTable,
 		AttributionClaimGroupsTable,
 		AttributionRequestClaimsTable,
 		AttributionUsagePoolsTable,
@@ -2053,6 +2085,7 @@ var (
 )
 
 func init() {
+	AgoraConnectorGrantsTable.ForeignKeys[0].RefTable = UsersTable
 	AutoWonderTaskOperationsTable.ForeignKeys[0].RefTable = AutoWonderTaskGrantsTable
 	CommitCheckpointsTable.ForeignKeys[0].RefTable = RepoConfigsTable
 	CommitCheckpointsTable.ForeignKeys[1].RefTable = UsersTable

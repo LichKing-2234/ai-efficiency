@@ -63,6 +63,13 @@ relay:
   # user to inspect that owner's account page. Keep off in production.
   owner_account_impersonation_enabled: false
 
+agora_connector:
+  enabled: false
+  # ID of the current full-company directory source in this AE instance.
+  directory_source_id: 0
+  # Optionally restrict issuance and reads to local user IDs on a pilot.
+  pilot_user_ids: []
+
 attribution:
   ledger_epoch: "shadow_v2"
   v1_write_policy: "accept"

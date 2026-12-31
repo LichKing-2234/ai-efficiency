@@ -85,6 +85,7 @@ type Request struct {
 	PoolView           PoolView
 	UserID             int
 	Params             relay.UserUsageDashboardParams
+	QuotaWindow        string
 	IncludeGroupQuotas bool
 	PreferPrevious     bool
 	Snapshot           bool

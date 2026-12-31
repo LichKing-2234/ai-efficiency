@@ -20,6 +20,7 @@ import (
 
 // AuthHandler handles authentication HTTP requests.
 type AuthHandler struct {
+	agoraConnectorEnabled bool
 	authService           *auth.Service
 	entClient             *ent.Client
 	adminSettingsHandler  *AdminSettingsHandler
@@ -360,13 +361,14 @@ func (h *AuthHandler) Me(c *gin.Context) {
 		return
 	}
 	pkg.Success(c, gin.H{
-		"id":                     u.ID,
-		"username":               u.Username,
-		"email":                  u.Email,
-		"role":                   string(u.Role),
-		"auth_source":            string(u.AuthSource),
-		"reporting_capabilities": h.reportingCapabilities,
-		"guides":                 h.guides,
+		"id":                      u.ID,
+		"username":                u.Username,
+		"email":                   u.Email,
+		"role":                    string(u.Role),
+		"auth_source":             string(u.AuthSource),
+		"agora_connector_enabled": h.agoraConnectorEnabled,
+		"reporting_capabilities":  h.reportingCapabilities,
+		"guides":                  h.guides,
 	})
 }
 

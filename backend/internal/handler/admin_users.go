@@ -16,6 +16,7 @@ import (
 	"github.com/ai-efficiency/backend/internal/adminsubscription"
 	"github.com/ai-efficiency/backend/internal/adminuseraccess"
 	"github.com/ai-efficiency/backend/internal/adminusers"
+	"github.com/ai-efficiency/backend/internal/connectoraccess"
 	"github.com/ai-efficiency/backend/internal/orgaccount"
 	"github.com/ai-efficiency/backend/internal/pkg"
 	"github.com/ai-efficiency/backend/internal/relay"
@@ -827,8 +828,24 @@ func (h *AdminUsersHandler) DisableAccess(c *gin.Context) {
 		return
 	}
 	disabledAt := time.Now()
-	if _, err := h.entClient.User.UpdateOneID(u.ID).SetRelayDisabledAt(disabledAt).Save(c.Request.Context()); err != nil {
-		pkg.Error(c, http.StatusInternalServerError, "mark relay user disabled: "+err.Error())
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(c.Request.Context()), 5*time.Second)
+	defer cancel()
+	tx, err := h.entClient.Tx(ctx)
+	if err != nil {
+		pkg.Error(c, http.StatusInternalServerError, "failed to record access disable")
+		return
+	}
+	defer tx.Rollback()
+	if err := tx.User.UpdateOneID(u.ID).SetRelayDisabledAt(disabledAt).Exec(ctx); err != nil {
+		pkg.Error(c, http.StatusInternalServerError, "failed to record access disable")
+		return
+	}
+	if err := connectoraccess.RevokeForUser(ctx, tx.Client(), u.ID, disabledAt); err != nil {
+		pkg.Error(c, http.StatusInternalServerError, "failed to revoke connector credential")
+		return
+	}
+	if err := tx.Commit(); err != nil {
+		pkg.Error(c, http.StatusInternalServerError, "failed to commit access disable")
 		return
 	}
 

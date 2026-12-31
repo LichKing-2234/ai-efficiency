@@ -13,6 +13,7 @@ import (
 	"github.com/ai-efficiency/backend/internal/attributionledger"
 	"github.com/ai-efficiency/backend/internal/auth"
 	"github.com/ai-efficiency/backend/internal/config"
+	"github.com/ai-efficiency/backend/internal/connectoraccess"
 	"github.com/ai-efficiency/backend/internal/kirocredits"
 	"github.com/ai-efficiency/backend/internal/middleware"
 	"github.com/ai-efficiency/backend/internal/oauth"
@@ -43,6 +44,7 @@ var ginDefaultNotFoundBody = []byte("404 page not found")
 // RouterOptions supplies the runtime dependencies required by the production router.
 type RouterOptions struct {
 	AutoWonderTasks               *AutoWonderTaskHandler
+	AgoraConnector                config.AgoraConnectorConfig
 	DirectoryService              DirectoryAdminService
 	PersonalUsageCache            *personalusage.Cache
 	KiroCredits                   *kirocredits.Service
@@ -403,6 +405,22 @@ func setupRouter(
 	// Protected routes
 	protected := api.Group("")
 	protected.Use(auth.RequireAuth(authService))
+	if options.AgoraConnector.Enabled {
+		if personalUsageService == nil || options.AgoraConnector.DirectorySourceID <= 0 {
+			return nil, fmt.Errorf("Agora Connector requires personal usage and a directory source")
+		}
+		zone, err := time.LoadLocation(agoraUsageTimezone)
+		if err != nil {
+			return nil, fmt.Errorf("load Agora Connector timezone: %w", err)
+		}
+		connector := &agoraConnectorHandler{
+			client: entClient,
+			grants: connectoraccess.New(entClient, options.AgoraConnector.DirectorySourceID, options.AgoraConnector.PilotUserIDs),
+			usage:  personalUsageService, now: time.Now, zone: zone,
+		}
+		connector.register(api, protected)
+		authHandler.agoraConnectorEnabled = true
+	}
 
 	if taskHandler := options.AutoWonderTasks; taskHandler != nil {
 		protected.POST("/autowonder/task-grants", taskHandler.Approve)

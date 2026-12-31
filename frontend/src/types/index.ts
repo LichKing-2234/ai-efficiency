@@ -10,6 +10,7 @@ export interface User {
   role: string
   auth_source: string
   relay_auth_password?: string | null
+  agora_connector_enabled?: boolean
   reporting_capabilities?: {
     setup_available: boolean
     readiness_available: boolean
