@@ -21,6 +21,26 @@ tag or trigger a Helm rollout.
 
 The [private rehearsal controller](../../deploy/ae-private-controller.md) uses a new candidate and a new integration branch in an approved private repository. CI checks the PR and the subsequent push to `ae-private/*/integration` separately. The [public rehearsal controller](../../deploy/ae-public-controller.md) requires a separate signed grant for this public repository and an exact pair of new refs. The public PR and the squash push to `ae-rehearsal/*/integration` each require the four standard hosted jobs, with package caches and credential persistence disabled. A branch creation cannot count as a landing. Both controllers keep the default branch read-only and grant no release, tagging, package or production authority.
 
+## Documentation-only CI
+
+For PRs targeting `main` and ordinary pushes to `main`, [CI](../../.github/workflows/ci.yml)
+keeps all four required jobs. Each verifies the checkout and
+[classifies the complete diff](../../test/ci-scope.py). PRs compare the tested
+merge commit with its base. Pushes compare the commits before and after the
+entire push.
+
+The fast path applies only to a nonempty set of regular, non-executable
+`.md` files at the repository root, anywhere under `docs/`, directly under
+`deploy/`, or at `ae-cli/README.md` and `deploy/observability/README.md`.
+Renames must qualify at both paths. Mixed changes, uncertain comparisons,
+forced pushes and rehearsal branches run the full checks.
+
+The **Docs only** summary means `deploy-static` passed the
+[documentation policy](../../test/documentation-path-policy-test.sh).
+Report the documentation check as passed and the builds and test suites as
+skipped, even when all four jobs are green. Release workflows keep their own
+validation.
+
 ## Platform Release
 
 For staging and production, follow the

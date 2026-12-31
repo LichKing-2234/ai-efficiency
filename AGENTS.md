@@ -165,6 +165,7 @@ ai-efficiency/
 
 ## Testing
 
+- 核对 PR 和 `main` 的 CI 时，先看[纯文档检查范围](docs/contracts/release-units.md#documentation-only-ci)。摘要为 `Docs only` 时报告文档校验通过、构建和测试已跳过。
 - 后端单元测试：`cd backend && go test ./...`
 - ae-cli 默认测试：`cd ae-cli && go test ./...`
 - 前端单元测试：`cd frontend && npm test`

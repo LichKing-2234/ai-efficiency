@@ -16,7 +16,9 @@ deploy/ae-delivery assure --offline --commit "$C" --tree "$T" \
 python3 -IBS -m unittest discover -s deploy/test -p 'test_delivery*.py' -v
 ```
 
-`deploy-static` 先打印运行测试的 Python 版本，保留原全套检查，另以[独立固定的两个摘要](../.github/workflows/ci.yml)运行 `--offline`。CI 的结果是 `quality=offline-only`、`reviews.status=not-checked`。测试中的模型、会话和原件全是合成数据。CI 不请求模型。提交中的固定值可以随提交一起被改动，不能替代持有人的独立批准。
+全量 CI 中，`deploy-static` 先打印运行测试的 Python 版本，执行交付工具测试，再以[独立固定的两个摘要](../.github/workflows/ci.yml)运行 `--offline`。结果是 `quality=offline-only`、`reviews.status=not-checked`。[纯文档检查](../docs/contracts/release-units.md#documentation-only-ci)跳过这些步骤，不产生工具质量检查结果。
+
+测试中的模型、会话和原件全是合成数据。CI 不请求模型。提交中的固定值可以随提交一起被改动，不能替代持有人的独立批准。
 
 ## 判据和反证
 
