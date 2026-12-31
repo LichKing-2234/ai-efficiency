@@ -1321,6 +1321,40 @@ Successful saves log the actor, provider, group and selected account IDs and
 reload through the scoped read. Relay Planning administrator Confirm still
 owns the actual Relay write.
 
+### Account workspace binding
+
+The account workspace is available to administrators at `/admin/relay-accounts`
+and to authenticated representatives under `/relay-accounts`. Its API reads
+`GET /admin/relay-accounts/accounts` or
+`GET /user/relay-accounts/workspace/accounts`, then uses the corresponding
+`POST .../accounts/:account_id/binding/preview` and
+`POST .../accounts/:account_id/binding/confirm` routes. The result is keyed by
+Relay Account ID and includes the account's display name, optional display
+email, native platform, type, status, current Group bindings, and the Groups
+the actor may manage. Account rows are never converted into
+`member_assignments` or local users.
+
+The server builds the manageable Group set from enabled `sub2api` providers and
+active Mapping Target IDs. Administrator scope includes all active Mapping
+Targets on the selected provider. Representative scope includes only Groups in
+the actor's current direct representative grants, with one active Mapping claim
+per Group. Both preview and confirm read the current provider Group collection,
+account relationship snapshot, provider configuration version, Mapping rows,
+and actor scope. Confirm requires the preview fingerprint and revision to match
+the fresh pre-write read. A selected Group must be in that fresh manageable set
+and have the same native platform as the Account.
+
+The selected set replaces only the actor-manageable bindings. Current bindings
+outside that set remain in the ordered relationship list. The Relay adapter
+uses its reviewed full relationship replacement capability, sending only
+`group_ids` to `PUT /api/v1/admin/accounts/:id`, then reading the Account back
+and comparing every Group ID and priority. Credentials, status, schedulability,
+and all unrelated Group bindings remain untouched. A stale fingerprint, changed
+scope, out-of-scope Group, or account relationship conflict returns HTTP 409
+before the first write. A readback failure returns an unconfirmed result and
+the client must reload before another confirmation. Re-selecting the existing
+bindings is idempotent and performs no write.
+
 
 ### Direct creation with a restricted Relay key
 

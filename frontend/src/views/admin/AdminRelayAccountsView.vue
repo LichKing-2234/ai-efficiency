@@ -8,6 +8,7 @@ import AppLayout from '@/components/AppLayout.vue'
 import { useWideContentLayout } from '@/composables/useMediaQuery'
 import AccountConfigDifference from '@/components/admin/AccountConfigDifference.vue'
 import AccountQuotaPanel from '@/components/admin/AccountQuotaPanel.vue'
+import RelayAccountWorkspace from '@/components/RelayAccountWorkspace.vue'
 import { useI18n } from '@/i18n'
 import { accountQuotaMessages } from '@/locales/accountQuota'
 import { relayPlanningMessages } from '@/locales/relayPlanning'
@@ -471,6 +472,8 @@ onMounted(async () => {
         </div>
         <el-alert v-if="error" class="mt-4" type="error" :closable="false" :title="error" />
       </section>
+
+      <RelayAccountWorkspace :admin="true" />
 
       <section v-if="!form.platform" class="rounded-lg border border-slate-200 bg-white p-5 text-sm text-slate-500">
         {{ t('relayPlanning.accountConfigNoPlatform') }}

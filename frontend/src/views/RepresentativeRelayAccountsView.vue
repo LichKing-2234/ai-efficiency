@@ -2,6 +2,7 @@
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import AppLayout from '@/components/AppLayout.vue'
+import RelayAccountWorkspace from '@/components/RelayAccountWorkspace.vue'
 import { usePageOwner } from '@/composables/usePageSession'
 import {
   createRepresentativeRelayAccount,
@@ -368,6 +369,7 @@ onUnmounted(() => {
 <template>
   <AppLayout>
     <section class="mx-auto max-w-5xl space-y-5" v-loading="loading">
+      <RelayAccountWorkspace />
       <h1 class="text-2xl font-semibold text-slate-900">{{ t(planning ? 'nav.relayPlanning' : 'nav.relayAccounts') }}</h1>
       <el-alert v-if="error" :title="error" type="error" :closable="false" />
       <el-button v-if="error && !groups.length" :disabled="loading" @click="loadGroups">{{ copy.refresh }}</el-button>

@@ -292,6 +292,7 @@ type sub2apiAccountConfigItem struct {
 	sub2apiAccountMetadata
 	Credentials struct {
 		PlanType     string            `json:"plan_type"`
+		Email        string            `json:"email"`
 		ModelMapping map[string]string `json:"model_mapping"`
 	} `json:"credentials"`
 	Extra sub2apiAccountConfigExtra `json:"extra"`
@@ -374,7 +375,9 @@ func projectAccountConfigurationRecord(item sub2apiAccountConfigItem) (AccountCo
 	if err != nil {
 		return AccountConfigurationRecord{}, err
 	}
-	record := AccountConfigurationRecord{Account: item.safeAccount(item.Credentials.PlanType), Configuration: config}
+	account := item.safeAccount(item.Credentials.PlanType)
+	account.DisplayEmail = strings.TrimSpace(item.Credentials.Email)
+	record := AccountConfigurationRecord{Account: account, Configuration: config}
 	credits := decodeOwnerAccountResetCreditsSnapshot(item.Extra.ResetCreditsSnapshot)
 	if credits != nil && (credits.Available > 0 || !credits.IncompleteExpiry) {
 		record.ResetCreditsAvailable = &credits.Available
