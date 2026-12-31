@@ -512,6 +512,7 @@ class Controls(unittest.TestCase):
                 with self.assertRaises(Blocked):
                     queue.last.issue("push")
                 self.assertTrue(queue.last.issue("observe"))
+                issued = queue.last.issued["observe"]
                 prefix = SimpleNamespace(events=log.events[:-1])
                 rolled_back = operations.Queue(ctx, prefix)
                 with self.assertRaisesRegex(Blocked, "unconfirmed-effect"):
@@ -527,8 +528,12 @@ class Controls(unittest.TestCase):
             self.assertEqual(restored.lookup(sha("unknown"), ack["approval"]), {"waiting": sha("unknown")})
             with self.assertRaises(Blocked):
                 restored.lookup(ack["request"], sha("other"))
+            # The request can be acknowledged a second before observation starts.
+            self.assertEqual(restored.last.issued["observe"], issued)
             outcome = dict(request=ack["request"], approval=ack["approval"], actor=ack["actor"],
-                           data={}, started_at=ack["at"], at=ack["at"], outcome="unknown", evidence=sha("missing"))
+                           data={}, started_at=issued, at=issued, outcome="unknown", evidence=sha("missing"))
+            with self.assertRaisesRegex(Blocked, "wrong-native-receipt"):
+                restored.last.write("terminal", dict(outcome, started_at=issued - 1))
             restored.last.write("terminal", outcome)
             with self.assertRaises(Blocked):
                 restored.last.write("terminal", dict(outcome, outcome="done"))
