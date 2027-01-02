@@ -3,6 +3,7 @@ import type { ApiResponse } from '@/types'
 import type { RepresentativeRelayGroup } from './representativeRelayAccounts'
 
 export interface FirstJoinPreview {
+  operation_key?: string
   user_id: number
   username: string
   group_name: string

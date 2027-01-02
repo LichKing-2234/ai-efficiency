@@ -351,7 +351,7 @@ func setupRouter(
 		adminUsersHandler.logger = providerHandler.logger
 		relayPlanningService := relayplanning.NewService(entClient, providerHandler, options.TeamUsagePrewarmReader).
 			WithRepresentativeAccountWriters(options.RepresentativeAccountWriters).
-			WithRepresentativeFirstJoin(options.RepresentativeFirstJoinEnabled)
+			WithRepresentativeFirstJoin(options.RepresentativeFirstJoinEnabled, encryptionKey)
 		if options.RelayPlanningCache != nil {
 			relayPlanningService = relayPlanningService.WithCache(options.RelayPlanningCache)
 		}

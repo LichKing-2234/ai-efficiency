@@ -76,7 +76,8 @@ func writeFirstJoinError(c *gin.Context, err error) {
 		pkg.Error(c, http.StatusServiceUnavailable, err.Error())
 	case errors.Is(err, relayplanning.ErrFirstJoinInvalid):
 		pkg.Error(c, http.StatusBadRequest, err.Error())
-	case errors.Is(err, relayplanning.ErrFirstJoinUnavailable), errors.Is(err, relayplanning.ErrFirstJoinAssigned), ent.IsNotFound(err):
+	case errors.Is(err, relayplanning.ErrRepresentativeAccountScope), errors.Is(err, relayplanning.ErrFirstJoinUnavailable),
+		errors.Is(err, relayplanning.ErrFirstJoinAssigned), ent.IsNotFound(err):
 		pkg.Error(c, http.StatusNotFound, "No matching employee or operation is available")
 	case errors.Is(err, relayplanning.ErrFirstJoinChanged), errors.As(err, &busy):
 		pkg.Error(c, http.StatusConflict, err.Error())

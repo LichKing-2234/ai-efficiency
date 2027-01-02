@@ -4,7 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -12,9 +15,11 @@ import (
 	"github.com/ai-efficiency/backend/ent"
 	"github.com/ai-efficiency/backend/ent/directorydepartment"
 	"github.com/ai-efficiency/backend/ent/relationshipoperationmapping"
+	"github.com/ai-efficiency/backend/internal/auth"
 	"github.com/ai-efficiency/backend/internal/relay"
 	"github.com/ai-efficiency/backend/internal/relayplanning"
 	"github.com/ai-efficiency/backend/internal/testdb"
+	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 )
 
@@ -80,7 +85,7 @@ func TestRepresentativeFirstJoin(t *testing.T) {
 	}, subscriptions: []relay.UserSubscription{active(1, 11), active(2, 12), active(3, 90)}}
 	service := relayplanning.NewService(db, relayPlanningResolverFunc(func(context.Context, int) (relay.Provider, error) {
 		return upstream, nil
-	}), nil).WithRepresentativeFirstJoin(true)
+	}), nil).WithRepresentativeFirstJoin(true, "test-first-join-shared-secret")
 	alpha := relayplanning.RepresentativeAccountPoolRequest{ActorID: alphaRep.ID, ProviderID: provider.ID, GroupID: 11}
 	betaReq := relayplanning.RepresentativeAccountPoolRequest{ActorID: betaRep.ID, ProviderID: provider.ID, GroupID: 12}
 	lookup := func(req relayplanning.RepresentativeAccountPoolRequest) relayplanning.FirstJoinPreview {
@@ -125,9 +130,43 @@ func TestRepresentativeFirstJoin(t *testing.T) {
 	upstream.subscriptions = original
 	alphaPreview, betaPreview := lookup(alpha), lookup(betaReq)
 
+	router := gin.New()
+	routes := router.Group("/fixture", func(c *gin.Context) {
+		c.Set(auth.ContextKeyUser, &auth.UserContext{UserID: alphaRep.ID, Role: "user"})
+	})
+	registerRepresentativeFirstJoinRoutes(routes, service)
+	confirm := func(groupID int64, userID int, proof, key string) string {
+		t.Helper()
+		request := httptest.NewRequest(http.MethodPost,
+			fmt.Sprintf("/fixture/groups/%d/plan/first-join/confirm?provider_id=%d", groupID, provider.ID),
+			strings.NewReader(fmt.Sprintf(`{"user_id":%d,"fingerprint":%q,"operation_key":%q}`, userID, proof, key)))
+		request.Header.Set("Content-Type", "application/json")
+		response := httptest.NewRecorder()
+		router.ServeHTTP(response, request)
+		if response.Code != http.StatusNotFound {
+			t.Fatalf("unavailable confirmation returned HTTP %d: %s", response.Code, response.Body.String())
+		}
+		return response.Body.String()
+	}
+	db.RelayGroupMapping.UpdateOneID(otherMapping.ID).SetMemberAssignments(map[string]int64{localID: 50}).SaveX(ctx)
+	guessedKey := uuid.NewString()
+	unavailable := confirm(alpha.GroupID, 99999, "unreviewed", guessedKey)
+	if confirm(alpha.GroupID, member.ID, "unreviewed", guessedKey) != unavailable ||
+		confirm(alpha.GroupID, member.ID+1, alphaPreview.Fingerprint, alphaPreview.OperationKey) != unavailable ||
+		confirm(betaReq.GroupID, member.ID, alphaPreview.Fingerprint, alphaPreview.OperationKey) != unavailable ||
+		confirm(alpha.GroupID, member.ID, alphaPreview.Fingerprint, guessedKey) != unavailable ||
+		db.RelationshipOperation.Query().CountX(ctx) != 0 {
+		t.Fatal("scope or proof mismatch revealed an employee or created durable state")
+	}
+	db.RelayGroupMapping.UpdateOneID(otherMapping.ID).SetMemberAssignments(map[string]int64{}).SaveX(ctx)
+
 	db.DirectoryDepartment.UpdateOneID(dept.ID).SetMetadata(map[string]any{}).SaveX(ctx)
-	if _, err := service.ConfirmFirstJoin(ctx, alpha, member.ID, alphaPreview.Fingerprint, uuid.NewString()); !errors.Is(err, relayplanning.ErrRepresentativeAccountScope) {
+	if _, err := service.ConfirmFirstJoin(ctx, alpha, member.ID, alphaPreview.Fingerprint, alphaPreview.OperationKey); !errors.Is(err, relayplanning.ErrRepresentativeAccountScope) {
 		t.Fatalf("expected revoked authority to block confirmation, got %v", err)
+	}
+	if confirm(alpha.GroupID, member.ID, alphaPreview.Fingerprint, alphaPreview.OperationKey) != unavailable ||
+		db.RelationshipOperation.Query().CountX(ctx) != 0 {
+		t.Fatal("revocation exposed the original intent or created a decision")
 	}
 	canJoin(dept.ID, "member-alice")
 
@@ -150,7 +189,7 @@ func TestRepresentativeFirstJoin(t *testing.T) {
 	}
 	confirmed := make(chan error, 1)
 	go func() {
-		_, err := service.ConfirmFirstJoin(ctx, alpha, member.ID, alphaPreview.Fingerprint, uuid.NewString())
+		_, err := service.ConfirmFirstJoin(ctx, alpha, member.ID, alphaPreview.Fingerprint, alphaPreview.OperationKey)
 		confirmed <- err
 	}()
 	select {
@@ -183,9 +222,9 @@ func TestRepresentativeFirstJoin(t *testing.T) {
 			db.DirectoryDepartment.UpdateOneID(dept.ID).SetMetadata(map[string]any{}).SaveX(ctx)
 		}
 	}
-	rejected, err := service.ConfirmFirstJoin(ctx, alpha, member.ID, alphaPreview.Fingerprint, uuid.NewString())
-	if err != nil || rejected.Status != "rejected" {
-		t.Fatalf("revocation before save must settle as rejected: %#v, %v", rejected, err)
+	rejected, err := service.ConfirmFirstJoin(ctx, alpha, member.ID, alphaPreview.Fingerprint, alphaPreview.OperationKey)
+	if rejected != nil || !errors.Is(err, relayplanning.ErrRepresentativeAccountScope) {
+		t.Fatalf("after revocation the original receipt must be unavailable: %#v, %v", rejected, err)
 	}
 	upstream.afterRead = nil
 	if db.RelationshipOperationMapping.Query().Where(relationshipoperationmapping.ActiveEQ(true)).ExistX(ctx) ||
@@ -193,10 +232,15 @@ func TestRepresentativeFirstJoin(t *testing.T) {
 		t.Fatal("rejected claim affected ownership or the roster")
 	}
 	canJoin(dept.ID, "member-alice")
+	rejected, err = service.FirstJoinReceipt(ctx, alpha, alphaPreview.OperationKey)
+	if err != nil || rejected.Status != "rejected" {
+		t.Fatalf("reauthorized actor must see the original rejection: %#v, %v", rejected, err)
+	}
 
 	// Lose the second read (after persisting the admission) for the winner.
 	upstream.unavailableAt.Store(upstream.reads.Load() + 2)
-	key := uuid.NewString()
+	alphaPreview = lookup(alpha)
+	key := alphaPreview.OperationKey
 	result, err := service.ConfirmFirstJoin(ctx, alpha, member.ID, alphaPreview.Fingerprint, key)
 	if err != nil || result.Status != "pending" {
 		t.Fatalf("lost readback must leave a durable pending result, got %#v, %v", result, err)
@@ -204,7 +248,7 @@ func TestRepresentativeFirstJoin(t *testing.T) {
 	if got := db.RelayGroupMapping.GetX(ctx, alphaMapping).MemberAssignments[localID]; got != 0 {
 		t.Fatalf("pending admission changed the roster: %d", got)
 	}
-	if _, err := service.ConfirmFirstJoin(ctx, betaReq, member.ID, betaPreview.Fingerprint, uuid.NewString()); !errors.Is(err, relayplanning.ErrFirstJoinAssigned) {
+	if _, err := service.ConfirmFirstJoin(ctx, betaReq, member.ID, betaPreview.Fingerprint, betaPreview.OperationKey); !errors.Is(err, relayplanning.ErrFirstJoinAssigned) {
 		t.Fatalf("other direct representative could claim a pending employee: %v", err)
 	}
 	result, err = service.ConfirmFirstJoin(ctx, alpha, member.ID, alphaPreview.Fingerprint, key)
@@ -233,7 +277,8 @@ func TestRepresentativeFirstJoin(t *testing.T) {
 	}
 	// A Relay read failure cannot establish a refusal for this original key.
 	upstream.unavailableAt.Store(upstream.reads.Load() + 1)
-	unread := uuid.NewString()
+	denialPreview := lookup(alpha)
+	unread := alphaPreview.OperationKey
 	if result, err := service.ConfirmFirstJoin(ctx, alpha, member.ID, alphaPreview.Fingerprint, unread); result != nil || !errors.Is(err, relayplanning.ErrFirstJoinReadUnknown) {
 		t.Fatalf("failed read settled an operation: %#v, %v", result, err)
 	}
@@ -243,7 +288,7 @@ func TestRepresentativeFirstJoin(t *testing.T) {
 
 	// A positive receipt that has been inserted but not committed isn't
 	// visible to a read. The competing refusal must wait for the unique key.
-	contested := uuid.NewString()
+	contested := alphaPreview.OperationKey
 	storedKey := fmt.Sprintf("representative-first-join:%d:%d:%d:%s", alpha.ActorID, alpha.ProviderID, alpha.GroupID, contested)
 	uncommitted, err := db.Tx(ctx)
 	if err != nil {
@@ -304,20 +349,21 @@ func TestRepresentativeFirstJoin(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("refusal did not read the committed original")
 	}
-	denied := uuid.NewString()
-	if _, err := service.ConfirmFirstJoin(ctx, alpha, member.ID, alphaPreview.Fingerprint, denied); !errors.Is(err, relayplanning.ErrFirstJoinNotAdmitted) {
+	denied := denialPreview.OperationKey
+	if _, err := service.ConfirmFirstJoin(ctx, alpha, member.ID, denialPreview.Fingerprint, denied); !errors.Is(err, relayplanning.ErrFirstJoinNotAdmitted) {
 		t.Fatalf("uncontested refusal must establish a durable result: %v", err)
 	}
 	upstream.subscriptions = allSubscriptions
-	if result, err := service.ConfirmFirstJoin(ctx, alpha, member.ID, alphaPreview.Fingerprint, denied); err != nil || result == nil || result.Status != "not_admitted" {
+	if result, err := service.ConfirmFirstJoin(ctx, alpha, member.ID, denialPreview.Fingerprint, denied); err != nil || result == nil || result.Status != "not_admitted" {
 		t.Fatalf("a durable refusal cannot be admitted by a later same-key request: %#v, %v", result, err)
 	}
 
+	alphaPreview, betaPreview = lookup(alpha), lookup(betaReq)
 	start := make(chan struct{})
 	race := make(chan outcome, 2)
 	compete := func(target relayplanning.RepresentativeAccountPoolRequest, preview relayplanning.FirstJoinPreview) {
 		<-start
-		result, err := service.ConfirmFirstJoin(ctx, target, member.ID, preview.Fingerprint, uuid.NewString())
+		result, err := service.ConfirmFirstJoin(ctx, target, member.ID, preview.Fingerprint, preview.OperationKey)
 		race <- outcome{result, err}
 	}
 	go compete(alpha, alphaPreview)

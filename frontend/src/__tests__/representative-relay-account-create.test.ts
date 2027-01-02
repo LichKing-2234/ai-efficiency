@@ -131,6 +131,7 @@ it('continues the same first-join intent after a lost request and missing receip
   })
   vi.mocked(previewFirstJoin).mockResolvedValue({
     user_id: 12, username: 'fixture-member', group_name: group.department_name, subscription: 'reuse', fingerprint: 'reviewed-member',
+    operation_key: 'b3c7ce19-0a0d-415a-b3aa-34535407e395',
   })
   vi.mocked(confirmFirstJoin).mockRejectedValueOnce(new Error('connection lost'))
   vi.mocked(firstJoinReceipt).mockRejectedValueOnce({ isAxiosError: true, response: { status: 404 } })

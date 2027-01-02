@@ -471,6 +471,10 @@ func (h *RelayPlanningHandler) CancelReadOnlyFirstJoin(c *gin.Context) {
 		return
 	}
 	if err := h.service.CancelReadOnlyFirstJoin(c.Request.Context(), id, actor.UserID); err != nil {
+		if errors.Is(err, relayplanning.ErrRepresentativeAccountScope) {
+			pkg.Error(c, http.StatusForbidden, "admin access required")
+			return
+		}
 		writeFirstJoinError(c, err)
 		return
 	}

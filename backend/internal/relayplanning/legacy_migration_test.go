@@ -122,13 +122,17 @@ func TestLegacyMigrationDryRunAndApplyAreFailClosedAndRelayReadOnly(t *testing.T
 func TestFirstJoinAcceptsOnlyMatchingFinishedLegacyRemovalEvidence(t *testing.T) {
 	ctx := context.Background()
 	client := testdb.Open(t)
-	member := client.User.Create().SetUsername("alice").SetEmail("alice@example.com").SetAuthSource("ldap").SaveX(ctx)
+	member := client.User.Create().SetUsername("alice").SetEmail("alice@example.com").SetAuthSource("ldap").SetRelayUserID(41).SaveX(ctx)
+	newMember := client.User.Create().SetUsername("bob").SetEmail("bob@example.com").SetAuthSource("ldap").SetRelayUserID(42).SaveX(ctx)
+	providerConfig := client.RelayProvider.Create().SetName("settled-legacy-test").SetDisplayName("Legacy Test").
+		SetBaseURL("https://relay.example.com").SetAdminAPIKey("test-admin-key").SaveX(ctx)
+	createRelayPlanningDirectorySnapshot(t, ctx, client, "dept-alpha")
 	memberKey := fmt.Sprintf("member:%d", member.ID)
 	state := map[string]map[string]string{
 		"operation": {"intent_hash": "v1:original-intent"},
-		memberKey:   {"action": "remove", "subscription": "failed", "step_identity": "v1:original-step"},
+		memberKey:   {"action": "remove", "subscription": "failed", "step_identity": "v1:original-step", "target_group_id": "10", "source_group_id": "20"},
 	}
-	mapping := client.RelayGroupMapping.Create().SetProviderID(1).SetPlatform("openai").SetDepartmentExternalID("dept-alpha").
+	mapping := client.RelayGroupMapping.Create().SetProviderID(providerConfig.ID).SetPlatform("openai").SetDepartmentExternalID("dept-alpha").
 		SetGroupIds([]int64{10}).SetOperationState(state).SaveX(ctx)
 	check := func(want error) {
 		t.Helper()
@@ -137,12 +141,17 @@ func TestFirstJoinAcceptsOnlyMatchingFinishedLegacyRemovalEvidence(t *testing.T)
 		}
 	}
 	check(ErrFirstJoinAssigned)
+	retrySources, _, err := memberSourcesWithRemovalRetries(state, nil, []int{member.ID})
+	if err != nil || retrySources[fmt.Sprint(member.ID)] != 20 || !operationStateNeedsRetry(state, memberKey) {
+		t.Fatalf("an unsettled removal must keep its original recovery path: %v, %v", retrySources, err)
+	}
 
 	baseline := map[string]any{"mappings": []Mapping{mappingFromEnt(client.RelayGroupMapping.GetX(ctx, mapping.ID))}}
-	plan := &Plan{MappingID: mapping.ID, ProviderID: 1, Platform: "openai", DepartmentID: "dept-alpha", GroupCount: 1,
+	plan := &Plan{MappingID: mapping.ID, ProviderID: providerConfig.ID, Platform: "openai", DepartmentID: "dept-alpha",
+		TemplateGroupID: 20, SourceGroupID: 20, WeeklyCostTarget: 100, GroupCount: 1,
 		Assignments: []Assignment{{TargetGroupID: 10}}}
 	op := client.RelationshipOperation.Create().SetOperationKey(fmt.Sprintf("legacy-migration:%d:original", mapping.ID)).
-		SetProviderID(1).SetPlatform("openai").SetBaselineSnapshot(baseline).SetTargetSnapshot(jsonObject(plan)).
+		SetProviderID(providerConfig.ID).SetPlatform("openai").SetBaselineSnapshot(baseline).SetTargetSnapshot(jsonObject(plan)).
 		SetBaselineFingerprint("original-baseline").SetTargetFingerprint("original-target").
 		SetSupportedDirections([]string{"resume"}).SetInitiatedByUserID(member.ID).
 		SetLifecycle(relationshipoperation.LifecycleInterrupted).SaveX(ctx)
@@ -179,6 +188,62 @@ func TestFirstJoinAcceptsOnlyMatchingFinishedLegacyRemovalEvidence(t *testing.T)
 	for k, v := range state[memberKey] {
 		if got[memberKey][k] != v {
 			t.Fatalf("promotion lost original member evidence %q: %v", k, got)
+		}
+	}
+	// Alice later acquires a new subscription in the same Relay group. Replan
+	// may add Bob but cannot replay the settled removal of Alice.
+	relayFixture := &replanRetryProvider{
+		groups: []relay.Group{{ID: 10, Name: "Group Alpha", Platform: "openai"}, {ID: 20, Name: "Template", Platform: "openai"}},
+		relayUsers: map[int64]relay.User{
+			41: {ID: 41, Username: member.Username, Email: member.Email},
+			42: {ID: 42, Username: newMember.Username, Email: newMember.Email},
+		},
+		subscriptions: []relay.UserSubscription{{ID: 501, UserID: 41, GroupID: 10, Status: "active"},
+			{ID: 502, UserID: 42, GroupID: 20, Status: "active"}},
+	}
+	service := NewService(client, relayPlanningProviderResolver(func(context.Context, int) (relay.Provider, error) {
+		return relayFixture, nil
+	}), nil)
+	review := ReplanPreviewRequest{
+		RemovedUserIDs: []int{member.ID}, SelectedUserIDs: []int{newMember.ID},
+		Assignments:   []Assignment{{Index: 0, TargetGroupID: 10, UserIDs: []int{newMember.ID}}},
+		MemberSources: map[string]int64{fmt.Sprint(newMember.ID): 0, fmt.Sprint(member.ID): 0},
+	}
+	if _, err := service.PreviewReplan(ctx, mapping.ID, review); err == nil ||
+		!strings.Contains(err.Error(), "is not managed by this mapping") {
+		t.Fatalf("preview accepted a settled removal: %v", err)
+	}
+	review.RemovedUserIDs = nil
+	delete(review.MemberSources, fmt.Sprint(member.ID))
+	approved, err := service.PreviewReplan(ctx, mapping.ID, review)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := ExecuteRequest{OperationKey: "normal-after-legacy-settlement", ExpectedRelationshipFingerprint: approved.RelationshipFingerprint,
+		PreviewRequest: PreviewRequest{SelectedUserIDs: review.SelectedUserIDs, Assignments: review.Assignments, MemberSources: review.MemberSources,
+			RemovedUserIDs: []int{member.ID}}}
+	req.MemberSources[fmt.Sprint(member.ID)] = 0
+	if _, err := service.ExecuteReplan(ctx, mapping.ID, req); err == nil ||
+		!strings.Contains(err.Error(), "is not managed by this mapping") {
+		t.Fatalf("confirmation accepted a settled removal: %v", err)
+	}
+	if client.RelationshipOperation.Query().CountX(ctx) != 1 || relayFixture.assignmentCalls != 0 ||
+		len(relayFixture.subscriptions) != 2 || len(relayFixture.bound) != 0 {
+		t.Fatal("stale removal caused durable or Relay effects")
+	}
+	req.RemovedUserIDs = nil
+	delete(req.MemberSources, fmt.Sprint(member.ID))
+	if _, err := service.ExecuteReplan(ctx, mapping.ID, req); err != nil {
+		t.Fatalf("normal Replan after a settled removal failed: %v", err)
+	}
+	got = client.RelayGroupMapping.GetX(ctx, mapping.ID).OperationState
+	if relayFixture.assignmentCalls != 1 || len(relayFixture.subscriptions) != 3 ||
+		client.RelayGroupMapping.GetX(ctx, mapping.ID).MemberAssignments[fmt.Sprint(newMember.ID)] != 10 {
+		t.Fatal("only the approved normal addition should have been executed")
+	}
+	for k, v := range state[memberKey] {
+		if got[memberKey][k] != v {
+			t.Fatalf("normal Replan lost original member evidence %q: %v", k, got)
 		}
 	}
 	// A later mapping operation leaves the per-member settlement intact.

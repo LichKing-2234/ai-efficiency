@@ -35,12 +35,14 @@ var (
 	ErrFirstJoinDisabled    = errors.New("representative first assignment is not enabled")
 )
 
-func (s *Service) WithRepresentativeFirstJoin(enabled bool) *Service {
-	s.representativeFirstJoinEnabled = enabled
+func (s *Service) WithRepresentativeFirstJoin(enabled bool, previewSecret string) *Service {
+	s.firstJoinPreviewSecret = strings.TrimSpace(previewSecret)
+	s.representativeFirstJoinEnabled = enabled && s.firstJoinPreviewSecret != ""
 	return s
 }
 
 type FirstJoinPreview struct {
+	OperationKey string `json:"operation_key,omitempty"`
 	UserID       int    `json:"user_id"`
 	Username     string `json:"username"`
 	GroupName    string `json:"group_name"`
@@ -103,7 +105,7 @@ func checkFirstJoinMember(ctx context.Context, client *ent.Client, userID int) e
 		if m.MemberAssignments[key] > 0 {
 			return ErrFirstJoinAssigned
 		}
-		if !operationStateNeedsRetry(m.OperationState, stateKey) {
+		if !operationEntryFailed(m.OperationState[stateKey]) {
 			continue
 		}
 		settled, err := legacyMemberRetrySettled(ctx, client, m, userID, stateKey)
@@ -407,7 +409,16 @@ func (s *Service) PreviewFirstJoin(ctx context.Context, req RepresentativeAccoun
 		return FirstJoinPreview{}, err
 	}
 	preview, _, _, err := s.firstJoinReview(ctx, req, predicates...)
-	return preview, err
+	if err != nil || preview.Fingerprint == "" {
+		return preview, err
+	}
+	preview.OperationKey = uuid.NewString()
+	key, err := firstJoinOperationKey(req, preview.OperationKey)
+	if err != nil {
+		return FirstJoinPreview{}, err
+	}
+	preview.Fingerprint = s.signFirstJoinPreview(key, preview.UserID, preview.Fingerprint)
+	return preview, nil
 }
 
 func firstJoinOperationKey(req RepresentativeAccountPoolRequest, operationKey string) (string, error) {
@@ -418,6 +429,9 @@ func firstJoinOperationKey(req RepresentativeAccountPoolRequest, operationKey st
 }
 
 func (s *Service) FirstJoinReceipt(ctx context.Context, req RepresentativeAccountPoolRequest, operationKey string) (*FirstJoinResult, error) {
+	if _, err := firstJoinAuthorizedMapping(ctx, s.client, req); err != nil {
+		return nil, err
+	}
 	key, err := firstJoinOperationKey(req, operationKey)
 	if err != nil {
 		return nil, err
@@ -427,6 +441,9 @@ func (s *Service) FirstJoinReceipt(ctx context.Context, req RepresentativeAccoun
 		relationshipoperation.HasStepsWith(relationshipoperationstep.ActionIn(firstJoinAction, firstJoinDenial))).Only(ctx)
 	if err != nil {
 		return nil, err
+	}
+	if !firstJoinReceiptTrusted(op) {
+		return nil, ErrFirstJoinUnavailable
 	}
 	status := "pending"
 	switch op.Lifecycle {
@@ -441,16 +458,35 @@ func (s *Service) FirstJoinReceipt(ctx context.Context, req RepresentativeAccoun
 	return &FirstJoinResult{OperationKey: operationKey, Status: status}, nil
 }
 
+func firstJoinReceiptTrusted(op *ent.RelationshipOperation) bool {
+	return stringValue(op.TerminalResult["status"]) != "not_admitted" || boolValue(op.TerminalResult["reviewed_preview"])
+}
+
+func firstJoinAuthorizedMapping(ctx context.Context, client *ent.Client, req RepresentativeAccountPoolRequest) (*ent.RelayGroupMapping, error) {
+	scope, err := resolveRepresentativeGroups(ctx, client, req.ActorID, req.ProviderID)
+	if err != nil {
+		return nil, err
+	}
+	mapping := scope.mappings[representativeGroupKey{req.ProviderID, req.GroupID}]
+	if mapping == nil {
+		return nil, ErrRepresentativeAccountScope
+	}
+	return mapping, nil
+}
+
 func (s *Service) loadFirstJoinIntent(ctx context.Context, key string, userID int, fingerprint string) (*ent.RelationshipOperation, *firstJoinIntent, error) {
 	op, err := s.client.RelationshipOperation.Query().Where(relationshipoperation.OperationKeyEQ(key),
 		relationshipoperation.HasStepsWith(relationshipoperationstep.ActionIn(firstJoinAction, firstJoinDenial))).Only(ctx)
 	if err != nil {
 		return nil, nil, err
 	}
+	if !firstJoinReceiptTrusted(op) {
+		return nil, nil, ErrFirstJoinUnavailable
+	}
 	var intent firstJoinIntent
 	snapshot, _ := op.TargetSnapshot["representative_first_join"].(map[string]any)
 	if err := decodeJSONMap(snapshot, &intent); err != nil || intent.UserID != userID || op.TargetFingerprint != fingerprint {
-		return nil, nil, ErrFirstJoinChanged
+		return nil, nil, ErrFirstJoinUnavailable
 	}
 	return op, &intent, nil
 }
@@ -473,7 +509,7 @@ func (s *Service) firstJoinAdmissionFailure(ctx context.Context, req Representat
 		if err := s.recordFirstJoinDenial(ctx, req, key, userID, fingerprint); err == nil {
 			return nil, errors.Join(ErrFirstJoinNotAdmitted, cause)
 		} else if errors.Is(err, ErrRepresentativeAccountScope) {
-			return nil, cause
+			return nil, err
 		} else if !ent.IsConstraintError(err) {
 			return nil, err
 		}
@@ -491,35 +527,40 @@ func (s *Service) firstJoinAdmissionFailure(ctx context.Context, req Representat
 // reporting absence as final. This audit record owns no Mapping and cannot run
 // a Relay or roster mutation. A later request using the key can only read it.
 func (s *Service) recordFirstJoinDenial(ctx context.Context, req RepresentativeAccountPoolRequest, key string, userID int, fingerprint string) error {
+	if _, ok := s.verifyFirstJoinPreview(key, userID, fingerprint); !ok {
+		return ErrFirstJoinUnavailable
+	}
 	tx, err := s.client.Tx(ctx)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
 	client := tx.Client()
-	scope, err := resolveRepresentativeGroups(ctx, client, req.ActorID, req.ProviderID)
+	intent := &firstJoinIntent{UserID: userID, ActorID: req.ActorID, ProviderID: req.ProviderID, GroupID: req.GroupID}
+	if err := lockFirstJoinFacts(ctx, client, req, intent); err != nil {
+		return err
+	}
+	mapping, err := firstJoinAuthorizedMapping(ctx, client, req)
 	if err != nil {
 		return err
 	}
-	mapping := scope.mappings[representativeGroupKey{req.ProviderID, req.GroupID}]
-	if mapping == nil {
-		return ErrRepresentativeAccountScope
+	if err := client.LockRelayMappings(ctx, mapping.ID); err != nil {
+		return err
 	}
-	found, err := client.User.Query().Where(user.IDEQ(userID)).Exist(ctx)
+	current, err := firstJoinAuthorizedMapping(ctx, client, req)
 	if err != nil {
 		return err
 	}
-	if !found {
+	if current.ID != mapping.ID {
 		return ErrRepresentativeAccountScope
 	}
-	intent := &firstJoinIntent{UserID: userID, ActorID: req.ActorID, ProviderID: req.ProviderID,
-		GroupID: req.GroupID, Platform: mapping.Platform}
+	intent.Platform = current.Platform
 	op, err := client.RelationshipOperation.Create().SetOperationKey(key).SetProviderID(req.ProviderID).
-		SetPlatform(mapping.Platform).SetLifecycle(relationshipoperation.LifecycleRestored).
+		SetPlatform(intent.Platform).SetLifecycle(relationshipoperation.LifecycleRestored).
 		SetBaselineSnapshot(map[string]any{}).SetBaselineFingerprint(jsonFingerprint(map[string]any{})).
 		SetTargetSnapshot(jsonObject(Plan{RepresentativeFirstJoin: intent})).SetTargetFingerprint(fingerprint).
 		SetSupportedDirections([]string{}).SetInitiatedByUserID(req.ActorID).
-		SetTerminalResult(map[string]any{"status": "not_admitted"}).SetCompletedAt(s.currentTime()).Save(ctx)
+		SetTerminalResult(map[string]any{"status": "not_admitted", "reviewed_preview": true}).SetCompletedAt(s.currentTime()).Save(ctx)
 	if err != nil {
 		return err
 	}
@@ -537,6 +578,9 @@ func (s *Service) ConfirmFirstJoin(ctx context.Context, req RepresentativeAccoun
 	key, err := firstJoinOperationKey(req, operationKey)
 	if err != nil || userID <= 0 || strings.TrimSpace(fingerprint) == "" {
 		return nil, ErrFirstJoinInvalid
+	}
+	if _, err := firstJoinAuthorizedMapping(ctx, s.client, req); err != nil {
+		return nil, err
 	}
 	old, original, err := s.loadFirstJoinIntent(ctx, key, userID, fingerprint)
 	if err == nil {
@@ -558,6 +602,10 @@ func (s *Service) ConfirmFirstJoin(ctx context.Context, req RepresentativeAccoun
 	if !ent.IsNotFound(err) {
 		return nil, err
 	}
+	digest, verified := s.verifyFirstJoinPreview(key, userID, fingerprint)
+	if !verified {
+		return nil, ErrFirstJoinUnavailable
+	}
 	admissionFailure := func(cause error) (*FirstJoinResult, error) {
 		return s.firstJoinAdmissionFailure(ctx, req, operationKey, key, userID, fingerprint, cause)
 	}
@@ -568,7 +616,7 @@ func (s *Service) ConfirmFirstJoin(ctx context.Context, req RepresentativeAccoun
 	if err != nil {
 		return admissionFailure(err)
 	}
-	if preview.Subscription != "reuse" || fingerprint != preview.Fingerprint {
+	if preview.Subscription != "reuse" || digest != preview.Fingerprint {
 		return admissionFailure(ErrFirstJoinChanged)
 	}
 

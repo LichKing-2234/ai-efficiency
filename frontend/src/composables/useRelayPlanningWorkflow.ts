@@ -256,6 +256,8 @@ export function useRelayPlanningWorkflow(options: RelayPlanningWorkflowOptions) 
   }
 
   function operationEntryNeedsRetry(entry: Record<string, string>): boolean {
+    if (entry.settled_legacy_operation && entry.settled_legacy_step &&
+        entry.settled_legacy_step === entry.step_identity) return false
     return Boolean(
       entry.error
       || entry.status === 'failed'

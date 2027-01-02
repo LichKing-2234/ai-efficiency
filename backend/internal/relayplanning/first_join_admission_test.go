@@ -83,16 +83,13 @@ func TestFirstJoinSharesAdmissionWithAdministratorPlanning(t *testing.T) {
 		AddBaselineRevision(1).SaveX(ctx)
 	f.client.RelationshipOperation.UpdateOneID(representative.operationID).SetLifecycle(relationshipoperation.LifecycleApplied).
 		SetCompletedAt(time.Now().UTC()).SaveX(ctx)
-	receipt, err := f.service.firstJoinAdmissionFailure(ctx, scope, originalKey, storedKey, person.ID,
-		representativePlan.RelationshipFingerprint, ErrRepresentativeRenameChanged)
-	if err != nil || receipt == nil || receipt.Status != "completed" {
-		t.Fatalf("a pre-admission rejection must prefer the matching completed receipt: %+v, %v", receipt, err)
+	if _, _, err := f.service.loadFirstJoinIntent(ctx, storedKey, person.ID, representativePlan.RelationshipFingerprint); err != nil {
+		t.Fatalf("stored completed intent must match its original identity: %v", err)
 	}
-	receipt, err = f.service.firstJoinAdmissionFailure(ctx, scope, originalKey, storedKey, person.ID,
-		"other-fingerprint", ErrRepresentativeRenameChanged)
-	if receipt != nil || !errors.Is(err, ErrFirstJoinChanged) {
-		t.Fatalf("operation key alone must not establish intent or success: %+v, %v", receipt, err)
+	if _, _, err := f.service.loadFirstJoinIntent(ctx, storedKey, person.ID, "other-fingerprint"); !errors.Is(err, ErrFirstJoinUnavailable) {
+		t.Fatalf("operation key alone must not establish intent or success: %v", err)
 	}
+
 	req.OperationKey = "admin-after-completion"
 	if _, err := f.service.ExecuteReplan(ctx, f.mapping.ID, req); !errors.Is(err, ErrFirstJoinAssigned) {
 		t.Fatalf("ordinary source move missed completed representative first join: %v", err)

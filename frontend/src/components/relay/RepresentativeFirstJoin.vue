@@ -117,8 +117,8 @@ async function save(confirmation: FirstJoinConfirmation) {
 
 function confirm() {
   const review = preview.value
-  if (!review?.fingerprint || review.subscription !== 'reuse' || pending.value) return
-  void save({ user_id: review.user_id, fingerprint: review.fingerprint, operation_key: crypto.randomUUID() })
+  if (!review?.fingerprint || !review.operation_key || review.subscription !== 'reuse' || pending.value) return
+  void save({ user_id: review.user_id, fingerprint: review.fingerprint, operation_key: review.operation_key })
 }
 
 async function verify() {

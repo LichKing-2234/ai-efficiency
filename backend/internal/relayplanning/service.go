@@ -62,6 +62,7 @@ type subscriptionRemover interface {
 
 type Service struct {
 	representativeFirstJoinEnabled bool
+	firstJoinPreviewSecret         string
 
 	renewing      sync.Map // mapping ID -> in-flight local confirmation
 	client        *ent.Client
@@ -4306,7 +4307,11 @@ func reviewedRemovalSource(mapping *Mapping, reviewedSources map[string]int64, u
 	if sourceGroupID, reviewed := mapping.MemberSources[key]; reviewed {
 		return sourceGroupID, true
 	}
-	if previous := mapping.OperationState["member:"+key]; previous != nil && (previous["source_reviewed"] == "true" || previous["source_group_id"] != "") {
+	if stateKey := "member:" + key; !legacyMemberSettlementRecorded(stateKey, mapping.OperationState[stateKey]) {
+		previous := mapping.OperationState[stateKey]
+		if previous["source_reviewed"] != "true" && previous["source_group_id"] == "" {
+			return 0, false
+		}
 		sourceGroupID, _ := strconv.ParseInt(previous["source_group_id"], 10, 64)
 		return sourceGroupID, true
 	}
@@ -4445,14 +4450,18 @@ func buildLegacyReplanIntent(mapping *Mapping, plan *Plan, req ExecuteRequest) (
 			return "", nil, fmt.Errorf("build legacy intent: removed user %d has no verified Relay identity", userID)
 		}
 		key := strconv.Itoa(userID)
-		entry := mapping.OperationState["member:"+key]
+		stateKey := "member:" + key
+		entry := mapping.OperationState[stateKey]
+		if legacyMemberSettlementRecorded(stateKey, entry) {
+			entry = nil
+		}
 		targetGroupID := mapping.MemberAssignments[key]
-		if targetGroupID <= 0 {
+		if targetGroupID <= 0 && operationStateNeedsRetry(mapping.OperationState, stateKey) {
 			targetGroupID, _ = strconv.ParseInt(entry["target_group_id"], 10, 64)
 		}
 		sourceGroupID, _ := reviewedRemovalSource(mapping, req.MemberSources, userID)
 		selection := frozenLegacyAPIKeys(entry, candidate.relationshipAPIKeys, targetGroupID)
-		if !operationStateNeedsRetry(mapping.OperationState, "member:"+key) && plan.relationshipSnapshot.Users != nil {
+		if !operationStateNeedsRetry(mapping.OperationState, stateKey) && plan.relationshipSnapshot.Users != nil {
 			selection.IDs = reviewedAPIKeyIDs(plan.relationshipSnapshot, candidate.RelayUserID, targetGroupID)
 		}
 		memberIntents[userID] = legacyMemberIntent{
@@ -5274,7 +5283,8 @@ func (s *Service) resolveMoveSource(ctx context.Context, destination Mapping, us
 	key := strconv.Itoa(userID)
 	fromGroupID := source.MemberAssignments[key]
 	if fromGroupID <= 0 {
-		if previous := destination.OperationState["member:"+key]; previous != nil && previous["from_mapping_id"] == strconv.Itoa(source.ID) {
+		stateKey := "member:" + key
+		if previous := destination.OperationState[stateKey]; !legacyMemberSettlementRecorded(stateKey, previous) && previous["from_mapping_id"] == strconv.Itoa(source.ID) {
 			fromGroupID, _ = strconv.ParseInt(previous["from_group_id"], 10, 64)
 		}
 	}
@@ -7887,8 +7897,7 @@ func operationStatus(state map[string]map[string]string) string {
 		if key == "operation" {
 			continue
 		}
-		if strings.HasPrefix(key, "member:") && entry["settled_legacy_operation"] != "" &&
-			entry["settled_legacy_step"] != "" && entry["settled_legacy_step"] == entry["step_identity"] {
+		if legacyMemberSettlementRecorded(key, entry) {
 			continue
 		}
 		if entry["error"] != "" || entry["status"] == "failed" || entry["subscription"] == "failed" || entry["source_removal"] == "failed" {
@@ -7914,9 +7923,15 @@ func mergeOperationState(previous, current map[string]map[string]string) map[str
 
 func operationStateNeedsRetry(state map[string]map[string]string, key string) bool {
 	entry := state[key]
-	if entry == nil {
-		return false
-	}
+	return !legacyMemberSettlementRecorded(key, entry) && operationEntryFailed(entry)
+}
+
+func legacyMemberSettlementRecorded(key string, entry map[string]string) bool {
+	return strings.HasPrefix(key, "member:") && entry["settled_legacy_operation"] != "" &&
+		entry["settled_legacy_step"] != "" && entry["settled_legacy_step"] == entry["step_identity"]
+}
+
+func operationEntryFailed(entry map[string]string) bool {
 	return entry["error"] != "" || entry["status"] == "failed" || entry["subscription"] == "failed" || entry["source_removal"] == "failed" || strings.Contains(entry["api_keys"], ":failed:")
 }
 

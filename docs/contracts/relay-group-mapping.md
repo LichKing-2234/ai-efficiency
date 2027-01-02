@@ -1297,6 +1297,8 @@ for eligibility. It preserves the original evidence. Lookup gives one
 unavailable response for missing, already assigned,
 pending or ambiguously linked identities. Representative and administrator
 planning admissions acquire transaction locks on affected AE users in ID order.
+The retry actions and source provenance of a settled step are excluded from
+ordinary Replan preview and execution. The historical record remains readable.
 A completed first join with a current assignment blocks ordinary additions
 even if the administrator chose a Relay source group. Reviewed moves from
 an AE Mapping and explicit additional joins remain available once pending work
@@ -1316,7 +1318,12 @@ requires a Relay create-only operation with durable lookup by the original
 operation key before the representative flow can issue the existing 365-day term.
 
 The operation receipt only returns the initiating actor's result for the
-original actor, provider, group and operation key. A repeated confirmation
+original actor, provider, group and operation key while the actor still has
+direct access to the group. For an eligible preview, the server issues a
+single operation key and authenticates it with the reviewed facts, the local
+employee identity and the scope. An authenticated preview may be confirmed
+only in that scope. All write-capable instances use the same AE encryption key
+to authenticate these previews. A repeated confirmation
 with the same reviewed fingerprint can finish a pending operation by reading
 Relay again and saving the original local intent. A changed grant, target or
 definitively different subscription rejects that intent. First joins have no
@@ -1326,7 +1333,8 @@ reject an abandoned reuse-only operation and release its ownership without
 writing to Relay. The UI displays completed only after the verified
 relationship and saved roster have a committed receipt. A missing receipt
 allows explicit reconciliation using the original reviewed intent and key.
-If confirmation is refused before admission, AE reads the exact original
+For a previously authenticated preview, if confirmation is refused before admission,
+AE locks and checks the current group authorization and reads the exact original
 intent's receipt. AE returns `not_admitted` only after a terminal refusal owns
 the same unique operation key as an admission would. This receipt has no
 Mapping ownership or Relay effect. If another confirmation owns the key, AE
