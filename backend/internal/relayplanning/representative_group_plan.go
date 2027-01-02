@@ -31,8 +31,9 @@ type RepresentativePlannedMember struct {
 
 type RepresentativeGroupPlan struct {
 	RepresentativeAccountPool
-	PlannedMembers  []RepresentativePlannedMember `json:"planned_members"`
-	RenameAvailable bool                          `json:"rename_available"`
+	PlannedMembers     []RepresentativePlannedMember `json:"planned_members"`
+	RenameAvailable    bool                          `json:"rename_available"`
+	FirstJoinAvailable bool                          `json:"first_join_available"`
 }
 
 type RepresentativeGroupRenamePreview struct {
@@ -138,6 +139,7 @@ func (s *Service) RepresentativeGroupPlan(ctx context.Context, req Representativ
 		RepresentativeAccountPool: *pool,
 		PlannedMembers:            members,
 		RenameAvailable:           editable && representativeRenameSupported(facts),
+		FirstJoinAvailable:        s.representativeFirstJoinEnabled,
 	}, nil
 }
 

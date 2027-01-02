@@ -44,6 +44,7 @@ export async function getRepresentativeRelayPool(group: RepresentativeRelayGroup
 export interface RepresentativeRelayPlan extends RepresentativeRelayPool {
   planned_members: Array<{ user_id: number; username: string }>
   rename_available: boolean
+  first_join_available?: boolean
 }
 
 export interface RepresentativeRenamePreview {

@@ -169,7 +169,9 @@ func (s *Service) migrateExactLegacyMapping(ctx context.Context, mapping *Mappin
 		return nil, "", err
 	}
 	operationKey := fmt.Sprintf("legacy-migration:%d:%s", mapping.ID, strings.TrimPrefix(intentHash, "v1:")[:12])
-	execution, err := persistDurableExecution(ctx, tx.Client(), []Mapping{baseline}, plan, ExecuteRequest{OperationKey: operationKey, InitiatedByUserID: actorID}, steps)
+	execution, err := persistDurableExecution(ctx, tx.Client(), []Mapping{baseline}, plan, ExecuteRequest{
+		OperationKey: operationKey, InitiatedByUserID: actorID, legacyMemberAdmission: true,
+	}, steps)
 	if err == nil {
 		_, err = tx.RelationshipOperation.UpdateOneID(execution.operationID).SetLifecycle(relationshipoperation.LifecycleInterrupted).Save(ctx)
 	}
@@ -270,6 +272,26 @@ func (s *Service) persistBlockedLegacyOperation(ctx context.Context, mapping Map
 	if err != nil {
 		return err
 	}
+	defer tx.Rollback()
+	var holds []durableStepPlan
+	for stateKey := range mapping.OperationState {
+		if !strings.HasPrefix(stateKey, "member:") || !operationStateNeedsRetry(mapping.OperationState, stateKey) {
+			continue
+		}
+		id, err := strconv.Atoi(strings.TrimPrefix(stateKey, "member:"))
+		if err == nil && id > 0 {
+			holds = append(holds, durableStepPlan{LocalUserID: id, RelationshipType: "managed_member",
+				Key: "legacy:hold:" + strconv.Itoa(id), Action: "legacy_hold", Direction: "target"})
+		}
+	}
+	plan := &Plan{MappingID: mapping.ID, ProviderID: mapping.ProviderID, Platform: mapping.Platform}
+	req := ExecuteRequest{legacyMemberAdmission: true}
+	if err := guardMemberAssignmentAdmission(ctx, tx.Client(), plan, req, holds); err != nil {
+		return err
+	}
+	if err := checkReviewedPlanningAdmission(ctx, tx.Client(), []Mapping{mapping}, plan, req); err != nil {
+		return err
+	}
 	fact := map[string]any{"resource_type": "legacy_operation", "resource_id": mapping.ID, "relationship": reason}
 	operation, err := tx.RelationshipOperation.Create().SetOperationKey(key).SetProviderID(mapping.ProviderID).SetPlatform(mapping.Platform).SetLifecycle(relationshipoperation.LifecycleBlockedExternal).SetBaselineSnapshot(map[string]any{"mappings": []Mapping{mapping}}).SetTargetSnapshot(map[string]any{}).SetBaselineFingerprint(jsonFingerprint(mapping)).SetTargetFingerprint("legacy:ambiguous").SetSupportedDirections([]string{}).SetInitiatedByUserID(actorID).SetExternalBlocker(fact).Save(ctx)
 	if err == nil {
@@ -277,6 +299,15 @@ func (s *Service) persistBlockedLegacyOperation(ctx context.Context, mapping Map
 	}
 	if err == nil {
 		_, err = tx.RelationshipOperationAttempt.Create().SetOperationID(operation.ID).SetAttemptNumber(1).SetDirection(relationshipoperationattempt.DirectionInitial).SetInitiatedByUserID(actorID).SetStatus(relationshipoperationattempt.StatusBlockedExternal).SetResult(fact).SetCompletedAt(now).Save(ctx)
+	}
+	for _, hold := range holds {
+		if err != nil {
+			break
+		}
+		_, err = tx.RelationshipOperationStep.Create().SetOperationID(operation.ID).SetStepKey(hold.Key).
+			SetLocalUserID(hold.LocalUserID).SetAction(hold.Action).SetRelationshipType(hold.RelationshipType).
+			SetDirection(hold.Direction).SetExpectedResult(fact).SetResumeSupported(false).SetRestoreSupported(false).
+			SetLifecycle("blocked_external").Save(ctx)
 	}
 	if err != nil {
 		_ = tx.Rollback()

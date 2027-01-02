@@ -742,6 +742,7 @@ func main() {
 			RelayPlanningCache:               relayPlanningCache,
 			OwnerAccounts:                    ownerAccountService,
 			OwnerAccountImpersonationEnabled: cfg.Relay.OwnerAccountImpersonationEnabled,
+			RepresentativeFirstJoinEnabled:   cfg.Relay.RepresentativeFirstJoinEnabled,
 			AccountQuota:                     accountQuotaService,
 			Release:                          versionInfo.Version,
 			RequestTimeout:                   time.Duration(cfg.Server.RequestTimeoutSeconds) * time.Second,

@@ -1284,20 +1284,30 @@ until administrator recovery. That recovery checks the original Provider
 configuration, the reviewed group and both names. It leaves every account,
 assignment, subscription and API Key in place.
 
-The group plan accepts an exact AE employee email or local user ID in
+When `relay.representative_first_join_enabled` is on, the group plan accepts
+an exact AE employee email or local user ID in
 `/user/relay-accounts/groups/:group_id/plan/first-join/preview`. The
 representative may confirm an eligible employee in the directly represented
 target. A positive saved member assignment in any AE mapping counts, across
 providers, platforms and departments. A pending member operation also blocks
-admission. Representative and administrator planning admissions acquire
-transaction locks on the affected AE users in ID order and recheck in-flight
-operations. Explicit administrator moves and additional joins remain
-available after overlapping operations settle.
+admission, including a failed historical member effect recorded only on a
+Mapping. Lookup gives one unavailable response for missing, already assigned,
+pending or ambiguously linked identities. Representative and administrator
+planning admissions acquire transaction locks on affected AE users in ID order.
+A completed first join with a current assignment blocks ordinary additions
+even if the administrator chose a Relay source group. Reviewed moves from
+an AE Mapping and explicit additional joins remain available once pending work
+settles. The administrator must refresh a review if the source or target
+Mapping version, provider configuration or member identity changed before
+durable admission.
 
 The first-join confirmation supports reuse of a unique active subscription
 matching the verified Relay user and target group. It checks its identity and
 effective term again before persisting the AE assignment and explicit zero
-source. The action performs no Relay writes. A missing, inactive or incompletely
+source. Admission and save lock the relevant users and the published Directory
+facts before rechecking authority. An earlier committed grant change is
+visible to the recheck. Concurrent Directory publication can defer a join.
+The action performs no Relay writes. A missing, inactive or incompletely
 read subscription cannot be confirmed through this route. The missing case
 requires a Relay create-only operation with durable lookup by the original
 operation key before the representative flow can issue the existing 365-day term.
@@ -1307,8 +1317,21 @@ original actor, provider, group and operation key. A repeated confirmation
 with the same reviewed fingerprint can finish a pending operation by reading
 Relay again and saving the original local intent. A changed grant, target or
 definitively different subscription rejects that intent. First joins have no
-generic Resume or Restore direction. The UI displays completed only after the
-verified relationship and saved roster have a committed receipt.
+generic Resume or Restore direction. An administrator can use
+`POST /admin/relay-planning/operations/:operation_id/first-join/cancel` to
+reject an abandoned reuse-only operation and release its ownership without
+writing to Relay. The UI displays completed only after the verified
+relationship and saved roster have a committed receipt. A missing receipt
+allows explicit reconciliation using the original reviewed intent and key.
+
+The switch defaults off. Before enabling it, the operator must confirm that
+all instances capable of member writes implement the shared admission guard,
+and that all requests accepted by older versions have drained. For rollback,
+disable the switch first, drain confirmations and reconcile or cancel pending
+reuse operations. Keep the guard on every instance that can write member
+assignments while completed first joins remain in use. A rollback to a writer
+without the guard requires disabling that writer's affected operations or
+backporting the guard first.
 
 The page also saves account pool drafts for administrator review. The current
 Relay account-binding interface updates the account's full group ordering,

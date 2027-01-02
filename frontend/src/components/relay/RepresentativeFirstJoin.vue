@@ -19,6 +19,7 @@ const copy = computed(() => locale.value === 'zh-CN' ? {
   inactive: '本组已有失效订阅，无法按首次加入确认。',
   confirm: '仅加入本组', verify: '查原操作', continue: '核验订阅并保存',
   pending: '结果待核。可查询原操作。',
+  not_received: '尚未查到受理记录。可以核对原操作或用同一操作继续。',
   rejected: '本次加入已拒绝，请重新核对人员与组权限。',
   error: '无法核对该人员及本组订阅，请核对身份、分配和权限。',
   completed: '已加入本组',
@@ -29,6 +30,7 @@ const copy = computed(() => locale.value === 'zh-CN' ? {
   inactive: 'This group has an inactive subscription. First assignment is unavailable.',
   confirm: 'Join this group only', verify: 'Check original operation', continue: 'Verify subscription and save',
   pending: 'Outcome pending. Check the original operation.',
+  not_received: 'No admission found yet. Check again or continue with the original operation.',
   rejected: 'The assignment was rejected. Review the employee and group permissions.',
   error: 'Could not verify this employee and subscription. Check identity, assignments, and permissions.',
   completed: 'Joined this group',
@@ -38,7 +40,7 @@ const input = ref('')
 const preview = ref<FirstJoinPreview>()
 const busy = ref(false)
 const error = ref('')
-const status = ref<'pending' | 'rejected' | 'completed'>()
+const status = ref<'pending' | 'not_received' | 'rejected' | 'completed'>()
 const canContinue = ref(false)
 const storageKey = ['ae-first-join', auth.user?.id, props.group.provider_id, props.group.group_id].join(':')
 let active = true
@@ -127,8 +129,11 @@ async function verify() {
   try {
     const result = await firstJoinReceipt(props.group, original.operation_key)
     if (canDisplay() && result) applyStatus(result.status)
-  } catch {
-    if (canDisplay()) status.value = 'pending'
+  } catch (cause) {
+    if (!canDisplay()) return
+    const notReceived = isAxiosError(cause) && cause.response?.status === 404
+    status.value = notReceived ? 'not_received' : 'pending'
+    canContinue.value = notReceived
   } finally {
     busy.value = false
   }

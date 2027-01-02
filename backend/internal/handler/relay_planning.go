@@ -141,6 +141,7 @@ func (h *RelayPlanningHandler) Execute(c *gin.Context) {
 	req.ExistingMappingID = 0
 	if actor := appauth.GetUserContext(c); actor != nil {
 		req.InitiatedByUserID = actor.UserID
+		req.RequireCurrentAdmin = true
 	}
 	result, err := h.service.Execute(c.Request.Context(), req)
 	if err != nil {
@@ -452,6 +453,7 @@ func (h *RelayPlanningHandler) ReplanExecute(c *gin.Context) {
 	}
 	if actor := appauth.GetUserContext(c); actor != nil {
 		req.InitiatedByUserID = actor.UserID
+		req.RequireCurrentAdmin = true
 	}
 	result, err := h.service.ExecuteReplan(c.Request.Context(), id, req)
 	if err != nil {
@@ -459,6 +461,20 @@ func (h *RelayPlanningHandler) ReplanExecute(c *gin.Context) {
 		return
 	}
 	pkg.Success(c, result)
+}
+
+func (h *RelayPlanningHandler) CancelReadOnlyFirstJoin(c *gin.Context) {
+	id, err := strconv.Atoi(c.Param("operation_id"))
+	actor := appauth.GetUserContext(c)
+	if err != nil || id <= 0 || actor == nil {
+		pkg.Error(c, http.StatusBadRequest, "invalid first-join operation")
+		return
+	}
+	if err := h.service.CancelReadOnlyFirstJoin(c.Request.Context(), id, actor.UserID); err != nil {
+		writeFirstJoinError(c, err)
+		return
+	}
+	c.Status(http.StatusNoContent)
 }
 
 func writeMergeRelationshipError(c *gin.Context, err error) bool {
@@ -471,6 +487,10 @@ func writeMergeRelationshipError(c *gin.Context, err error) bool {
 }
 
 func writeRelayPlanningExecutionError(c *gin.Context, err error) {
+	if errors.Is(err, relayplanning.ErrRepresentativeAccountScope) {
+		pkg.Error(c, http.StatusForbidden, "admin access required")
+		return
+	}
 	if errors.Is(err, relayplanning.ErrFirstJoinAssigned) {
 		pkg.Error(c, http.StatusConflict, err.Error())
 		return

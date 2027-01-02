@@ -68,11 +68,13 @@ func registerRepresentativeFirstJoinRoutes(routes *gin.RouterGroup, service *rel
 func writeFirstJoinError(c *gin.Context, err error) {
 	var busy *relayplanning.ActiveRelationshipOperationError
 	switch {
+	case errors.Is(err, relayplanning.ErrFirstJoinDisabled):
+		pkg.Error(c, http.StatusServiceUnavailable, err.Error())
 	case errors.Is(err, relayplanning.ErrFirstJoinInvalid):
 		pkg.Error(c, http.StatusBadRequest, err.Error())
-	case errors.Is(err, relayplanning.ErrFirstJoinUnavailable), ent.IsNotFound(err):
+	case errors.Is(err, relayplanning.ErrFirstJoinUnavailable), errors.Is(err, relayplanning.ErrFirstJoinAssigned), ent.IsNotFound(err):
 		pkg.Error(c, http.StatusNotFound, "No matching employee or operation is available")
-	case errors.Is(err, relayplanning.ErrFirstJoinAssigned), errors.Is(err, relayplanning.ErrFirstJoinChanged), errors.As(err, &busy):
+	case errors.Is(err, relayplanning.ErrFirstJoinChanged), errors.As(err, &busy):
 		pkg.Error(c, http.StatusConflict, err.Error())
 	default:
 		writeRepresentativePlanningError(c, err)

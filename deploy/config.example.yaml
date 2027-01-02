@@ -59,6 +59,7 @@ relay:
   # Owner-initiated upstream writes (consume reset credit, send invitation).
   # Keep off until the owner account console is verified in staging.
   owner_account_mutations_enabled: false
+  representative_first_join_enabled: false
   # Staging/testing only: allow an administrator to sign in as another local
   # user to inspect that owner's account page. Keep off in production.
   owner_account_impersonation_enabled: false

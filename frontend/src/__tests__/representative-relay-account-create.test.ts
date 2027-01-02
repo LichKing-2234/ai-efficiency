@@ -10,6 +10,7 @@ import {
   listRepresentativeRelayGroups,
   previewRepresentativeRelayRename,
 } from '@/api/representativeRelayAccounts'
+import { confirmFirstJoin, firstJoinReceipt, previewFirstJoin } from '@/api/representativeFirstJoin'
 import { clearBrowserSession, replaceBrowserSession } from '@/auth/browserSession'
 import RepresentativeRelayAccountsView from '@/views/RepresentativeRelayAccountsView.vue'
 
@@ -23,6 +24,12 @@ vi.mock('@/api/representativeRelayAccounts', () => ({
   listRepresentativeRelayGroups: vi.fn(),
   previewRepresentativeRelayRename: vi.fn(),
   saveRepresentativeRelayDraft: vi.fn(),
+}))
+
+vi.mock('@/api/representativeFirstJoin', () => ({
+  confirmFirstJoin: vi.fn(),
+  firstJoinReceipt: vi.fn(),
+  previewFirstJoin: vi.fn(),
 }))
 
 const group = {
@@ -78,7 +85,7 @@ it('reviews a rename before confirming it for the selected group', async () => {
 it('reloads the selected group when switching from its accounts page to its planning page', async () => {
   vi.mocked(getRepresentativeRelayPool).mockResolvedValue(pool)
   vi.mocked(getRepresentativeRelayPlan).mockResolvedValue({
-    ...pool, planned_members: [{ user_id: 12, username: 'fixture-planned-member' }], rename_available: true,
+    ...pool, planned_members: [{ user_id: 12, username: 'fixture-planned-member' }], rename_available: true, first_join_available: true,
   })
   const view = mountView()
   try {
@@ -115,6 +122,43 @@ it('keeps the pending group options when changing pages before selection', async
     expect(view.text()).toContain('Rename this group')
   } finally {
     view.unmount()
+  }
+})
+
+it('continues the same first-join intent after a lost request and missing receipt', async () => {
+  vi.mocked(getRepresentativeRelayPlan).mockResolvedValue({
+    ...pool, planned_members: [], rename_available: true, first_join_available: true,
+  })
+  vi.mocked(previewFirstJoin).mockResolvedValue({
+    user_id: 12, username: 'fixture-member', group_name: group.department_name, subscription: 'reuse', fingerprint: 'reviewed-member',
+  })
+  vi.mocked(confirmFirstJoin).mockRejectedValueOnce(new Error('connection lost'))
+  vi.mocked(firstJoinReceipt).mockRejectedValueOnce({ isAxiosError: true, response: { status: 404 } })
+  const view = mountView(true)
+  const button = (text: string) => view.findAll('button').find((element) => element.text() === text)
+  try {
+    await flushPromises()
+    await view.get('input[placeholder="Exact AE email or local user ID"]').setValue('12')
+    await view.get('form').trigger('submit')
+    await flushPromises()
+    await button('Join this group only')!.trigger('click')
+    await flushPromises()
+    const original = vi.mocked(confirmFirstJoin).mock.calls[0]![1]
+    expect(button('Verify subscription and save')).toBeUndefined()
+    expect(view.text()).not.toContain('Joined this group')
+    await button('Check original operation')!.trigger('click')
+    await flushPromises()
+    expect(firstJoinReceipt).toHaveBeenCalledExactlyOnceWith(group, original.operation_key)
+    expect(view.text()).toContain('No admission found yet')
+    vi.mocked(confirmFirstJoin).mockResolvedValueOnce({ operation_key: original.operation_key, status: 'rejected' })
+    await button('Verify subscription and save')!.trigger('click')
+    await flushPromises()
+    expect(confirmFirstJoin).toHaveBeenLastCalledWith(group, original)
+    expect(view.text()).toContain('The assignment was rejected')
+    expect(view.text()).not.toContain('Joined this group')
+  } finally {
+    view.unmount()
+    sessionStorage.removeItem('ae-first-join::2:7')
   }
 })
 

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/ai-efficiency/backend/ent/directorydepartment"
+	"github.com/ai-efficiency/backend/ent/relationshipoperationmapping"
 	"github.com/ai-efficiency/backend/internal/relay"
 	"github.com/ai-efficiency/backend/internal/relayplanning"
 	"github.com/ai-efficiency/backend/internal/testdb"
@@ -20,10 +21,14 @@ type firstJoinFixtureProvider struct {
 	subscriptions []relay.UserSubscription
 	reads         atomic.Int64
 	unavailableAt atomic.Int64
+	afterRead     func()
 }
 
 func (p *firstJoinFixtureProvider) ReadUserSubscriptionsForFirstJoin(context.Context, int64) ([]relay.UserSubscription, error) {
 	call := p.reads.Add(1)
+	if p.afterRead != nil {
+		p.afterRead()
+	}
 	if call == p.unavailableAt.Load() {
 		return nil, errors.New("fixture subscription response lost")
 	}
@@ -56,7 +61,7 @@ func TestRepresentativeFirstJoin(t *testing.T) {
 	betaMapping := createGroup("dept-beta", "Beta", 12)
 	otherMapping := db.RelayGroupMapping.Create().SetProviderID(provider.ID + 100).SetPlatform("anthropic").
 		SetDepartmentExternalID("other").SetGroupIds([]int64{50}).SaveX(ctx)
-	remoteUsers := map[int64]*relay.User{30: {ID: 30, Username: "carol", Email: "carol@example.com"}}
+	remoteUsers := map[int64]*relay.User{30: {ID: 30, Username: "carol", Email: "carol@example.com", Status: "active"}}
 	now := time.Now()
 	active := func(id, group int64) relay.UserSubscription {
 		return relay.UserSubscription{ID: id, UserID: 30, GroupID: group, Status: "active",
@@ -73,7 +78,7 @@ func TestRepresentativeFirstJoin(t *testing.T) {
 	}, subscriptions: []relay.UserSubscription{active(1, 11), active(2, 12), active(3, 90)}}
 	service := relayplanning.NewService(db, relayPlanningResolverFunc(func(context.Context, int) (relay.Provider, error) {
 		return upstream, nil
-	}), nil)
+	}), nil).WithRepresentativeFirstJoin(true)
 	alpha := relayplanning.RepresentativeAccountPoolRequest{ActorID: alphaRep.ID, ProviderID: provider.ID, GroupID: 11}
 	betaReq := relayplanning.RepresentativeAccountPoolRequest{ActorID: betaRep.ID, ProviderID: provider.ID, GroupID: 12}
 	lookup := func(req relayplanning.RepresentativeAccountPoolRequest) relayplanning.FirstJoinPreview {
@@ -121,6 +126,69 @@ func TestRepresentativeFirstJoin(t *testing.T) {
 	db.DirectoryDepartment.UpdateOneID(dept.ID).SetMetadata(map[string]any{}).SaveX(ctx)
 	if _, err := service.ConfirmFirstJoin(ctx, alpha, member.ID, alphaPreview.Fingerprint, uuid.NewString()); !errors.Is(err, relayplanning.ErrRepresentativeAccountScope) {
 		t.Fatalf("expected revoked authority to block confirmation, got %v", err)
+	}
+	canJoin(dept.ID, "member-alice")
+
+	// The confirmed Relay read happens before the pending actor/employee row
+	// locks. Commit a real metadata update while that lock is unavailable.
+	locked, err := db.Tx(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer locked.Rollback()
+	if err := locked.Client().LockRelayMembers(ctx, member.ID); err != nil {
+		t.Fatal(err)
+	}
+	read := make(chan struct{}, 1)
+	upstream.afterRead = func() {
+		select {
+		case read <- struct{}{}:
+		default:
+		}
+	}
+	confirmed := make(chan error, 1)
+	go func() {
+		_, err := service.ConfirmFirstJoin(ctx, alpha, member.ID, alphaPreview.Fingerprint, uuid.NewString())
+		confirmed <- err
+	}()
+	select {
+	case <-read:
+	case <-time.After(5 * time.Second):
+		t.Fatal("confirmation did not read the Relay subscription")
+	}
+	db.DirectoryDepartment.UpdateOneID(dept.ID).SetMetadata(map[string]any{}).SaveX(ctx)
+	if err := locked.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-confirmed:
+		if !errors.Is(err, relayplanning.ErrRepresentativeAccountScope) {
+			t.Fatalf("already committed revocation must reject admission: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("confirmation did not finish after releasing the lock")
+	}
+	upstream.afterRead = nil
+	if db.RelationshipOperation.Query().CountX(ctx) != 0 {
+		t.Fatal("revoked representative acquired durable ownership")
+	}
+	canJoin(dept.ID, "member-alice")
+
+	// Revoke after admission and before the save transaction verifies authority.
+	revokeAt := upstream.reads.Load() + 2
+	upstream.afterRead = func() {
+		if upstream.reads.Load() == revokeAt {
+			db.DirectoryDepartment.UpdateOneID(dept.ID).SetMetadata(map[string]any{}).SaveX(ctx)
+		}
+	}
+	rejected, err := service.ConfirmFirstJoin(ctx, alpha, member.ID, alphaPreview.Fingerprint, uuid.NewString())
+	if err != nil || rejected.Status != "rejected" {
+		t.Fatalf("revocation before save must settle as rejected: %#v, %v", rejected, err)
+	}
+	upstream.afterRead = nil
+	if db.RelationshipOperationMapping.Query().Where(relationshipoperationmapping.ActiveEQ(true)).ExistX(ctx) ||
+		db.RelayGroupMapping.GetX(ctx, alphaMapping).MemberAssignments[localID] != 0 {
+		t.Fatal("rejected claim affected ownership or the roster")
 	}
 	canJoin(dept.ID, "member-alice")
 

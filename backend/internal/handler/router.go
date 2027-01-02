@@ -70,6 +70,9 @@ type RouterOptions struct {
 	// planning tree workbench. It is optional in tests that exercise other
 	// routes; production always supplies it.
 	RelayPlanningCache *relayplanning.Cache
+
+	RepresentativeFirstJoinEnabled bool
+
 	// OwnerAccounts is the owner-account console service. It is required in
 	// production and may be nil in tests that do not exercise those routes.
 	OwnerAccounts *owneraccount.Service
@@ -347,7 +350,8 @@ func setupRouter(
 		adminUsersHandler = NewAdminUsersHandler(entClient, encryptionKey, providerHandler)
 		adminUsersHandler.logger = providerHandler.logger
 		relayPlanningService := relayplanning.NewService(entClient, providerHandler, options.TeamUsagePrewarmReader).
-			WithRepresentativeAccountWriters(options.RepresentativeAccountWriters)
+			WithRepresentativeAccountWriters(options.RepresentativeAccountWriters).
+			WithRepresentativeFirstJoin(options.RepresentativeFirstJoinEnabled)
 		if options.RelayPlanningCache != nil {
 			relayPlanningService = relayPlanningService.WithCache(options.RelayPlanningCache)
 		}
@@ -683,6 +687,7 @@ func setupRouter(
 			relayPlanningGroup.GET("/operations/:operation_id", relayPlanningHandler.GetOperation)
 			relayPlanningGroup.POST("/operations/:operation_id/recovery/preview", relayPlanningHandler.PreviewRecovery)
 			relayPlanningGroup.POST("/operations/:operation_id/recovery/confirm", relayPlanningHandler.ConfirmRecovery)
+			relayPlanningGroup.POST("/operations/:operation_id/first-join/cancel", relayPlanningHandler.CancelReadOnlyFirstJoin)
 			relayPlanningGroup.POST("/mappings/:id/repair/preview", relayPlanningHandler.PreviewMappingRepair)
 			relayPlanningGroup.POST("/mappings/:id/repair/execute", relayPlanningHandler.ExecuteMappingRepair)
 			relayPlanningGroup.POST("/mappings/:id/renewal/preview", relayPlanningHandler.PreviewMappingRenewal)
