@@ -4,11 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/ai-efficiency/backend/ent"
 	"github.com/ai-efficiency/backend/ent/relaygroupmapping"
 	"github.com/ai-efficiency/backend/ent/relayprovider"
 	"github.com/ai-efficiency/backend/internal/relay"
@@ -18,7 +20,8 @@ var (
 	ErrAccountBindingScope       = errors.New("Relay account or Group is outside the actor scope")
 	ErrAccountBindingReview      = errors.New("Relay account binding review changed; refresh and review again")
 	ErrAccountBindingSelection   = errors.New("invalid Relay account binding selection")
-	ErrAccountBindingUnavailable = errors.New("Relay account binding readback is unavailable")
+	ErrAccountBindingUnavailable = errors.New("scoped Relay account binding is unavailable")
+	ErrAccountBindingSession     = errors.New("the authenticated account workspace session is no longer valid")
 )
 
 type AccountWorkspaceSearchRequest struct {
@@ -75,29 +78,35 @@ type AccountBindingPreviewRequest struct {
 }
 
 type AccountBindingPreview struct {
-	Account         AccountWorkspaceAccount   `json:"account"`
-	CurrentGroups   []AccountWorkspaceBinding `json:"current_groups"`
-	AddedGroups     []AccountWorkspaceGroup   `json:"added_groups"`
-	RemovedGroups   []AccountWorkspaceGroup   `json:"removed_groups"`
-	PreservedGroups []AccountWorkspaceBinding `json:"preserved_groups"`
-	RiskStatus      string                    `json:"risk_status,omitempty"`
-	Fingerprint     string                    `json:"fingerprint"`
-	Revision        string                    `json:"revision"`
+	Account           AccountWorkspaceAccount   `json:"account"`
+	CurrentGroups     []AccountWorkspaceBinding `json:"current_groups"`
+	AddedGroups       []AccountWorkspaceGroup   `json:"added_groups"`
+	RemovedGroups     []AccountWorkspaceGroup   `json:"removed_groups"`
+	PreservedGroups   []AccountWorkspaceBinding `json:"preserved_groups"`
+	RiskStatus        string                    `json:"risk_status,omitempty"`
+	Fingerprint       string                    `json:"fingerprint"`
+	Revision          string                    `json:"revision"`
+	OperationKey      string                    `json:"operation_key,omitempty"`
+	ExpiresAt         time.Time                 `json:"expires_at"`
+	CanConfirm        bool                      `json:"can_confirm"`
+	UnavailableReason string                    `json:"unavailable_reason,omitempty"`
 }
 
 type AccountBindingApplyRequest struct {
-	ProviderID          int     `json:"provider_id"`
-	AccountID           int64   `json:"account_id"`
-	GroupIDs            []int64 `json:"group_ids"`
-	ExpectedFingerprint string  `json:"expected_fingerprint"`
-	ExpectedRevision    string  `json:"expected_revision"`
+	ProviderID          int       `json:"provider_id"`
+	AccountID           int64     `json:"account_id"`
+	GroupIDs            []int64   `json:"group_ids"`
+	ExpectedFingerprint string    `json:"expected_fingerprint"`
+	ExpectedRevision    string    `json:"expected_revision"`
+	OperationKey        string    `json:"operation_key"`
+	ExpiresAt           time.Time `json:"expires_at"`
+	SessionIssuedAt     time.Time `json:"-"`
+	SessionExpiresAt    time.Time `json:"-"`
 }
 
 type AccountBindingApplyResult struct {
-	Account     AccountWorkspaceAccount `json:"account"`
-	Confirmed   bool                    `json:"confirmed"`
-	Fingerprint string                  `json:"fingerprint"`
-	Revision    string                  `json:"revision"`
+	Status       string `json:"status"`
+	OperationKey string `json:"operation_key,omitempty"`
 }
 
 type accountWorkspaceMappingGroup struct {
@@ -109,6 +118,8 @@ type accountWorkspaceProviderFacts struct {
 	providerID   int
 	providerName string
 	version      int64
+	origin       string
+	admin        bool
 	provider     relay.Provider
 	groups       map[int64]relay.Group
 	manageable   map[int64]accountWorkspaceMappingGroup
@@ -133,8 +144,26 @@ type accountWorkspaceGroupDigest struct {
 	UpdatedAt time.Time `json:"updated_at"`
 }
 
-func (s *Service) accountWorkspaceScopes(ctx context.Context, actorID int, isAdmin bool, providerID int) ([]*accountWorkspaceProviderFacts, error) {
-	providersQuery := s.client.RelayProvider.Query().Where(
+func verifyAccountWorkspaceActor(ctx context.Context, client *ent.Client, actorID int, admin bool) error {
+	actor, err := client.User.Get(ctx, actorID)
+	if ent.IsNotFound(err) {
+		return ErrAccountBindingScope
+	}
+	if err != nil {
+		return err
+	}
+	if actor.RelayDisabledAt != nil || (string(actor.Role) == "admin") != admin {
+		return ErrAccountBindingScope
+	}
+	return nil
+}
+
+func loadAccountWorkspaceScope(ctx context.Context, client *ent.Client, actorID int, isAdmin bool, providerID int) ([]*ent.RelayProvider, map[int]map[int64]accountWorkspaceMappingGroup, error) {
+	if err := verifyAccountWorkspaceActor(ctx, client, actorID, isAdmin); err != nil {
+		return nil, nil, err
+	}
+
+	providersQuery := client.RelayProvider.Query().Where(
 		relayprovider.EnabledEQ(true), relayprovider.ServiceTypeEQ("sub2api"),
 	)
 	if providerID > 0 {
@@ -142,10 +171,10 @@ func (s *Service) accountWorkspaceScopes(ctx context.Context, actorID int, isAdm
 	}
 	providers, err := providersQuery.All(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("list enabled Relay providers: %w", err)
+		return nil, nil, fmt.Errorf("list enabled Relay providers: %w", err)
 	}
 	if len(providers) == 0 {
-		return []*accountWorkspaceProviderFacts{}, nil
+		return nil, nil, nil
 	}
 
 	allowed := make(map[int]map[int64]accountWorkspaceMappingGroup, len(providers))
@@ -154,15 +183,28 @@ func (s *Service) accountWorkspaceScopes(ctx context.Context, actorID int, isAdm
 		for _, provider := range providers {
 			ids = append(ids, provider.ID)
 		}
-		rows, err := s.client.RelayGroupMapping.Query().Where(
-			relaygroupmapping.ProviderIDIn(ids...), relaygroupmapping.StatusEQ("active"),
+		rows, err := client.RelayGroupMapping.Query().Where(
+			relaygroupmapping.ProviderIDIn(ids...),
 		).All(ctx)
 		if err != nil {
-			return nil, fmt.Errorf("list active Relay mappings: %w", err)
+			return nil, nil, fmt.Errorf("list active Relay mappings: %w", err)
+		}
+		type groupKey struct {
+			provider int
+			group    int64
+		}
+		claims := make(map[groupKey]int)
+		for _, row := range rows {
+			for _, id := range row.GroupIds {
+				claims[groupKey{row.ProviderID, id}]++
+			}
 		}
 		for _, row := range rows {
+			if row.Status != "active" {
+				continue
+			}
 			for _, groupID := range row.GroupIds {
-				if groupID <= 0 {
+				if groupID <= 0 || claims[groupKey{row.ProviderID, groupID}] != 1 {
 					continue
 				}
 				if allowed[row.ProviderID] == nil {
@@ -175,9 +217,9 @@ func (s *Service) accountWorkspaceScopes(ctx context.Context, actorID int, isAdm
 			}
 		}
 	} else {
-		scope, err := resolveRepresentativeGroups(ctx, s.client, actorID, providerID)
+		scope, err := resolveRepresentativeGroups(ctx, client, actorID, providerID)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		for key, row := range scope.mappings {
 			if allowed[key.providerID] == nil {
@@ -188,6 +230,15 @@ func (s *Service) accountWorkspaceScopes(ctx context.Context, actorID int, isAdm
 				DepartmentName: row.DepartmentName, MappingID: row.ID,
 			}, when: row.UpdatedAt}
 		}
+	}
+
+	return providers, allowed, nil
+}
+
+func (s *Service) accountWorkspaceScopes(ctx context.Context, actorID int, isAdmin bool, providerID int) ([]*accountWorkspaceProviderFacts, error) {
+	providers, allowed, err := loadAccountWorkspaceScope(ctx, s.client, actorID, isAdmin, providerID)
+	if err != nil {
+		return nil, err
 	}
 
 	result := make([]*accountWorkspaceProviderFacts, 0, len(providers))
@@ -231,7 +282,7 @@ func (s *Service) accountWorkspaceScopes(ctx context.Context, actorID int, isAdm
 		}
 		result = append(result, &accountWorkspaceProviderFacts{
 			providerID: providerRow.ID, providerName: providerRow.DisplayName,
-			version: providerRow.ConfigurationVersion, provider: provider,
+			version: providerRow.ConfigurationVersion, origin: providerRow.BaseURL, admin: isAdmin, provider: provider,
 			groups: upstreamGroups, manageable: manageable,
 		})
 	}
@@ -266,12 +317,30 @@ func accountWorkspaceGroupBinding(account relay.Account, groupID int64, scope *a
 		}
 		item := AccountWorkspaceGroup{ProviderID: scope.providerID, GroupID: groupID, Name: name, Platform: platform}
 		manageable := scope.manageable[groupID]
+		if !scope.admin && manageable.group.GroupID == 0 {
+			return AccountWorkspaceBinding{}, false
+		}
 		if manageable.group.GroupID > 0 {
 			item = manageable.group
 		}
 		return AccountWorkspaceBinding{AccountWorkspaceGroup: item, Priority: relationship.Priority, Manageable: manageable.group.GroupID > 0}, true
 	}
 	return AccountWorkspaceBinding{}, false
+}
+
+func workspaceAccountVisible(account relay.Account, scope *accountWorkspaceProviderFacts, readPlatform string) bool {
+	if account.ID <= 0 || !sameAccountPlatform(account.Platform, readPlatform) {
+		return false
+	}
+	if scope.admin {
+		return true
+	}
+	for _, binding := range account.GroupRelationships {
+		if group, ok := scope.manageable[binding.GroupID]; ok && sameAccountPlatform(group.group.Platform, account.Platform) {
+			return true
+		}
+	}
+	return false
 }
 
 func workspaceAccountProjection(account relay.Account, scope *accountWorkspaceProviderFacts) AccountWorkspaceAccount {
@@ -301,9 +370,14 @@ func workspaceAccountProjection(account relay.Account, scope *accountWorkspacePr
 	} else if managedCount > 0 {
 		bindingStatus = "managed"
 	}
+	displayEmail := ""
+	if scope.admin {
+		displayEmail = account.DisplayEmail
+	}
+
 	return AccountWorkspaceAccount{
 		ProviderID: scope.providerID, ProviderName: scope.providerName, ID: account.ID,
-		Name: account.Name, DisplayEmail: account.DisplayEmail, Platform: account.Platform,
+		Name: account.Name, DisplayEmail: displayEmail, Platform: account.Platform,
 		Type: account.Type, Status: account.Status, Schedulable: account.Schedulable,
 		CurrentGroups: current, ManageableGroups: manageable, BindingStatus: bindingStatus,
 	}
@@ -360,6 +434,9 @@ func (s *Service) SearchAccountWorkspace(ctx context.Context, actorID int, isAdm
 				return nil, fmt.Errorf("list Relay accounts for provider %d platform %s: %w", scope.providerID, platform, err)
 			}
 			for _, account := range accounts {
+				if !workspaceAccountVisible(account, scope, platform) {
+					continue
+				}
 				projected := workspaceAccountProjection(account, scope)
 				if accountWorkspaceMatches(projected, req) {
 					items = append(items, projected)
@@ -367,6 +444,10 @@ func (s *Service) SearchAccountWorkspace(ctx context.Context, actorID int, isAdm
 			}
 		}
 	}
+	if err := s.recheckWorkspaceRead(ctx, actorID, isAdmin, req.ProviderID, scopes); err != nil {
+		return nil, err
+	}
+
 	sort.SliceStable(items, func(i, j int) bool {
 		if items[i].ProviderID != items[j].ProviderID {
 			return items[i].ProviderID < items[j].ProviderID
@@ -401,6 +482,29 @@ func (s *Service) SearchAccountWorkspace(ctx context.Context, actorID int, isAdm
 	return &AccountWorkspacePage{Items: unique[start:end], Total: total, Page: req.Page, PageSize: req.PageSize}, nil
 }
 
+// Recheck grants after reading Relay so a completed revocation can withdraw
+// an in-flight list or preview before it exposes account metadata.
+func (s *Service) recheckWorkspaceRead(ctx context.Context, actorID int, admin bool, providerID int, scopes []*accountWorkspaceProviderFacts) error {
+	providers, local, err := loadAccountWorkspaceScope(ctx, s.client, actorID, admin, providerID)
+	if err != nil {
+		return err
+	}
+	for _, scope := range scopes {
+		if !slices.ContainsFunc(providers, func(row *ent.RelayProvider) bool {
+			return row.ID == scope.providerID && row.ConfigurationVersion == scope.version && row.BaseURL == scope.origin
+		}) {
+			return ErrAccountBindingScope
+		}
+		for id, expected := range scope.manageable {
+			if current, ok := local[scope.providerID][id]; !ok ||
+				current.group.MappingID != expected.group.MappingID || !current.when.Equal(expected.when) {
+				return ErrAccountBindingScope
+			}
+		}
+	}
+	return nil
+}
+
 func (s *Service) readWorkspaceAccount(ctx context.Context, actorID int, isAdmin bool, providerID int, accountID int64) (*accountWorkspaceProviderFacts, relay.Account, accountWorkspaceScopeDigest, error) {
 	scopes, err := s.accountWorkspaceScopes(ctx, actorID, isAdmin, providerID)
 	if err != nil {
@@ -419,7 +523,10 @@ func (s *Service) readWorkspaceAccount(ctx context.Context, actorID int, isAdmin
 				return nil, relay.Account{}, digest, err
 			}
 			for _, account := range accounts {
-				if account.ID == accountID {
+				if account.ID == accountID && workspaceAccountVisible(account, scope, platform) {
+					if err := s.recheckWorkspaceRead(ctx, actorID, isAdmin, providerID, scopes); err != nil {
+						return nil, relay.Account{}, digest, err
+					}
 					return scope, account, digest, nil
 				}
 			}
@@ -447,25 +554,9 @@ func accountRelationshipIDs(relationships []relay.AccountGroupRelationship) map[
 	return ids
 }
 
-func workspaceSameAccountRelationships(left, right []relay.AccountGroupRelationship) bool {
-	if len(left) != len(right) {
-		return false
-	}
-	for index := range left {
-		if left[index] != right[index] {
-			return false
-		}
-	}
-	return true
-}
-
-func (s *Service) PreviewAccountBinding(ctx context.Context, actorID int, isAdmin bool, req AccountBindingPreviewRequest) (*AccountBindingPreview, error) {
-	if req.ProviderID <= 0 || req.AccountID <= 0 {
+func previewWorkspaceAccount(scope *accountWorkspaceProviderFacts, account relay.Account, digest accountWorkspaceScopeDigest, req AccountBindingPreviewRequest) (*AccountBindingPreview, error) {
+	if req.GroupIDs == nil || len(req.GroupIDs) > 100 {
 		return nil, ErrAccountBindingSelection
-	}
-	scope, account, digest, err := s.readWorkspaceAccount(ctx, actorID, isAdmin, req.ProviderID, req.AccountID)
-	if err != nil {
-		return nil, err
 	}
 	selected := uniquePositiveIDs(req.GroupIDs)
 	if len(selected) != len(req.GroupIDs) {
@@ -529,74 +620,4 @@ func accountWorkspaceFingerprint(digest accountWorkspaceScopeDigest, providerID 
 		Account  relay.Account
 		Selected []int64
 	}{digest, providerID, account, selected})
-}
-
-func (s *Service) ApplyAccountBinding(ctx context.Context, actorID int, isAdmin bool, req AccountBindingApplyRequest) (*AccountBindingApplyResult, error) {
-	preview, err := s.PreviewAccountBinding(ctx, actorID, isAdmin, AccountBindingPreviewRequest{
-		ProviderID: req.ProviderID, AccountID: req.AccountID, GroupIDs: req.GroupIDs,
-	})
-	if err != nil {
-		return nil, err
-	}
-	if strings.TrimSpace(req.ExpectedFingerprint) == "" || strings.TrimSpace(req.ExpectedRevision) == "" ||
-		preview.Fingerprint != req.ExpectedFingerprint || preview.Revision != req.ExpectedRevision {
-		return nil, ErrAccountBindingReview
-	}
-	if preview.Account.ProviderID != req.ProviderID {
-		return nil, ErrAccountBindingScope
-	}
-	if len(preview.AddedGroups) == 0 && len(preview.RemovedGroups) == 0 {
-		return &AccountBindingApplyResult{Account: preview.Account, Confirmed: true, Fingerprint: preview.Fingerprint, Revision: preview.Revision}, nil
-	}
-	scope, account, digest, err := s.readWorkspaceAccount(ctx, actorID, isAdmin, req.ProviderID, req.AccountID)
-	if err != nil {
-		return nil, ErrAccountBindingUnavailable
-	}
-	selected := uniquePositiveIDs(req.GroupIDs)
-	if len(selected) != len(req.GroupIDs) || jsonFingerprint(digest) != req.ExpectedRevision ||
-		accountWorkspaceFingerprint(digest, scope.providerID, account, selected) != req.ExpectedFingerprint {
-		return nil, ErrAccountBindingReview
-	}
-	currentIDs := accountRelationshipIDs(account.GroupRelationships)
-	selectedSet := make(map[int64]bool, len(req.GroupIDs))
-	for _, groupID := range req.GroupIDs {
-		selectedSet[groupID] = true
-	}
-	desired := make([]relay.AccountGroupRelationship, 0, len(account.GroupRelationships)+len(req.GroupIDs))
-	for _, relationship := range account.GroupRelationships {
-		if _, manageable := scope.manageable[relationship.GroupID]; manageable && !selectedSet[relationship.GroupID] {
-			continue
-		}
-		desired = append(desired, relationship)
-	}
-	for _, groupID := range req.GroupIDs {
-		if currentIDs[groupID] {
-			continue
-		}
-		desired = append(desired, relay.AccountGroupRelationship{GroupID: groupID, Priority: len(desired) + 1})
-	}
-	replacer, ok := scope.provider.(relay.AccountGroupRelationshipsReplacer)
-	if !ok {
-		return nil, fmt.Errorf("Relay provider does not support reviewed Account relationship replacement")
-	}
-	if err := replacer.ReplaceAccountGroupRelationships(ctx, account.ID, account.GroupRelationships, desired); err != nil {
-		if errors.Is(err, relay.ErrAccountRelationshipsChanged) {
-			return nil, ErrAccountBindingReview
-		}
-		return nil, ErrAccountBindingUnavailable
-	}
-	verifiedScope, verified, verifiedDigest, err := s.readWorkspaceAccount(ctx, actorID, isAdmin, req.ProviderID, req.AccountID)
-	if err != nil || !workspaceSameAccountRelationships(verified.GroupRelationships, desired) {
-		return nil, ErrAccountBindingUnavailable
-	}
-	if verified.Name != preview.Account.Name || verified.DisplayEmail != preview.Account.DisplayEmail ||
-		verified.Platform != preview.Account.Platform || verified.Type != preview.Account.Type ||
-		verified.Status != preview.Account.Status || verified.Schedulable != preview.Account.Schedulable ||
-		jsonFingerprint(verifiedDigest) != req.ExpectedRevision {
-		return nil, ErrAccountBindingUnavailable
-	}
-	verifiedProjection := workspaceAccountProjection(verified, verifiedScope)
-	verifiedRevision := jsonFingerprint(verifiedDigest)
-	verifiedFingerprint := accountWorkspaceFingerprint(verifiedDigest, verifiedScope.providerID, verified, selected)
-	return &AccountBindingApplyResult{Account: verifiedProjection, Confirmed: true, Fingerprint: verifiedFingerprint, Revision: verifiedRevision}, nil
 }

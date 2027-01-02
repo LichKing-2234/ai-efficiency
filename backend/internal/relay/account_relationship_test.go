@@ -59,8 +59,8 @@ func TestListAccountsForPlatformReadsEveryPageAndReturnsSafeRelationships(t *tes
 		t.Fatalf("ListAccountsForPlatform() error = %v", err)
 	}
 	want := []relay.Account{
-		{ID: 11, Name: "Account Alpha", DisplayEmail: "account-alpha@example.com", Platform: "openai", Type: "oauth", Status: "active", Schedulable: true, GroupRelationships: []relay.AccountGroupRelationship{{GroupID: 101, Priority: 2}, {GroupID: 202, Priority: 1}}},
-		{ID: 12, Name: "Account Beta", Platform: "openai", Type: "apikey", Status: "error", GroupRelationships: []relay.AccountGroupRelationship{{GroupID: 101, Priority: 3}}},
+		{ID: 11, Name: "Account Alpha", DisplayEmail: "account-alpha@example.com", RelationshipPrioritiesKnown: true, Platform: "openai", Type: "oauth", Status: "active", Schedulable: true, GroupRelationships: []relay.AccountGroupRelationship{{GroupID: 101, Priority: 2}, {GroupID: 202, Priority: 1}}},
+		{ID: 12, Name: "Account Beta", RelationshipPrioritiesKnown: true, Platform: "openai", Type: "apikey", Status: "error", GroupRelationships: []relay.AccountGroupRelationship{{GroupID: 101, Priority: 3}}},
 	}
 	if diff := cmp.Diff(want, got); diff != "" {
 		t.Fatalf("accounts mismatch (-want +got):\n%s", diff)
@@ -122,35 +122,6 @@ func TestSetAccountGroupRelationshipPreservesUnrelatedBindingsAndVerifies(t *tes
 	}
 	if getCount != 2 {
 		t.Fatalf("account GET count = %d, want read and verification", getCount)
-	}
-}
-
-func TestReplaceAccountGroupRelationshipsChecksExpectedBeforeWrite(t *testing.T) {
-	puts := 0
-	getCount := 0
-	mux := http.NewServeMux()
-	mux.HandleFunc("/api/v1/admin/accounts/11", func(w http.ResponseWriter, r *http.Request) {
-		switch r.Method {
-		case http.MethodGet:
-			getCount++
-			writeOriginEnvelope(w, map[string]any{"id": 11, "platform": "openai", "account_groups": []any{
-				map[string]any{"account_id": 11, "group_id": 9, "priority": 1},
-			}})
-		case http.MethodPut:
-			puts++
-			writeOriginEnvelope(w, map[string]any{"id": 11})
-		default:
-			t.Fatalf("unexpected method %s", r.Method)
-		}
-	})
-
-	replacer := newTestProvider(t, mux).(relay.AccountGroupRelationshipsReplacer)
-	err := replacer.ReplaceAccountGroupRelationships(context.Background(), 11,
-		[]relay.AccountGroupRelationship{{GroupID: 8, Priority: 1}},
-		[]relay.AccountGroupRelationship{{GroupID: 9, Priority: 1}, {GroupID: 101, Priority: 2}},
-	)
-	if err == nil || puts != 0 || getCount != 1 {
-		t.Fatalf("stale replacement error=%v puts=%d gets=%d, want error, zero writes, one read", err, puts, getCount)
 	}
 }
 

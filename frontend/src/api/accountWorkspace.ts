@@ -46,13 +46,15 @@ export interface AccountBindingPreview {
   risk_status?: string
   fingerprint: string
   revision: string
+  operation_key?: string
+  expires_at: string
+  can_confirm: boolean
+  unavailable_reason?: string
 }
 
 export interface AccountBindingResult {
-  account: AccountWorkspaceAccount
-  confirmed: boolean
-  fingerprint: string
-  revision: string
+  status: 'committed' | 'rejected' | 'unchanged' | 'unknown'
+  operation_key?: string
 }
 
 function base(admin: boolean) {
@@ -67,13 +69,13 @@ export async function listAccountWorkspaceAccounts(admin: boolean, params: {
   q?: string
   page?: number
   page_size?: number
-}) {
-  const response = await client.get<ApiResponse<AccountWorkspacePage>>(`${base(admin)}/accounts`, { params })
+}, isRequestCurrent?: () => boolean) {
+  const response = await client.get<ApiResponse<AccountWorkspacePage>>(`${base(admin)}/accounts`, { params, isRequestCurrent })
   return response.data.data ?? { items: [], total: 0, page: 1, page_size: 50 }
 }
 
-export async function previewAccountBinding(admin: boolean, accountID: number, data: { provider_id: number; group_ids: number[] }) {
-  const response = await client.post<ApiResponse<AccountBindingPreview>>(`${base(admin)}/accounts/${accountID}/binding/preview`, data)
+export async function previewAccountBinding(admin: boolean, accountID: number, data: { provider_id: number; group_ids: number[] }, isRequestCurrent?: () => boolean) {
+  const response = await client.post<ApiResponse<AccountBindingPreview>>(`${base(admin)}/accounts/${accountID}/binding/preview`, data, { isRequestCurrent })
   return response.data.data ?? null
 }
 
@@ -82,7 +84,20 @@ export async function confirmAccountBinding(admin: boolean, accountID: number, d
   group_ids: number[]
   expected_fingerprint: string
   expected_revision: string
-}) {
-  const response = await client.post<ApiResponse<AccountBindingResult>>(`${base(admin)}/accounts/${accountID}/binding/confirm`, data, { skipAuthReplay: true })
+  operation_key: string
+  expires_at: string
+}, isRequestCurrent?: () => boolean) {
+  const response = await client.post<ApiResponse<AccountBindingResult>>(`${base(admin)}/accounts/${accountID}/binding/confirm`, data, { skipAuthReplay: true, isRequestCurrent })
+  return response.data.data ?? null
+}
+
+
+export async function listPendingAccountBindings(admin: boolean, isRequestCurrent?: () => boolean) {
+  const response = await client.get<ApiResponse<string[]>>(`${base(admin)}/operations`, { isRequestCurrent })
+  return response.data.data ?? []
+}
+
+export async function readAccountBindingStatus(admin: boolean, key: string, isRequestCurrent?: () => boolean) {
+  const response = await client.get<ApiResponse<AccountBindingResult>>(`${base(admin)}/operations/${encodeURIComponent(key)}`, { isRequestCurrent })
   return response.data.data ?? null
 }

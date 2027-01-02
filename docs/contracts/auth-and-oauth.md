@@ -236,7 +236,10 @@ Each protected request validates the access token type and expiry, rereads the
 local user's token-valid-after boundary, and rejects tokens issued before that
 boundary. Refresh performs the same revocation check. Directory offboarding or
 another authorized revocation therefore invalidates both existing access and
-refresh tokens without maintaining a token denylist.
+refresh tokens without maintaining a token denylist. Protected request context
+also carries server-only access token issuance and expiry for the account
+workbench to recheck against the current User and role at the final write
+admission boundary.
 
 The browser owns one generation-aware session:
 

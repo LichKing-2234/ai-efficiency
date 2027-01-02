@@ -159,14 +159,6 @@ type AccountRelationshipUpdater interface {
 	SetAccountGroupRelationship(ctx context.Context, accountID, groupID int64, expected []AccountGroupRelationship, desiredPriority *int) error
 }
 
-// AccountGroupRelationshipsReplacer atomically replaces the complete ordered
-// Group relationship set after checking the reviewed snapshot. It is used by
-// the account workbench so an add/remove selection can preserve unrelated
-// bindings and fail before any write when the snapshot is stale.
-type AccountGroupRelationshipsReplacer interface {
-	ReplaceAccountGroupRelationships(ctx context.Context, accountID int64, expected, desired []AccountGroupRelationship) error
-}
-
 // AccountConfigurationReader scopes safe accounts and allow-listed configuration
 // by native platform or Composite group membership. The reset-credit
 // count is never copied; see docs/adr/0004-allow-listed-account-configuration.md.

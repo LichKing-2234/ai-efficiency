@@ -107,13 +107,14 @@ type Account struct {
 	// DisplayEmail is an optional upstream display identity used only by the
 	// account-management workbench. It is never used to derive an AE user or a
 	// member_assignment.
-	DisplayEmail       string                     `json:"display_email,omitempty"`
-	Platform           string                     `json:"platform"`
-	Type               string                     `json:"type"`
-	Status             string                     `json:"status"`
-	Schedulable        bool                       `json:"schedulable"`
-	PlanType           string                     `json:"plan_type,omitempty"`
-	GroupRelationships []AccountGroupRelationship `json:"group_relationships"`
+	DisplayEmail                string                     `json:"display_email,omitempty"`
+	Platform                    string                     `json:"platform"`
+	Type                        string                     `json:"type"`
+	Status                      string                     `json:"status"`
+	Schedulable                 bool                       `json:"schedulable"`
+	PlanType                    string                     `json:"plan_type,omitempty"`
+	GroupRelationships          []AccountGroupRelationship `json:"group_relationships"`
+	RelationshipPrioritiesKnown bool                       `json:"-"`
 }
 
 type AccountGroupRelationship struct {

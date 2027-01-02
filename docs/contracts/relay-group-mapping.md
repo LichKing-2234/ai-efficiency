@@ -1323,38 +1323,56 @@ owns the actual Relay write.
 
 ### Account workspace binding
 
-The account workspace is available to administrators at `/admin/relay-accounts`
-and to authenticated representatives under `/relay-accounts`. Its API reads
-`GET /admin/relay-accounts/accounts` or
-`GET /user/relay-accounts/workspace/accounts`, then uses the corresponding
-`POST .../accounts/:account_id/binding/preview` and
-`POST .../accounts/:account_id/binding/confirm` routes. The result is keyed by
-Relay Account ID and includes the account's display name, optional display
-email, native platform, type, status, current Group bindings, and the Groups
-the actor may manage. Account rows are never converted into
-`member_assignments` or local users.
+Administrators use /admin/relay-accounts and representatives use
+/relay-accounts. The workspace searches Relay Account IDs, names, platform,
+type, and status. The administrator view also supports display email and
+unbound Accounts. The representative view reads only Accounts already attached
+to a directly represented same-platform Group and projects only in-scope Group
+relationships. Both views derive selectable Groups from enabled Sub2API
+Providers and uniquely mapped active Targets. Account rows remain independent
+of local users, member search, and member_assignments.
 
-The server builds the manageable Group set from enabled `sub2api` providers and
-active Mapping Target IDs. Administrator scope includes all active Mapping
-Targets on the selected provider. Representative scope includes only Groups in
-the actor's current direct representative grants, with one active Mapping claim
-per Group. Both preview and confirm read the current provider Group collection,
-account relationship snapshot, provider configuration version, Mapping rows,
-and actor scope. Confirm requires the preview fingerprint and revision to match
-the fresh pre-write read. A selected Group must be in that fresh manageable set
-and have the same native platform as the Account.
+Preview is read-only. A changed selection clears the preview. Confirmation
+requires current session validity and role, active Mapping ownership and
+revisions, Provider/authority identity, and the reviewed Account relationship
+facts. AE rechecks its authority in the local admission transaction and claims
+the affected Mapping rows before the one Relay dispatch. The transaction
+persists the original operation key, submitting key ID, authority and raw
+request digest. A duplicate confirmation reads the same operation state.
+Reconfirming an unchanged, freshly reviewed selection writes nothing.
 
-The selected set replaces only the actor-manageable bindings. Current bindings
-outside that set remain in the ordered relationship list. The Relay adapter
-uses its reviewed full relationship replacement capability, sending only
-`group_ids` to `PUT /api/v1/admin/accounts/:id`, then reading the Account back
-and comparing every Group ID and priority. Credentials, status, schedulability,
-and all unrelated Group bindings remain untouched. A stale fingerprint, changed
-scope, out-of-scope Group, or account relationship conflict returns HTTP 409
-before the first write. A readback failure returns an unconfirmed result and
-the client must reload before another confirmation. Re-selecting the existing
-bindings is idempotent and performs no write.
+A change requires one pre-existing, authorized, enabled Group binding as its
+anchor. The workspace sends only relationship edits and per-edit expectations to
+the restricted Relay account group batch, with expected pool counts on removals.
+Both administrator and representative confirmation require the same restricted
+capability with same-source reads, atomic relationship and pool checks, local
+subscription protection and durable receipts. Unedited groups retain their
+binding and priority. First attachment to an unbound Account, or to an Account
+with no authorized existing binding, is unavailable. The same holds for an
+unverified relationship snapshot, unavailable capability, or removal of an
+Account's final binding. Configuring the existing general admin credential
+does not enable workspace relationship writes.
 
+The server-only representative writer file supports a separate pool_key and
+explicit pool_submit_enabled for a Provider origin, native platform and exact
+Group set. The Relay pool key requires accounts.group_relationships.write for
+the anchor and edits, and groups.capacity.read for removal targets. The
+existing create_key and its single-group API-key Account creation remain
+independent. The workspace uses the restricted capability endpoint and
+binds every paginated upstream read to the returned Relay authority. Workspace
+search, preview, and responses expose no key or raw credential material.
+
+A pre-write review conflict is HTTP 409. A scope rejection is HTTP 403. A
+proved Relay rejection reports rejected. Transport failure, ordinary 503 or
+invalid receipt yields unknown and retains the operation and affected Mapping
+ownership. The original POST can settle the operation only if the evidence
+matches authority, key ID, operation key, request digest and terminal status.
+Representatives can list their unresolved keys and query persisted operation
+status even after a Group grant changes. Only an authenticated administrator
+with current admin authority may request the exact persisted Relay result via
+the read-only recovery interface. The legacy scoped receipt lacks the original
+key ID and request digest and cannot settle workspace operations. Unknown never
+replays the mutation.
 
 ### Direct creation with a restricted Relay key
 

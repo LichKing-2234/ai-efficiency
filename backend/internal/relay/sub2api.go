@@ -3232,72 +3232,38 @@ func (s *sub2apiRelay) SetAccountGroupRelationship(ctx context.Context, accountI
 		// rejecting an otherwise valid reviewed plan.
 		groupIDs = append([]int64{groupID}, groupIDs...)
 	}
-	desired := make([]AccountGroupRelationship, len(groupIDs))
-	for index, desiredGroupID := range groupIDs {
-		desired[index] = AccountGroupRelationship{GroupID: desiredGroupID, Priority: index + 1}
-	}
-	return s.replaceAccountGroupRelationships(ctx, accountID, current, desired)
-}
-
-func (s *sub2apiRelay) ReplaceAccountGroupRelationships(ctx context.Context, accountID int64, expected, desired []AccountGroupRelationship) error {
-	if accountID <= 0 {
-		return fmt.Errorf("relay: replace account group relationships: account id is required")
-	}
-	current, err := s.getAccountRelationshipSnapshot(ctx, accountID)
-	if err != nil {
-		return fmt.Errorf("relay: replace account group relationships: load reviewed snapshot: %w", err)
-	}
-	if !sameAccountRelationships(current.GroupRelationships, expected) {
-		return fmt.Errorf("%w: account %d no longer matches the reviewed snapshot", ErrAccountRelationshipsChanged, accountID)
-	}
-	return s.replaceAccountGroupRelationships(ctx, accountID, current, desired)
-}
-
-func (s *sub2apiRelay) replaceAccountGroupRelationships(ctx context.Context, accountID int64, current Account, desired []AccountGroupRelationship) error {
-	groupIDs := make([]int64, 0, len(desired))
-	seen := make(map[int64]struct{}, len(desired))
-	for index, relationship := range desired {
-		if relationship.GroupID <= 0 {
-			return fmt.Errorf("relay: replace account group relationships: invalid group at position %d", index)
-		}
-		if _, exists := seen[relationship.GroupID]; exists {
-			return fmt.Errorf("relay: replace account group relationships: duplicate group %d", relationship.GroupID)
-		}
-		seen[relationship.GroupID] = struct{}{}
-		groupIDs = append(groupIDs, relationship.GroupID)
-	}
 	payload, err := json.Marshal(map[string][]int64{"group_ids": groupIDs})
 	if err != nil {
-		return fmt.Errorf("relay: replace account group relationships: marshal: %w", err)
+		return fmt.Errorf("relay: set account group relationship: marshal: %w", err)
 	}
 	resp, err := s.doAdminRequest(ctx, http.MethodPut, fmt.Sprintf("/api/v1/admin/accounts/%d", accountID), bytes.NewReader(payload))
 	if err != nil {
-		return fmt.Errorf("relay: replace account group relationships: %w", err)
+		return fmt.Errorf("relay: set account group relationship: %w", err)
 	}
 	body, readErr := io.ReadAll(resp.Body)
 	resp.Body.Close()
 	if readErr != nil {
-		return fmt.Errorf("relay: replace account group relationships: read response: %w", readErr)
+		return fmt.Errorf("relay: set account group relationship: read response: %w", readErr)
 	}
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("relay: replace account group relationships: unexpected status %d%s", resp.StatusCode, relayErrorMessageSuffixFromData(body))
+		return fmt.Errorf("relay: set account group relationship: unexpected status %d%s", resp.StatusCode, relayErrorMessageSuffixFromData(body))
 	}
 	var envelope envelopeStatus
 	if err := json.Unmarshal(body, &envelope); err != nil {
-		return fmt.Errorf("relay: replace account group relationships: decode response: %w", err)
+		return fmt.Errorf("relay: set account group relationship: decode response: %w", err)
 	}
 	if !envelope.ok() {
-		return fmt.Errorf("relay: replace account group relationships: request failed%s", envelope.messageSuffix())
+		return fmt.Errorf("relay: set account group relationship: request failed%s", envelope.messageSuffix())
 	}
 	verified, err := s.getAccountRelationshipSnapshot(ctx, accountID)
 	if err != nil {
-		return fmt.Errorf("relay: replace account group relationships: verify update: %w", err)
+		return fmt.Errorf("relay: set account group relationship: verify update: %w", err)
 	}
-	verifiedDesired := make([]AccountGroupRelationship, len(groupIDs))
+	desired := make([]AccountGroupRelationship, len(groupIDs))
 	for index, desiredGroupID := range groupIDs {
-		verifiedDesired[index] = AccountGroupRelationship{GroupID: desiredGroupID, Priority: index + 1}
+		desired[index] = AccountGroupRelationship{GroupID: desiredGroupID, Priority: index + 1}
 	}
-	if !sameAccountRelationships(verified.GroupRelationships, verifiedDesired) {
+	if !sameAccountRelationships(verified.GroupRelationships, desired) {
 		return fmt.Errorf("%w: account %d update verification failed", ErrAccountRelationshipsChanged, accountID)
 	}
 	return nil
@@ -3328,6 +3294,19 @@ func (s *sub2apiRelay) getAccountRelationshipSnapshot(ctx context.Context, accou
 func safeAccountFromSub2API(item sub2apiAccountSummary) Account {
 	account := item.safeAccount(item.Credentials.PlanType)
 	account.DisplayEmail = strings.TrimSpace(item.Credentials.Email)
+	account.RelationshipPrioritiesKnown = len(item.GroupIDs) == 0 || len(item.GroupIDs) == len(item.AccountGroups)
+	seen := make(map[int64]bool, len(item.AccountGroups))
+	for _, binding := range item.AccountGroups {
+		if binding.GroupID <= 0 || seen[binding.GroupID] {
+			account.RelationshipPrioritiesKnown = false
+		}
+		seen[binding.GroupID] = true
+	}
+	for _, id := range item.GroupIDs {
+		if !seen[id] {
+			account.RelationshipPrioritiesKnown = false
+		}
+	}
 	return account
 }
 
@@ -4153,6 +4132,20 @@ func (s *sub2apiRelay) doAdminRequestWithOperationKey(ctx context.Context, metho
 	}
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
+	}
+	if authority, _ := ctx.Value(accountPoolAuthorityContextKey{}).(string); authority != "" {
+		req.Header.Set(accountPoolAuthorityHeader, authority)
+		client := *s.client
+		client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+		resp, err := client.Do(req)
+		if err != nil {
+			return nil, err
+		}
+		if resp.StatusCode != http.StatusOK || resp.Header.Get(accountPoolAuthorityHeader) != authority {
+			resp.Body.Close()
+			return nil, ErrAccountPoolAuthority
+		}
+		return resp, nil
 	}
 	return s.client.Do(req)
 }
