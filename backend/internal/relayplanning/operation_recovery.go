@@ -854,6 +854,9 @@ func (s *Service) promoteRecoveryTarget(ctx context.Context, operation *ent.Rela
 	if err := finishRecoveryWithClient(dbCtx, tx.Client(), operation.ID, attemptID, relationshipoperation.LifecycleApplied, RecoveryResume, resultFact, now); err != nil {
 		return rollback(err)
 	}
+	if err := preserveLegacyMemberSettlements(dbCtx, tx.Client(), operation, plan.MappingID, steps, state); err != nil {
+		return rollback(err)
+	}
 	var result *Mapping
 	if plan.DepartmentChange != nil {
 		primary, errLoad := tx.RelayGroupMapping.Get(dbCtx, plan.MappingID)

@@ -36,6 +36,7 @@ func resolveRuntimeRelayConfig(ctx context.Context, static config.RelayConfig, l
 	}
 
 	resolved := *primary
+	resolved.RepresentativeFirstJoinEnabled = static.RepresentativeFirstJoinEnabled
 	if strings.TrimSpace(resolved.Provider) == "" {
 		resolved.Provider = strings.TrimSpace(static.Provider)
 	}

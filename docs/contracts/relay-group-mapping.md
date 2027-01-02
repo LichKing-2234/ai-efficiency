@@ -1284,6 +1284,74 @@ until administrator recovery. That recovery checks the original Provider
 configuration, the reviewed group and both names. It leaves every account,
 assignment, subscription and API Key in place.
 
+When `relay.representative_first_join_enabled` is on, the group plan accepts
+an exact AE employee email or local user ID in
+`/user/relay-accounts/groups/:group_id/plan/first-join/preview`. The
+representative may confirm an eligible employee in the directly represented
+target. A positive saved member assignment in any AE mapping counts, across
+providers, platforms and departments. A pending member operation also blocks
+admission, including a failed historical member effect recorded only on a
+Mapping. An applied Resume with released ownership and verified evidence for
+the same historical operation and member intent supersedes its failed marker
+for eligibility. It preserves the original evidence. Lookup gives one
+unavailable response for missing, already assigned,
+pending or ambiguously linked identities. Representative and administrator
+planning admissions acquire transaction locks on affected AE users in ID order.
+The retry actions and source provenance of a settled step are excluded from
+ordinary Replan preview and execution. The historical record remains readable.
+A completed first join with a current assignment blocks ordinary additions
+even if the administrator chose a Relay source group. Reviewed moves from
+an AE Mapping and explicit additional joins remain available once pending work
+settles. The administrator must refresh a review if the source or target
+Mapping version, provider configuration or member identity changed before
+durable admission.
+
+The first-join confirmation supports reuse of a unique active subscription
+matching the verified Relay user and target group. It checks its identity and
+effective term again before persisting the AE assignment and explicit zero
+source. Admission and save lock the relevant users and the published Directory
+facts before rechecking authority. An earlier committed grant change is
+visible to the recheck. Concurrent Directory publication can defer a join.
+The action performs no Relay writes. A missing, inactive or incompletely
+read subscription cannot be confirmed through this route. The missing case
+requires a Relay create-only operation with durable lookup by the original
+operation key before the representative flow can issue the existing 365-day term.
+
+The operation receipt only returns the initiating actor's result for the
+original actor, provider, group and operation key while the actor still has
+direct access to the group. AE reads that grant and the operation in one
+read-only snapshot. A later settlement cannot be returned with authorization
+observed before its revocation. For an eligible preview, the server issues a
+single operation key and authenticates it with the reviewed facts, the local
+employee identity and the scope. An authenticated preview may be confirmed
+only in that scope. All write-capable instances use the same AE encryption key
+to authenticate these previews. A repeated confirmation
+with the same reviewed fingerprint can finish a pending operation by reading
+Relay again and saving the original local intent. A changed grant, target or
+definitively different subscription rejects that intent. First joins have no
+generic Resume or Restore direction. An administrator can use
+`POST /admin/relay-planning/operations/:operation_id/first-join/cancel` to
+reject an abandoned reuse-only operation and release its ownership without
+writing to Relay. The UI displays completed only after the verified
+relationship and saved roster have a committed receipt. A missing receipt
+allows explicit reconciliation using the original reviewed intent and key.
+For a previously authenticated preview, if confirmation is refused before admission,
+AE locks and checks the current group authorization and reads the exact original
+intent's receipt. AE returns `not_admitted` only after a terminal refusal owns
+the same unique operation key as an admission would. This receipt has no
+Mapping ownership or Relay effect. If another confirmation owns the key, AE
+uses that confirmation's exact receipt when available. The interface releases
+the form on a confirmed refusal and retains the key when the outcome is unknown.
+
+The switch defaults off. Before enabling it, the operator must confirm that
+all instances capable of member writes implement the shared admission guard,
+and that all requests accepted by older versions have drained. For rollback,
+disable the switch first, drain confirmations and reconcile or cancel pending
+reuse operations. Keep the guard on every instance that can write member
+assignments while completed first joins remain in use. A rollback to a writer
+without the guard requires disabling that writer's affected operations or
+backporting the guard first.
+
 The page also saves account pool drafts for administrator review. The current
 Relay account-binding interface updates the account's full group ordering,
 so this page does not confirm pool drafts directly. Department changes,

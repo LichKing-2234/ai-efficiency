@@ -17,6 +17,7 @@ import (
 )
 
 func registerRepresentativeAccountRoutes(routes *gin.RouterGroup, service *relayplanning.Service, logger *zap.Logger) {
+	registerRepresentativeFirstJoinRoutes(routes, service)
 	routes.GET("/options", func(c *gin.Context) {
 		actor := auth.GetUserContext(c)
 		if actor == nil {

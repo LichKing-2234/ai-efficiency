@@ -132,6 +132,7 @@ type RelayConfig struct {
 	Model                            string `mapstructure:"model"`
 	DefaultGroupID                   string `mapstructure:"default_group_id"`
 	RepresentativeAccountWritersFile string `mapstructure:"representative_account_writers_file"`
+	RepresentativeFirstJoinEnabled   bool   `mapstructure:"representative_first_join_enabled"`
 	// OwnerAccountMutationsEnabled gates owner-initiated upstream writes
 	// (reset-credit and invitation). It is off unless an operator opts in.
 	OwnerAccountMutationsEnabled bool `mapstructure:"owner_account_mutations_enabled"`
@@ -246,6 +247,7 @@ func Load(path string) (*Config, error) {
 	v.SetDefault("relay.model", "claude-sonnet-4-20250514")
 	v.SetDefault("relay.default_group_id", "")
 	v.SetDefault("relay.owner_account_mutations_enabled", false)
+	v.SetDefault("relay.representative_first_join_enabled", false)
 	v.SetDefault("relay.representative_account_writers_file", "")
 	v.SetDefault("autowonder.enabled", false)
 	v.SetDefault("autowonder.integration_id", "")
@@ -340,6 +342,7 @@ func Load(path string) (*Config, error) {
 		"relay.model",
 		"relay.default_group_id",
 		"relay.owner_account_mutations_enabled",
+		"relay.representative_first_join_enabled",
 		"relay.representative_account_writers_file",
 		"directory.auto_disable.enabled",
 		"relay.owner_account_impersonation_enabled",

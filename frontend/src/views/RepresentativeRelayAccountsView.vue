@@ -2,6 +2,7 @@
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import AppLayout from '@/components/AppLayout.vue'
+import RepresentativeFirstJoin from '@/components/relay/RepresentativeFirstJoin.vue'
 import { usePageOwner } from '@/composables/usePageSession'
 import {
   createRepresentativeRelayAccount,
@@ -125,6 +126,7 @@ const groups = ref<RepresentativeRelayGroup[]>([])
 const groupKey = ref('')
 const pool = ref<RepresentativeRelayPool | null>(null)
 const plannedMembers = ref<RepresentativeRelayPlan['planned_members']>([])
+const firstJoinAvailable = ref(false)
 const renameAvailable = ref(false)
 const renameOpen = ref(false)
 const renameBusy = ref(false)
@@ -172,6 +174,7 @@ async function loadPool() {
   ++detailRequest
   pool.value = null
   plannedMembers.value = []
+  firstJoinAvailable.value = false
   renameAvailable.value = false
   selected.value = []
   error.value = ''
@@ -187,6 +190,7 @@ async function loadPool() {
     if (!ownsRequest(captured)) return
     pool.value = next
     plannedMembers.value = plan?.planned_members ?? []
+    firstJoinAvailable.value = plan?.first_join_available === true
     renameAvailable.value = plan?.rename_available ?? false
     selected.value = next?.accounts.filter((account) => account.desired).map((account) => account.id) ?? []
   } catch {
@@ -399,6 +403,7 @@ onUnmounted(() => {
               {{ member.username }} <span class="text-slate-500">#{{ member.user_id }}</span>
             </li>
           </ul>
+          <RepresentativeFirstJoin v-if="group && firstJoinAvailable" :key="groupKey" :group="group" @completed="loadPool" />
         </section>
         <el-input v-model="search" :aria-label="copy.search" :placeholder="copy.search" clearable class="max-w-sm" />
         <el-checkbox-group v-model="selected" :disabled="saving || !pool.editable">

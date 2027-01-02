@@ -14,6 +14,7 @@ import (
 	"github.com/ai-efficiency/backend/ent/relationshipoperationattempt"
 	"github.com/ai-efficiency/backend/ent/relationshipoperationmapping"
 	"github.com/ai-efficiency/backend/ent/relationshipoperationstep"
+	"github.com/ai-efficiency/backend/ent/user"
 	"github.com/ai-efficiency/backend/internal/relay"
 )
 
@@ -80,6 +81,10 @@ func (s *Service) beginInitialDurableExecution(ctx context.Context, plan *Plan, 
 	if err != nil {
 		return rollback(fmt.Errorf("persist empty Replan baseline: %w", err))
 	}
+	row, err = tx.RelayGroupMapping.Get(ctx, row.ID)
+	if err != nil {
+		return rollback(fmt.Errorf("read persisted initial Mapping baseline: %w", err))
+	}
 	mapping := mappingFromEnt(row)
 	plan.MappingID = mapping.ID
 	execution, err := persistDurableExecution(ctx, tx.Client(), []Mapping{mapping}, plan, req, buildDurableStepPlans(plan))
@@ -115,16 +120,16 @@ func (s *Service) beginReplanDurableExecution(ctx context.Context, mapping Mappi
 	if err != nil {
 		return nil, fmt.Errorf("begin relationship operation transaction: %w", err)
 	}
-	if err := checkDepartmentChange(ctx, tx.Client(), plan, 0); err != nil {
-		_ = tx.Rollback()
-		return nil, err
-	}
 	mappings := make([]Mapping, 0, len(ids))
 	for _, id := range ids {
 		row, loadErr := tx.RelayGroupMapping.Get(ctx, id)
 		if loadErr != nil {
 			_ = tx.Rollback()
 			return nil, fmt.Errorf("load affected Mapping %d: %w", id, loadErr)
+		}
+		if id == mapping.ID && (row.BaselineRevision != mapping.BaselineRevision || !row.UpdatedAt.Equal(mapping.UpdatedAt)) {
+			_ = tx.Rollback()
+			return nil, staleLocalAdmission(plan, "mapping changed during review")
 		}
 		mappings = append(mappings, mappingFromEnt(row))
 	}
@@ -153,6 +158,12 @@ func (s *Service) activeOperationForKey(ctx context.Context, operationKey string
 }
 
 func persistDurableExecution(ctx context.Context, client *ent.Client, mappings []Mapping, plan *Plan, req ExecuteRequest, steps []durableStepPlan) (*durableExecution, error) {
+	if err := guardMemberAssignmentAdmission(ctx, client, plan, req, steps); err != nil {
+		return nil, err
+	}
+	if err := checkReviewedPlanningAdmission(ctx, client, mappings, plan, req); err != nil {
+		return nil, err
+	}
 	actorID := req.InitiatedByUserID
 	if actorID <= 0 {
 		actorID = 1
@@ -166,6 +177,9 @@ func persistDurableExecution(ctx context.Context, client *ent.Client, mappings [
 			directions = []string{"resume"}
 			break
 		}
+	}
+	if plan.RepresentativeFirstJoin != nil {
+		directions = []string{}
 	}
 	operation, err := client.RelationshipOperation.Create().
 		SetOperationKey(req.OperationKey).
@@ -257,6 +271,90 @@ func persistDurableExecution(ctx context.Context, client *ent.Client, mappings [
 		return nil, fmt.Errorf("persist Relationship Operation attempt: %w", err)
 	}
 	return &durableExecution{operationID: operation.ID, attemptID: attempt.ID, keySteps: keySteps}, nil
+}
+
+func reviewedLocalIdentity(row *ent.User) string {
+	if row == nil {
+		return ""
+	}
+	return jsonFingerprint(struct {
+		Username, Email  string
+		RelayID          *int
+		Disabled, Absent bool
+	}{row.Username, row.Email, row.RelayUserID, row.RelayDisabledAt != nil, row.DirectoryAbsentSince != nil})
+}
+
+func staleLocalAdmission(plan *Plan, difference string) error {
+	return &StalePlanError{ExpectedFingerprint: plan.RelationshipFingerprint, Differences: []string{difference}}
+}
+
+func checkCurrentPlanningAdmin(ctx context.Context, client *ent.Client, req ExecuteRequest) error {
+	if !req.RequireCurrentAdmin {
+		return nil
+	}
+	if err := client.LockRelayMembers(ctx, req.InitiatedByUserID); err != nil {
+		return err
+	}
+	actor, err := client.User.Get(ctx, req.InitiatedByUserID)
+	if ent.IsNotFound(err) || err == nil && actor.Role != user.RoleAdmin {
+		return ErrRepresentativeAccountScope
+	}
+	return err
+}
+
+func checkReviewedPlanningAdmission(ctx context.Context, client *ent.Client, mappings []Mapping, plan *Plan, req ExecuteRequest) error {
+	if err := checkCurrentPlanningAdmin(ctx, client, req); err != nil {
+		return err
+	}
+	if plan.reviewedProviderVersion > 0 {
+		if err := client.LockRelayProviderVersion(ctx, plan.ProviderID); err != nil {
+			return err
+		}
+		provider, err := client.RelayProvider.Get(ctx, plan.ProviderID)
+		if ent.IsNotFound(err) || err == nil && provider.ConfigurationVersion != plan.reviewedProviderVersion {
+			return staleLocalAdmission(plan, "provider configuration changed during review")
+		}
+		if err != nil {
+			return err
+		}
+	}
+	ids := make([]int, 0, len(mappings))
+	for _, mapping := range mappings {
+		ids = append(ids, mapping.ID)
+	}
+	if len(ids) > 0 {
+		if err := client.LockRelayMappings(ctx, ids...); err != nil {
+			return err
+		}
+	}
+	for _, mapping := range mappings {
+		row, err := client.RelayGroupMapping.Get(ctx, mapping.ID)
+		if ent.IsNotFound(err) || err == nil && (row.BaselineRevision != mapping.BaselineRevision || !row.UpdatedAt.Equal(mapping.UpdatedAt)) {
+			return staleLocalAdmission(plan, "mapping changed before operation admission")
+		}
+		if err != nil {
+			return err
+		}
+		for _, reviewed := range plan.relationshipSnapshot.Mappings {
+			if reviewed.ID == mapping.ID && reviewed.Revision != 0 &&
+				(reviewed.Revision != row.BaselineRevision || !reviewed.UpdatedAt.Equal(row.UpdatedAt)) {
+				return staleLocalAdmission(plan, "reviewed source or target mapping changed")
+			}
+		}
+	}
+	for _, reviewed := range plan.relationshipSnapshot.Users {
+		if reviewed.LocalUserID <= 0 || reviewed.LocalIdentity == "" {
+			continue
+		}
+		row, err := client.User.Get(ctx, reviewed.LocalUserID)
+		if ent.IsNotFound(err) || err == nil && reviewedLocalIdentity(row) != reviewed.LocalIdentity {
+			return staleLocalAdmission(plan, "reviewed member identity changed")
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return checkDepartmentChange(ctx, client, plan, 0)
 }
 
 func buildDurableStepPlans(plan *Plan) []durableStepPlan {

@@ -1,4 +1,5 @@
 import { flushPromises, mount } from '@vue/test-utils'
+import { createPinia } from 'pinia'
 import { beforeEach, expect, it, vi } from 'vitest'
 import {
   confirmRepresentativeRelayRename,
@@ -9,6 +10,7 @@ import {
   listRepresentativeRelayGroups,
   previewRepresentativeRelayRename,
 } from '@/api/representativeRelayAccounts'
+import { confirmFirstJoin, firstJoinReceipt, previewFirstJoin } from '@/api/representativeFirstJoin'
 import { clearBrowserSession, replaceBrowserSession } from '@/auth/browserSession'
 import RepresentativeRelayAccountsView from '@/views/RepresentativeRelayAccountsView.vue'
 
@@ -24,6 +26,12 @@ vi.mock('@/api/representativeRelayAccounts', () => ({
   saveRepresentativeRelayDraft: vi.fn(),
 }))
 
+vi.mock('@/api/representativeFirstJoin', () => ({
+  confirmFirstJoin: vi.fn(),
+  firstJoinReceipt: vi.fn(),
+  previewFirstJoin: vi.fn(),
+}))
+
 const group = {
   provider_id: 2, provider_name: 'Example Relay', group_id: '7', platform: 'openai', department_name: 'Group Alpha',
 }
@@ -34,6 +42,7 @@ const pool = {
 const mountView = (planning = false) => mount(RepresentativeRelayAccountsView, {
   props: { planning },
   global: {
+    plugins: [createPinia()],
     stubs: {
       AppLayout: { template: '<main><slot /></main>' },
       ElSelect: true,
@@ -76,7 +85,7 @@ it('reviews a rename before confirming it for the selected group', async () => {
 it('reloads the selected group when switching from its accounts page to its planning page', async () => {
   vi.mocked(getRepresentativeRelayPool).mockResolvedValue(pool)
   vi.mocked(getRepresentativeRelayPlan).mockResolvedValue({
-    ...pool, planned_members: [{ user_id: 12, username: 'fixture-planned-member' }], rename_available: true,
+    ...pool, planned_members: [{ user_id: 12, username: 'fixture-planned-member' }], rename_available: true, first_join_available: true,
   })
   const view = mountView()
   try {
@@ -87,10 +96,12 @@ it('reloads the selected group when switching from its accounts page to its plan
     expect(getRepresentativeRelayPlan).toHaveBeenCalledExactlyOnceWith(group)
     expect(view.text()).toContain('fixture-planned-member')
     expect(view.text()).toContain('Rename this group')
+    expect(view.find('input[placeholder="Exact AE email or local user ID"]').exists()).toBe(true)
     await view.setProps({ planning: false })
     await flushPromises()
     expect(getRepresentativeRelayPool).toHaveBeenCalledTimes(2)
     expect(view.text()).not.toContain('fixture-planned-member')
+    expect(view.find('input[placeholder="Exact AE email or local user ID"]').exists()).toBe(false)
   } finally {
     view.unmount()
   }
@@ -111,6 +122,54 @@ it('keeps the pending group options when changing pages before selection', async
     expect(view.text()).toContain('Rename this group')
   } finally {
     view.unmount()
+  }
+})
+
+it('continues the same first-join intent after a lost request and missing receipt', async () => {
+  vi.mocked(getRepresentativeRelayPlan).mockResolvedValue({
+    ...pool, planned_members: [], rename_available: true, first_join_available: true,
+  })
+  vi.mocked(previewFirstJoin).mockResolvedValue({
+    user_id: 12, username: 'fixture-member', group_name: group.department_name, subscription: 'reuse', fingerprint: 'reviewed-member',
+    operation_key: 'b3c7ce19-0a0d-415a-b3aa-34535407e395',
+  })
+  vi.mocked(confirmFirstJoin).mockRejectedValueOnce(new Error('connection lost'))
+  vi.mocked(firstJoinReceipt).mockRejectedValueOnce({ isAxiosError: true, response: { status: 404 } })
+  const view = mountView(true)
+  const button = (text: string) => view.findAll('button').find((element) => element.text() === text)
+  try {
+    await flushPromises()
+    await view.get('input[placeholder="Exact AE email or local user ID"]').setValue('12')
+    await view.get('form').trigger('submit')
+    await flushPromises()
+    await button('Join this group only')!.trigger('click')
+    await flushPromises()
+    const original = vi.mocked(confirmFirstJoin).mock.calls[0]![1]
+    expect(button('Verify subscription and save')).toBeUndefined()
+    expect(view.text()).not.toContain('Joined this group')
+    await button('Check original operation')!.trigger('click')
+    await flushPromises()
+    expect(firstJoinReceipt).toHaveBeenCalledExactlyOnceWith(group, original.operation_key)
+    expect(view.text()).toContain('No admission found yet')
+    vi.mocked(confirmFirstJoin).mockRejectedValueOnce({ isAxiosError: true, response: { status: 409 } })
+    await button('Verify subscription and save')!.trigger('click')
+    await flushPromises()
+    expect(confirmFirstJoin).toHaveBeenLastCalledWith(group, original)
+    expect(view.text()).toContain('Outcome pending')
+    expect((view.get('input[placeholder="Exact AE email or local user ID"]').element as HTMLInputElement).disabled).toBe(true)
+    vi.mocked(firstJoinReceipt).mockRejectedValueOnce({ isAxiosError: true, response: { status: 404 } })
+    await button('Check original operation')!.trigger('click')
+    await flushPromises()
+    vi.mocked(confirmFirstJoin).mockResolvedValueOnce({ operation_key: original.operation_key, status: 'not_admitted' })
+    await button('Verify subscription and save')!.trigger('click')
+    await flushPromises()
+    expect(confirmFirstJoin).toHaveBeenLastCalledWith(group, original)
+    expect(view.text()).toContain('The original request was not admitted')
+    expect((view.get('input[placeholder="Exact AE email or local user ID"]').element as HTMLInputElement).disabled).toBe(false)
+    expect(view.text()).not.toContain('Joined this group')
+  } finally {
+    view.unmount()
+    sessionStorage.removeItem('ae-first-join::2:7')
   }
 })
 
