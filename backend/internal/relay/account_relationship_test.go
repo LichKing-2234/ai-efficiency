@@ -30,7 +30,7 @@ func TestListAccountsForPlatformReadsEveryPageAndReturnsSafeRelationships(t *tes
 				"items": []any{map[string]any{
 					"id": 11, "name": "Account Alpha", "platform": "openai", "type": "oauth",
 					"status": "active", "schedulable": true,
-					"credentials": map[string]any{"access_token": "must-not-escape"},
+					"credentials": map[string]any{"email": "account-alpha@example.com", "access_token": "must-not-escape"},
 					"extra":       map[string]any{"private": "must-not-escape"},
 					"account_groups": []any{
 						map[string]any{"account_id": 11, "group_id": 101, "priority": 2},
@@ -59,8 +59,8 @@ func TestListAccountsForPlatformReadsEveryPageAndReturnsSafeRelationships(t *tes
 		t.Fatalf("ListAccountsForPlatform() error = %v", err)
 	}
 	want := []relay.Account{
-		{ID: 11, Name: "Account Alpha", Platform: "openai", Type: "oauth", Status: "active", Schedulable: true, GroupRelationships: []relay.AccountGroupRelationship{{GroupID: 101, Priority: 2}, {GroupID: 202, Priority: 1}}},
-		{ID: 12, Name: "Account Beta", Platform: "openai", Type: "apikey", Status: "error", GroupRelationships: []relay.AccountGroupRelationship{{GroupID: 101, Priority: 3}}},
+		{ID: 11, Name: "Account Alpha", DisplayEmail: "account-alpha@example.com", RelationshipPrioritiesKnown: true, Platform: "openai", Type: "oauth", Status: "active", Schedulable: true, GroupRelationships: []relay.AccountGroupRelationship{{GroupID: 101, Priority: 2}, {GroupID: 202, Priority: 1}}},
+		{ID: 12, Name: "Account Beta", RelationshipPrioritiesKnown: true, Platform: "openai", Type: "apikey", Status: "error", GroupRelationships: []relay.AccountGroupRelationship{{GroupID: 101, Priority: 3}}},
 	}
 	if diff := cmp.Diff(want, got); diff != "" {
 		t.Fatalf("accounts mismatch (-want +got):\n%s", diff)

@@ -2728,6 +2728,7 @@ type sub2apiAccountSummary struct {
 	// rest of the blob is credential material.
 	Credentials struct {
 		PlanType string `json:"plan_type"`
+		Email    string `json:"email"`
 	} `json:"credentials"`
 }
 
@@ -3291,7 +3292,22 @@ func (s *sub2apiRelay) getAccountRelationshipSnapshot(ctx context.Context, accou
 }
 
 func safeAccountFromSub2API(item sub2apiAccountSummary) Account {
-	return item.safeAccount(item.Credentials.PlanType)
+	account := item.safeAccount(item.Credentials.PlanType)
+	account.DisplayEmail = strings.TrimSpace(item.Credentials.Email)
+	account.RelationshipPrioritiesKnown = len(item.GroupIDs) == 0 || len(item.GroupIDs) == len(item.AccountGroups)
+	seen := make(map[int64]bool, len(item.AccountGroups))
+	for _, binding := range item.AccountGroups {
+		if binding.GroupID <= 0 || seen[binding.GroupID] {
+			account.RelationshipPrioritiesKnown = false
+		}
+		seen[binding.GroupID] = true
+	}
+	for _, id := range item.GroupIDs {
+		if !seen[id] {
+			account.RelationshipPrioritiesKnown = false
+		}
+	}
+	return account
 }
 
 func (item sub2apiAccountMetadata) safeAccount(planType string) Account {
@@ -4116,6 +4132,20 @@ func (s *sub2apiRelay) doAdminRequestWithOperationKey(ctx context.Context, metho
 	}
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
+	}
+	if authority, _ := ctx.Value(accountPoolAuthorityContextKey{}).(string); authority != "" {
+		req.Header.Set(accountPoolAuthorityHeader, authority)
+		client := *s.client
+		client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+		resp, err := client.Do(req)
+		if err != nil {
+			return nil, err
+		}
+		if resp.StatusCode != http.StatusOK || resp.Header.Get(accountPoolAuthorityHeader) != authority {
+			resp.Body.Close()
+			return nil, ErrAccountPoolAuthority
+		}
+		return resp, nil
 	}
 	return s.client.Do(req)
 }

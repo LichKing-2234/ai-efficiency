@@ -120,6 +120,7 @@ async function mountView() {
       stubs: {
         teleport: true,
         AppLayout: { template: '<div><slot /></div>' },
+        RelayAccountWorkspace: true,
         ElFormItem: { props: ['label'], template: '<label>{{ label }}<slot /></label>' },
         ElSelect: {
           props: ['modelValue'],

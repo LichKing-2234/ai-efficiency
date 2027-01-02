@@ -167,6 +167,9 @@ func persistDurableExecution(ctx context.Context, client *ent.Client, mappings [
 			break
 		}
 	}
+	if plan.AccountWorkspace != nil {
+		directions = []string{}
+	}
 	operation, err := client.RelationshipOperation.Create().
 		SetOperationKey(req.OperationKey).
 		SetProviderID(plan.ProviderID).
@@ -458,6 +461,13 @@ func validateVerifiedOperationSteps(ctx context.Context, client *ent.Client, ope
 		groupID := int64PointerValue(step.TargetGroupID)
 		valid := false
 		switch step.RelationshipType {
+		case "account_pool_batch":
+			valid = side == "target" &&
+				stringValue(step.ExpectedResult["operation_key"]) != "" &&
+				stringValue(step.ExpectedResult["authority_id"]) != "" &&
+				stringValue(effect["operation_key"]) == stringValue(step.ExpectedResult["operation_key"]) &&
+				stringValue(effect["authority_id"]) == stringValue(step.ExpectedResult["authority_id"]) &&
+				stringValue(effect["status"]) == "committed"
 		case "group":
 			wantName := stringValue(step.ExpectedResult[side+"_name"])
 			if step.Action == "create" {

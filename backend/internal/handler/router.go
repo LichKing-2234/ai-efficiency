@@ -527,6 +527,7 @@ func setupRouter(
 	userGroup := protected.Group("/user")
 	{
 		if relayPlanningHandler != nil {
+			registerAccountWorkspaceRoutes(userGroup.Group("/relay-accounts/workspace"), relayPlanningHandler.service, false)
 			registerRepresentativeAccountRoutes(userGroup.Group("/relay-accounts"), relayPlanningHandler.service, providerHandler.logger)
 		}
 		if options.TeamAccounts != nil {
@@ -667,6 +668,10 @@ func setupRouter(
 	}
 
 	if relayPlanningHandler != nil {
+		accountWorkspaceGroup := protected.Group("/admin/relay-accounts")
+		accountWorkspaceGroup.Use(auth.RequireAdmin())
+		registerAccountWorkspaceRoutes(accountWorkspaceGroup, relayPlanningHandler.service, true)
+
 		relayPlanningGroup := protected.Group("/admin/relay-planning")
 		relayPlanningGroup.Use(auth.RequireAdmin())
 		{

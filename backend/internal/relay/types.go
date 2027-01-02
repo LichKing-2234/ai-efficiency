@@ -97,17 +97,24 @@ type Group struct {
 
 // Account is the privacy-safe account relationship projection used by Relay
 // planning. Provider credentials and private configuration are intentionally
-// not represented; PlanType is whitelisted from the credential blob on its own
-// so the projection never carries the blob itself.
+// not represented. DisplayEmail is a separate display-only identity used by
+// the account workspace and never participates in local-user or member
+// assignment resolution. PlanType is whitelisted from the credential blob on
+// its own so the projection never carries the blob itself.
 type Account struct {
-	ID                 int64                      `json:"id"`
-	Name               string                     `json:"name"`
-	Platform           string                     `json:"platform"`
-	Type               string                     `json:"type"`
-	Status             string                     `json:"status"`
-	Schedulable        bool                       `json:"schedulable"`
-	PlanType           string                     `json:"plan_type,omitempty"`
-	GroupRelationships []AccountGroupRelationship `json:"group_relationships"`
+	ID   int64  `json:"id"`
+	Name string `json:"name"`
+	// DisplayEmail is an optional upstream display identity used only by the
+	// account-management workbench. It is never used to derive an AE user or a
+	// member_assignment.
+	DisplayEmail                string                     `json:"display_email,omitempty"`
+	Platform                    string                     `json:"platform"`
+	Type                        string                     `json:"type"`
+	Status                      string                     `json:"status"`
+	Schedulable                 bool                       `json:"schedulable"`
+	PlanType                    string                     `json:"plan_type,omitempty"`
+	GroupRelationships          []AccountGroupRelationship `json:"group_relationships"`
+	RelationshipPrioritiesKnown bool                       `json:"-"`
 }
 
 type AccountGroupRelationship struct {
