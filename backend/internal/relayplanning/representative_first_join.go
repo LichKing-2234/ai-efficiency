@@ -47,18 +47,19 @@ type FirstJoinResult struct {
 }
 
 type firstJoinIntent struct {
-	UserID          int
-	RelayUserID     int64
-	ActorID         int
-	ProviderID      int
-	Platform        string
-	ProviderVersion int64
-	MappingID       int
-	MappingRevision int64
-	GroupID         int64
-	GroupName       string
-	SubscriptionID  int64
-	SubscriptionEnd time.Time
+	UserID            int
+	RelayUserID       int64
+	ActorID           int
+	ProviderID        int
+	Platform          string
+	ProviderVersion   int64
+	MappingID         int
+	MappingRevision   int64
+	GroupID           int64
+	GroupName         string
+	SubscriptionID    int64
+	SubscriptionStart time.Time
+	SubscriptionEnd   time.Time
 }
 
 type firstJoinSubscriptionReader interface {
@@ -108,7 +109,9 @@ func guardMemberAssignmentAdmission(ctx context.Context, client *ent.Client, pla
 	for _, step := range steps {
 		if step.RelationshipType == "managed_member" && step.LocalUserID > 0 {
 			ids = append(ids, step.LocalUserID)
-			ordinary[step.LocalUserID] = step.Action == "add" && !boolValue(step.ExpectedResult["additionally"])
+			if step.Action == "add" && !boolValue(step.ExpectedResult["additionally"]) {
+				ordinary[step.LocalUserID] = true
+			}
 		}
 	}
 	slices.Sort(ids)
@@ -191,7 +194,8 @@ func readFirstJoinSubscription(ctx context.Context, provider relay.Provider, mem
 	if err != nil {
 		return nil, "", ErrFirstJoinReadUnknown
 	}
-	if !sameRelayIdentity(member.Username, member.Email, relayID, upstream) {
+	if upstream == nil || upstream.ID != relayID || strings.TrimSpace(upstream.Email) == "" ||
+		!strings.EqualFold(strings.TrimSpace(member.Email), strings.TrimSpace(upstream.Email)) {
 		return nil, "", ErrFirstJoinUnavailable
 	}
 	reader, ok := provider.(firstJoinSubscriptionReader)
@@ -262,7 +266,7 @@ func (s *Service) firstJoinReview(ctx context.Context, req RepresentativeAccount
 		ProviderVersion: facts.mappings.providerVersions[req.ProviderID], MappingID: facts.row.ID, MappingRevision: facts.row.BaselineRevision,
 	}
 	if sub != nil {
-		intent.SubscriptionID, intent.SubscriptionEnd = sub.ID, sub.ExpiresAt
+		intent.SubscriptionID, intent.SubscriptionStart, intent.SubscriptionEnd = sub.ID, sub.StartsAt, sub.ExpiresAt
 	}
 	preview := FirstJoinPreview{UserID: member.ID, Username: member.Username, GroupName: intent.GroupName, Subscription: disposition}
 	if disposition == "reuse" {
@@ -377,18 +381,18 @@ func firstJoinPending(operation *ent.RelationshipOperation) bool {
 
 func (s *Service) completeFirstJoin(ctx context.Context, req RepresentativeAccountPoolRequest, intent *firstJoinIntent, execution *durableExecution, operationKey string) (*FirstJoinResult, error) {
 	if err := s.finishFirstJoin(ctx, req, intent, execution); err != nil {
-		if errors.Is(err, ErrRepresentativeAccountScope) || errors.Is(err, ErrRepresentativeRenameChanged) ||
-			errors.Is(err, ErrFirstJoinUnavailable) || errors.Is(err, ErrFirstJoinChanged) || errors.Is(err, ErrFirstJoinAssigned) {
-			if closeErr := s.rejectFirstJoin(ctx, intent.UserID, execution); closeErr != nil {
-				return nil, closeErr
-			}
+		rejected := errors.Is(err, ErrRepresentativeAccountScope) || errors.Is(err, ErrRepresentativeRenameChanged) ||
+			errors.Is(err, ErrFirstJoinUnavailable) || errors.Is(err, ErrFirstJoinChanged) || errors.Is(err, ErrFirstJoinAssigned)
+		if recordErr := s.recordFirstJoinOutcome(ctx, intent.UserID, execution, rejected); recordErr != nil {
+			return nil, recordErr
 		}
 	}
 	return s.FirstJoinReceipt(context.WithoutCancel(ctx), req, operationKey)
 }
 
-func (s *Service) rejectFirstJoin(ctx context.Context, userID int, execution *durableExecution) error {
-	ctx = context.WithoutCancel(ctx)
+func (s *Service) recordFirstJoinOutcome(ctx context.Context, userID int, execution *durableExecution, rejected bool) error {
+	ctx, cancel := OperationContext(context.WithoutCancel(ctx))
+	defer cancel()
 	tx, err := s.client.Tx(ctx)
 	if err != nil {
 		return err
@@ -403,16 +407,22 @@ func (s *Service) rejectFirstJoin(ctx context.Context, userID int, execution *du
 		return err
 	}
 	now := s.currentTime()
-	result := map[string]any{"status": "rejected"}
-	if _, err := client.RelationshipOperationMapping.Update().Where(relationshipoperationmapping.OperationIDEQ(op.ID)).
-		SetActive(false).SetReleasedAt(now).Save(ctx); err != nil {
+	result := map[string]any{"status": "pending", "reason": "readback_or_local_commit_unverified"}
+	update := client.RelationshipOperation.UpdateOneID(op.ID).SetLifecycle(relationshipoperation.LifecycleInterrupted)
+	attemptStatus := relationshipoperationattempt.StatusInterrupted
+	if rejected {
+		result = map[string]any{"status": "rejected"}
+		if _, err := client.RelationshipOperationMapping.Update().Where(relationshipoperationmapping.OperationIDEQ(op.ID)).
+			SetActive(false).SetReleasedAt(now).Save(ctx); err != nil {
+			return err
+		}
+		update.SetLifecycle(relationshipoperation.LifecycleRestored).SetTerminalResult(result).SetCompletedAt(now)
+		attemptStatus = relationshipoperationattempt.StatusFailed
+	}
+	if _, err := update.Save(ctx); err != nil {
 		return err
 	}
-	if _, err := client.RelationshipOperation.UpdateOneID(op.ID).SetLifecycle(relationshipoperation.LifecycleRestored).
-		SetTerminalResult(result).SetCompletedAt(now).Save(ctx); err != nil {
-		return err
-	}
-	if _, err := client.RelationshipOperationAttempt.UpdateOneID(execution.attemptID).SetStatus(relationshipoperationattempt.StatusFailed).
+	if _, err := client.RelationshipOperationAttempt.UpdateOneID(execution.attemptID).SetStatus(attemptStatus).
 		SetResult(result).SetCompletedAt(now).Save(ctx); err != nil {
 		return err
 	}
@@ -440,7 +450,8 @@ func (s *Service) finishFirstJoin(ctx context.Context, req RepresentativeAccount
 	if err != nil {
 		return err
 	}
-	if disposition != "reuse" || sub.ID != intent.SubscriptionID || !sub.ExpiresAt.Equal(intent.SubscriptionEnd) {
+	if disposition != "reuse" || sub.ID != intent.SubscriptionID || !sub.StartsAt.Equal(intent.SubscriptionStart) ||
+		!sub.ExpiresAt.Equal(intent.SubscriptionEnd) {
 		return ErrFirstJoinChanged
 	}
 
