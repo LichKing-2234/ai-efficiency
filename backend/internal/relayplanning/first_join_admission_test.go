@@ -3,6 +3,7 @@ package relayplanning
 import (
 	"context"
 	"errors"
+	"slices"
 	"strconv"
 	"testing"
 	"time"
@@ -18,7 +19,7 @@ func TestFirstJoinSharesAdmissionWithAdministratorPlanning(t *testing.T) {
 	person := f.carol
 	row := f.client.RelayGroupMapping.Create().SetProviderID(f.mapping.ProviderID + 1).SetPlatform("anthropic").
 		SetDepartmentExternalID("dept-other").SetGroupIds([]int64{20}).SaveX(ctx)
-	representativeMapping := mappingFromEnt(row)
+	representativeMapping := mappingFromEnt(f.client.RelayGroupMapping.GetX(ctx, row.ID))
 	req := f.request(20)
 	adminPlan := f.preview(t, req)
 	adminSteps := buildDurableStepPlans(adminPlan)
@@ -64,7 +65,13 @@ func TestFirstJoinSharesAdmissionWithAdministratorPlanning(t *testing.T) {
 	}
 	f.client.RelationshipOperation.UpdateOneID(admin.operationID).SetLifecycle(relationshipoperation.LifecycleRestored).SaveX(ctx)
 	f.client.RelationshipOperationMapping.Update().Where(relationshipoperationmapping.OperationIDEQ(admin.operationID)).SetActive(false).SaveX(ctx)
-	representative, err := admit("representative-fixture")
+	scope := RepresentativeAccountPoolRequest{ActorID: intent.ActorID, ProviderID: intent.ProviderID, GroupID: intent.GroupID}
+	originalKey := "ff60c37d-45fc-4bf0-acb3-d22586861d10"
+	storedKey, err := firstJoinOperationKey(scope, originalKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	representative, err := admit(storedKey)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -76,6 +83,16 @@ func TestFirstJoinSharesAdmissionWithAdministratorPlanning(t *testing.T) {
 		AddBaselineRevision(1).SaveX(ctx)
 	f.client.RelationshipOperation.UpdateOneID(representative.operationID).SetLifecycle(relationshipoperation.LifecycleApplied).
 		SetCompletedAt(time.Now().UTC()).SaveX(ctx)
+	receipt, err := f.service.firstJoinAdmissionFailure(ctx, scope, originalKey, storedKey, person.ID,
+		representativePlan.RelationshipFingerprint, ErrRepresentativeRenameChanged)
+	if err != nil || receipt == nil || receipt.Status != "completed" {
+		t.Fatalf("a pre-admission rejection must prefer the matching completed receipt: %+v, %v", receipt, err)
+	}
+	receipt, err = f.service.firstJoinAdmissionFailure(ctx, scope, originalKey, storedKey, person.ID,
+		"other-fingerprint", ErrRepresentativeRenameChanged)
+	if receipt != nil || !errors.Is(err, ErrFirstJoinChanged) {
+		t.Fatalf("operation key alone must not establish intent or success: %+v, %v", receipt, err)
+	}
 	req.OperationKey = "admin-after-completion"
 	if _, err := f.service.ExecuteReplan(ctx, f.mapping.ID, req); !errors.Is(err, ErrFirstJoinAssigned) {
 		t.Fatalf("ordinary source move missed completed representative first join: %v", err)
@@ -116,10 +133,51 @@ func TestReviewedReplanCannotAdmitChangedMapping(t *testing.T) {
 	f.client.RelayGroupMapping.UpdateOneID(f.mapping.ID).AddBaselineRevision(1).SaveX(ctx)
 	_, err := f.service.beginReplanDurableExecution(ctx, mappingFromEnt(f.mapping), plan, req)
 	var stale *StalePlanError
-	if !errors.As(err, &stale) {
+	if !errors.As(err, &stale) || !slices.Contains(stale.Differences, "mapping changed during review") {
 		t.Fatalf("changed target must be rejected before durable admission: %v", err)
 	}
 	if got := f.client.RelationshipOperation.Query().CountX(ctx); got != 0 {
 		t.Fatalf("stale review admitted %d Relationship Operations", got)
+	}
+}
+
+func TestReviewedReplanBindsProviderVersionAndLocalIdentity(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func(*memberSourceFixture, context.Context)
+		stale  string
+	}{
+		{"provider version", func(f *memberSourceFixture, ctx context.Context) {
+			f.client.RelayProvider.UpdateOneID(f.mapping.ProviderID).AddConfigurationVersion(1).SaveX(ctx)
+		}, "provider configuration changed during review"},
+		{"local identity", func(f *memberSourceFixture, ctx context.Context) {
+			f.client.User.UpdateOneID(f.carol.ID).SetDirectoryAbsentSince(time.Now()).SaveX(ctx)
+		}, "reviewed member identity changed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			f := newMemberSourceFixture(t)
+			req := f.request(20)
+			reviewed := f.preview(t, req)
+			req.OperationKey, req.ExpectedRelationshipFingerprint = "stale-facts", reviewed.RelationshipFingerprint
+			tc.change(f, ctx)
+			refreshed := f.preview(t, req)
+			if refreshed.RelationshipFingerprint == reviewed.RelationshipFingerprint {
+				t.Fatal("administrator review fingerprint did not bind the changed fact")
+			}
+			_, err := f.service.ExecuteReplan(ctx, f.mapping.ID, req)
+			var stale *StalePlanError
+			if !errors.As(err, &stale) || stale.CurrentFingerprint != refreshed.RelationshipFingerprint {
+				t.Fatalf("request reviewed before drift must fail during Confirm: %v", err)
+			}
+			_, err = f.service.beginReplanDurableExecution(ctx, mappingFromEnt(f.mapping), reviewed, req)
+			if !errors.As(err, &stale) || !slices.Contains(stale.Differences, tc.stale) {
+				t.Fatalf("drift after reviewed facts must fail in admission: %v", err)
+			}
+			if got := f.client.RelationshipOperation.Query().CountX(ctx); got != 0 || f.carolSubscriptions() != "102,20" ||
+				f.provider.assignmentCalls != 0 || len(f.provider.bound) != 0 {
+				t.Fatalf("a stale review produced durable or Relay effects: %d", got)
+			}
+		})
 	}
 }

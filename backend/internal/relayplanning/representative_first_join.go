@@ -30,6 +30,7 @@ var (
 	ErrFirstJoinAssigned    = errors.New("employee is already assigned or has a pending assignment")
 	ErrFirstJoinChanged     = errors.New("the reviewed membership changed; review again")
 	ErrFirstJoinReadUnknown = errors.New("the target subscription could not be verified")
+	ErrFirstJoinNotAdmitted = errors.New("the reviewed first join was not admitted")
 	ErrFirstJoinDisabled    = errors.New("representative first assignment is not enabled")
 )
 
@@ -93,16 +94,74 @@ func checkFirstJoinMember(ctx context.Context, client *ent.Client, userID int) e
 			b.WriteString("(jsonb_exists(").Ident(s.C(relaygroupmapping.FieldMemberAssignments)).WriteString("::jsonb, ").Arg(key).
 				WriteString(") OR jsonb_exists(").Ident(s.C(relaygroupmapping.FieldOperationState)).WriteString("::jsonb, ").Arg(stateKey).WriteString("))")
 		}))
-	}).Select(relaygroupmapping.FieldMemberAssignments, relaygroupmapping.FieldOperationState).All(ctx)
+	}).Select(relaygroupmapping.FieldID, relaygroupmapping.FieldMemberAssignments, relaygroupmapping.FieldOperationState).All(ctx)
 	if err != nil {
 		return err
 	}
 	for _, m := range present {
-		if m.MemberAssignments[key] > 0 || operationStateNeedsRetry(m.OperationState, stateKey) {
+		if m.MemberAssignments[key] > 0 {
+			return ErrFirstJoinAssigned
+		}
+		if !operationStateNeedsRetry(m.OperationState, stateKey) {
+			continue
+		}
+		settled, err := legacyMemberRetrySettled(ctx, client, m, userID, stateKey)
+		if err != nil {
+			return err
+		}
+		if !settled {
 			return ErrFirstJoinAssigned
 		}
 	}
 	return nil
+}
+
+// Older exact migrations leave the historical failure JSON in the Mapping.
+// Only the verified terminal receipt for that same legacy member intent can
+// supersede it. The original state remains available to administrators.
+func legacyMemberRetrySettled(ctx context.Context, client *ent.Client, mapping *ent.RelayGroupMapping, userID int, stateKey string) (bool, error) {
+	intentHash := mapping.OperationState["operation"]["intent_hash"]
+	stepIdentity := mapping.OperationState[stateKey]["step_identity"]
+	if intentHash == "" || stepIdentity == "" {
+		return false, nil
+	}
+	steps, err := client.RelationshipOperationStep.Query().Where(
+		relationshipoperationstep.StepKeyEQ(fmt.Sprintf("legacy:member:%d:intent", userID)),
+		relationshipoperationstep.LocalUserIDEQ(userID),
+		relationshipoperationstep.RelationshipTypeEQ("managed_member"),
+		relationshipoperationstep.LifecycleEQ(relationshipoperationstep.LifecycleReadbackVerified),
+		relationshipoperationstep.HasOperationWith(
+			relationshipoperation.OperationKeyHasPrefix(fmt.Sprintf("legacy-migration:%d:", mapping.ID)),
+			relationshipoperation.LifecycleEQ(relationshipoperation.LifecycleApplied),
+			relationshipoperation.HasMappingsWith(relationshipoperationmapping.MappingIDEQ(mapping.ID),
+				relationshipoperationmapping.ActiveEQ(false)),
+		),
+	).WithOperation().All(ctx)
+	if err != nil {
+		return false, err
+	}
+	for _, step := range steps {
+		op := step.Edges.Operation
+		if op == nil || stringValue(op.TerminalResult["direction"]) != string(RecoveryResume) ||
+			stringValue(step.LatestVerifiedEffect["direction"]) != string(RecoveryResume) ||
+			intValue(step.LatestVerifiedEffect["local_user_id"]) != userID ||
+			stringValue(step.LatestVerifiedEffect["action"]) != step.Action {
+			continue
+		}
+		var original struct {
+			Mappings []Mapping `json:"mappings"`
+		}
+		if err := decodeJSONMap(op.BaselineSnapshot, &original); err != nil {
+			return false, fmt.Errorf("read legacy member retry evidence: %w", err)
+		}
+		for _, before := range original.Mappings {
+			if before.ID == mapping.ID && before.OperationState["operation"]["intent_hash"] == intentHash &&
+				before.OperationState[stateKey]["step_identity"] == stepIdentity {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
 }
 
 func guardMemberAssignmentAdmission(ctx context.Context, client *ent.Client, plan *Plan, req ExecuteRequest, steps []durableStepPlan) error {
@@ -394,6 +453,13 @@ func (s *Service) firstJoinAdmissionFailure(ctx context.Context, req Representat
 	} else if !ent.IsNotFound(err) {
 		return nil, err
 	}
+	var busy *ActiveRelationshipOperationError
+	if errors.Is(cause, ErrFirstJoinUnavailable) || errors.Is(cause, ErrFirstJoinAssigned) ||
+		errors.Is(cause, ErrFirstJoinChanged) || errors.Is(cause, ErrFirstJoinDisabled) ||
+		errors.Is(cause, ErrRepresentativeAccountScope) || errors.Is(cause, ErrRepresentativeAccountDraft) ||
+		errors.Is(cause, ErrRepresentativeRenameChanged) || errors.As(cause, &busy) {
+		return nil, errors.Join(ErrFirstJoinNotAdmitted, cause)
+	}
 	return nil, cause
 }
 
@@ -422,15 +488,18 @@ func (s *Service) ConfirmFirstJoin(ctx context.Context, req RepresentativeAccoun
 	if !ent.IsNotFound(err) {
 		return nil, err
 	}
+	admissionFailure := func(cause error) (*FirstJoinResult, error) {
+		return s.firstJoinAdmissionFailure(ctx, req, operationKey, key, userID, fingerprint, cause)
+	}
 	if !s.representativeFirstJoinEnabled {
-		return nil, ErrFirstJoinDisabled
+		return admissionFailure(ErrFirstJoinDisabled)
 	}
 	preview, intent, facts, err := s.firstJoinReview(ctx, req, user.IDEQ(userID))
 	if err != nil {
-		return s.firstJoinAdmissionFailure(ctx, req, operationKey, key, userID, fingerprint, err)
+		return admissionFailure(err)
 	}
 	if preview.Subscription != "reuse" || fingerprint != preview.Fingerprint {
-		return nil, ErrFirstJoinChanged
+		return admissionFailure(ErrFirstJoinChanged)
 	}
 
 	tx, err := s.client.Tx(ctx)
@@ -438,14 +507,20 @@ func (s *Service) ConfirmFirstJoin(ctx context.Context, req RepresentativeAccoun
 		return nil, err
 	}
 	defer tx.Rollback()
+	rollback := func(cause error) (*FirstJoinResult, error) {
+		if err := tx.Rollback(); err != nil {
+			return nil, fmt.Errorf("rollback first join admission: %w", err)
+		}
+		return admissionFailure(cause)
+	}
 	if err := lockFirstJoinFacts(ctx, tx.Client(), req, intent); err != nil {
-		return nil, err
+		return rollback(err)
 	}
 	if _, err := sameRepresentativeGroupPlan(ctx, tx.Client(), req, facts); err != nil {
-		return nil, err
+		return rollback(err)
 	}
 	if err := s.checkFirstJoinLocalBinding(ctx, tx.Client(), intent); err != nil {
-		return nil, err
+		return rollback(err)
 	}
 	plan := &Plan{MappingID: intent.MappingID, ProviderID: req.ProviderID, Platform: facts.row.Platform,
 		RelationshipFingerprint: fingerprint, RepresentativeFirstJoin: intent}
@@ -454,11 +529,10 @@ func (s *Service) ConfirmFirstJoin(ctx context.Context, req RepresentativeAccoun
 	execution, err := persistDurableExecution(ctx, tx.Client(), []Mapping{mappingFromEnt(facts.row)}, plan,
 		ExecuteRequest{OperationKey: key, InitiatedByUserID: req.ActorID}, []durableStepPlan{step})
 	if err != nil {
-		_ = tx.Rollback()
-		return s.firstJoinAdmissionFailure(ctx, req, operationKey, key, userID, fingerprint, err)
+		return rollback(err)
 	}
 	if err := tx.Commit(); err != nil {
-		return s.firstJoinAdmissionFailure(ctx, req, operationKey, key, userID, fingerprint, err)
+		return admissionFailure(err)
 	}
 	execution.client = s.client
 	return s.completeFirstJoin(ctx, req, intent, execution, operationKey)

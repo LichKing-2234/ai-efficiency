@@ -47,6 +47,7 @@ func TestReplanDepartmentConfirmation(t *testing.T) {
 		{"no current snapshot with join", true, "absent", 409},
 		{"destination renamed", false, "rename", 200},
 		{"destination renamed with join", true, "rename", 200},
+		{"administrator demoted after review", true, "admin-revoked", 403},
 		{"correct unavailable source", false, "source", 200},
 		{"cross-department join", true, "none", 200},
 		{"preexistingMissing", false, "missing", 409},
@@ -100,6 +101,7 @@ func TestReplanDepartmentConfirmation(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newRelayPlanningRenewalExecutionFixture(t)
 			ctx, p := f.ctx, f.provider
+			f.client.User.UpdateOneID(f.dana.ID).SetRole("admin").SaveX(ctx)
 			source, run := createRelayPlanningHandlerDirectory(t, ctx, f.client, "dept-renewal")
 			target := f.client.DirectoryDepartment.Create().SetExternalID("child").SetName("Department Renewal").SetPath("synthetic/child").SetSourceID(source.ID).SetLastSeenRunID(run.ID).SaveX(ctx)
 			old := f.client.DirectoryDepartment.Query().AllX(ctx)
@@ -237,6 +239,8 @@ func TestReplanDepartmentConfirmation(t *testing.T) {
 			payload["expected_effects_fingerprint"] = preview["effects_fingerprint"]
 			payload["operation_key"] = "review-child"
 			switch tc.change {
+			case "admin-revoked":
+				f.client.User.UpdateOneID(f.dana.ID).SetRole("user").SaveX(ctx)
 			case "unknown":
 				p.relationshipError = fmt.Errorf("unavailable")
 			case "redirect":
@@ -294,7 +298,7 @@ func TestReplanDepartmentConfirmation(t *testing.T) {
 			owners := f.client.RelationshipOperationMapping.Query().CountX(ctx)
 			attempts := f.client.RelationshipOperationAttempt.Query().CountX(ctx)
 			post("/execute", tc.status)
-			if tc.status == 409 {
+			if tc.status == 409 || tc.status == 403 {
 				if !bytes.Equal(before, snapshot()) || len(p.events) != 0 || f.client.RelationshipOperation.Query().CountX(ctx) != ops || f.client.RelationshipOperationStep.Query().CountX(ctx) != steps || f.client.RelationshipOperationMapping.Query().CountX(ctx) != owners || f.client.RelationshipOperationAttempt.Query().CountX(ctx) != attempts {
 					t.Fatalf("unsafe write: rows=%s events=%v", snapshot(), p.events)
 				}

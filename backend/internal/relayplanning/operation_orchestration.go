@@ -81,6 +81,10 @@ func (s *Service) beginInitialDurableExecution(ctx context.Context, plan *Plan, 
 	if err != nil {
 		return rollback(fmt.Errorf("persist empty Replan baseline: %w", err))
 	}
+	row, err = tx.RelayGroupMapping.Get(ctx, row.ID)
+	if err != nil {
+		return rollback(fmt.Errorf("read persisted initial Mapping baseline: %w", err))
+	}
 	mapping := mappingFromEnt(row)
 	plan.MappingID = mapping.ID
 	execution, err := persistDurableExecution(ctx, tx.Client(), []Mapping{mapping}, plan, req, buildDurableStepPlans(plan))
@@ -274,10 +278,10 @@ func reviewedLocalIdentity(row *ent.User) string {
 		return ""
 	}
 	return jsonFingerprint(struct {
-		Username, Email string
-		RelayID         *int
-		Disabled        bool
-	}{row.Username, row.Email, row.RelayUserID, row.RelayDisabledAt != nil})
+		Username, Email  string
+		RelayID          *int
+		Disabled, Absent bool
+	}{row.Username, row.Email, row.RelayUserID, row.RelayDisabledAt != nil, row.DirectoryAbsentSince != nil})
 }
 
 func staleLocalAdmission(plan *Plan, difference string) error {

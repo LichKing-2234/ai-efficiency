@@ -45,6 +45,10 @@ func registerRepresentativeFirstJoinRoutes(routes *gin.RouterGroup, service *rel
 			return
 		}
 		result, err := service.ConfirmFirstJoin(c.Request.Context(), req, input.UserID, input.Fingerprint, input.OperationKey)
+		if errors.Is(err, relayplanning.ErrFirstJoinNotAdmitted) {
+			pkg.Success(c, relayplanning.FirstJoinResult{OperationKey: input.OperationKey, Status: "not_admitted"})
+			return
+		}
 		if err != nil {
 			writeFirstJoinError(c, err)
 			return

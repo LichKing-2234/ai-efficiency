@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onUnmounted, ref } from 'vue'
 import { isAxiosError } from 'axios'
-import { firstJoinReceipt, confirmFirstJoin, previewFirstJoin, type FirstJoinConfirmation, type FirstJoinPreview } from '@/api/representativeFirstJoin'
+import { firstJoinReceipt, confirmFirstJoin, previewFirstJoin, type FirstJoinConfirmation, type FirstJoinPreview, type FirstJoinReceipt } from '@/api/representativeFirstJoin'
 import type { RepresentativeRelayGroup } from '@/api/representativeRelayAccounts'
 import { usePageOwner } from '@/composables/usePageSession'
 import { useI18n } from '@/i18n'
@@ -20,6 +20,7 @@ const copy = computed(() => locale.value === 'zh-CN' ? {
   confirm: '仅加入本组', verify: '查原操作', continue: '核验订阅并保存',
   pending: '结果待核。可查询原操作。',
   not_received: '尚未查到受理记录。可以核对原操作或用同一操作继续。',
+  not_admitted: '原操作未受理。请重新核对人员与组权限。',
   rejected: '本次加入已拒绝，请重新核对人员与组权限。',
   error: '无法核对该人员及本组订阅，请核对身份、分配和权限。',
   completed: '已加入本组',
@@ -31,6 +32,7 @@ const copy = computed(() => locale.value === 'zh-CN' ? {
   confirm: 'Join this group only', verify: 'Check original operation', continue: 'Verify subscription and save',
   pending: 'Outcome pending. Check the original operation.',
   not_received: 'No admission found yet. Check again or continue with the original operation.',
+  not_admitted: 'The original request was not admitted. Review the employee and group permissions.',
   rejected: 'The assignment was rejected. Review the employee and group permissions.',
   error: 'Could not verify this employee and subscription. Check identity, assignments, and permissions.',
   completed: 'Joined this group',
@@ -40,7 +42,7 @@ const input = ref('')
 const preview = ref<FirstJoinPreview>()
 const busy = ref(false)
 const error = ref('')
-const status = ref<'pending' | 'not_received' | 'rejected' | 'completed'>()
+const status = ref<FirstJoinReceipt['status'] | 'not_received'>()
 const canContinue = ref(false)
 const storageKey = ['ae-first-join', auth.user?.id, props.group.provider_id, props.group.group_id].join(':')
 let active = true
@@ -86,7 +88,7 @@ async function search() {
   }
 }
 
-function applyStatus(result: 'pending' | 'rejected' | 'completed') {
+function applyStatus(result: FirstJoinReceipt['status']) {
   status.value = result
   canContinue.value = result === 'pending'
   if (result !== 'pending') {
@@ -96,7 +98,7 @@ function applyStatus(result: 'pending' | 'rejected' | 'completed') {
   }
 }
 
-async function save(confirmation: FirstJoinConfirmation, initial: boolean) {
+async function save(confirmation: FirstJoinConfirmation) {
   if (!canDisplay() || busy.value) return
   remember(confirmation)
   busy.value = true
@@ -105,12 +107,9 @@ async function save(confirmation: FirstJoinConfirmation, initial: boolean) {
   canContinue.value = false
   try {
     const result = await confirmFirstJoin(props.group, confirmation)
-    if (canDisplay() && result) applyStatus(result.status)
-  } catch (cause) {
-    const code = isAxiosError(cause) ? cause.response?.status : undefined
-    if (canDisplay() && initial && (code === 400 || code === 403 || code === 404 || code === 409)) {
-      applyStatus('rejected')
-    }
+    if (canDisplay() && result?.operation_key === confirmation.operation_key) applyStatus(result.status)
+  } catch {
+    // A transport or unstructured HTTP error does not settle the original request.
   } finally {
     busy.value = false
   }
@@ -119,7 +118,7 @@ async function save(confirmation: FirstJoinConfirmation, initial: boolean) {
 function confirm() {
   const review = preview.value
   if (!review?.fingerprint || review.subscription !== 'reuse' || pending.value) return
-  void save({ user_id: review.user_id, fingerprint: review.fingerprint, operation_key: crypto.randomUUID() }, true)
+  void save({ user_id: review.user_id, fingerprint: review.fingerprint, operation_key: crypto.randomUUID() })
 }
 
 async function verify() {
@@ -128,7 +127,7 @@ async function verify() {
   busy.value = true
   try {
     const result = await firstJoinReceipt(props.group, original.operation_key)
-    if (canDisplay() && result) applyStatus(result.status)
+    if (canDisplay() && result?.operation_key === original.operation_key) applyStatus(result.status)
   } catch (cause) {
     if (!canDisplay()) return
     const notReceived = isAxiosError(cause) && cause.response?.status === 404
@@ -159,12 +158,12 @@ async function verify() {
       <el-button v-if="preview.subscription === 'reuse'" type="primary" :disabled="busy" @click="confirm">{{ copy.confirm }}</el-button>
     </template>
     <el-alert
-      v-if="status" :type="status === 'completed' ? 'success' : status === 'rejected' ? 'error' : 'warning'"
+      v-if="status" :type="status === 'completed' ? 'success' : status === 'rejected' || status === 'not_admitted' ? 'error' : 'warning'"
       :title="copy[status]" :closable="false"
     />
     <template v-if="pending">
       <el-button :disabled="busy" @click="verify">{{ copy.verify }}</el-button>
-      <el-button v-if="canContinue" :disabled="busy" @click="save(pending, false)">{{ copy.continue }}</el-button>
+      <el-button v-if="canContinue" :disabled="busy" @click="save(pending)">{{ copy.continue }}</el-button>
     </template>
   </div>
 </template>

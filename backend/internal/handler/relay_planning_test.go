@@ -22,6 +22,7 @@ import (
 	"github.com/ai-efficiency/backend/ent/directorysource"
 	"github.com/ai-efficiency/backend/ent/directorysyncrun"
 	"github.com/ai-efficiency/backend/ent/relationshipoperation"
+	"github.com/ai-efficiency/backend/ent/relationshipoperationmapping"
 	"github.com/ai-efficiency/backend/ent/relationshipoperationstep"
 	"github.com/ai-efficiency/backend/internal/relay"
 	"github.com/ai-efficiency/backend/internal/relayplanning"
@@ -863,6 +864,15 @@ func TestRelayPlanningPreviewRejectsOccupiedTargetName(t *testing.T) {
 func TestRelayPlanningExecuteUsesOnlyEachUsersExplicitSource(t *testing.T) {
 	ctx := context.Background()
 	client := testdb.Open(t)
+	rawMappingTime := time.Date(2026, time.December, 1, 2, 3, 4, 123456789, time.UTC)
+	client.RelayGroupMapping.Use(func(next ent.Mutator) ent.Mutator {
+		return ent.MutateFunc(func(ctx context.Context, mutation ent.Mutation) (ent.Value, error) {
+			if mapping := mutation.(*ent.RelayGroupMappingMutation); mapping.Op() == ent.OpCreate {
+				mapping.SetUpdatedAt(rawMappingTime)
+			}
+			return next.Mutate(ctx, mutation)
+		})
+	})
 	providerConfig := client.RelayProvider.Create().
 		SetName("relay-planning-execute-test").
 		SetDisplayName("Relay Planning Execute Test").
@@ -943,6 +953,13 @@ func TestRelayPlanningExecuteUsesOnlyEachUsersExplicitSource(t *testing.T) {
 		t.Fatalf("bound/removed = %v / %v, want only Alice's selected Source relationship changed", provider.bound, provider.removed)
 	}
 	mapping := client.RelayGroupMapping.Query().OnlyX(ctx)
+	owner := client.RelationshipOperationMapping.Query().Where(relationshipoperationmapping.MappingIDEQ(mapping.ID)).OnlyX(ctx)
+	snapshotTime, _ := owner.BaselineSnapshot["updated_at"].(string)
+	persistedBaselineTime, err := time.Parse(time.RFC3339Nano, snapshotTime)
+	if err != nil || persistedBaselineTime.Equal(rawMappingTime) ||
+		persistedBaselineTime.Nanosecond()%1000 != 0 || persistedBaselineTime.Sub(rawMappingTime).Abs() >= time.Microsecond {
+		t.Fatalf("initial ownership must preserve the database timestamp, got %q for %s, error %v", snapshotTime, rawMappingTime, err)
+	}
 	if mapping.SourceGroupID != 0 || mapping.MemberSources[fmt.Sprint(alice.ID)] != 20 {
 		t.Fatalf("mapping source state = source:%d members:%v, want optional plan source and Alice source 20", mapping.SourceGroupID, mapping.MemberSources)
 	}

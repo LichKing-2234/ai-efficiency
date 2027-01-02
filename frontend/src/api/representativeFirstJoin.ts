@@ -18,7 +18,7 @@ export interface FirstJoinConfirmation {
 
 export interface FirstJoinReceipt {
   operation_key: string
-  status: 'completed' | 'rejected' | 'pending'
+  status: 'completed' | 'rejected' | 'pending' | 'not_admitted'
 }
 
 function endpoint(group: RepresentativeRelayGroup) {

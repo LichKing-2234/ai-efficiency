@@ -25,7 +25,7 @@ func TestPhase2CrossMappingOwnershipUsesStableOrderAndLeavesUnrelatedWritable(t 
 	provider := client.RelayProvider.Create().SetName("ownership-order-test").SetDisplayName("Ownership Order Test").SetBaseURL("https://relay.example.com").SetAdminAPIKey("test-admin-key").SaveX(ctx)
 	createMapping := func(department string, groupID int64) Mapping {
 		row := client.RelayGroupMapping.Create().SetProviderID(provider.ID).SetDepartmentExternalID(department).SetDepartmentName(department).SetPlatform("openai").SetGroupIds([]int64{groupID}).SetMemberAssignments(map[string]int64{"1": groupID}).SaveX(ctx)
-		return mappingFromEnt(row)
+		return mappingFromEnt(client.RelayGroupMapping.GetX(ctx, row.ID))
 	}
 	mappingA, mappingB, unrelated := createMapping("dept-alpha", 101), createMapping("dept-beta", 102), createMapping("dept-gamma", 103)
 	service := NewService(client, nil, nil)

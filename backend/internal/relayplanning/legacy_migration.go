@@ -306,7 +306,8 @@ func (s *Service) persistBlockedLegacyOperation(ctx context.Context, mapping Map
 		}
 		_, err = tx.RelationshipOperationStep.Create().SetOperationID(operation.ID).SetStepKey(hold.Key).
 			SetLocalUserID(hold.LocalUserID).SetAction(hold.Action).SetRelationshipType(hold.RelationshipType).
-			SetDirection(hold.Direction).SetExpectedResult(fact).SetResumeSupported(false).SetRestoreSupported(false).
+			SetDirection(hold.Direction).SetReviewedResourceIds([]int64{}).SetExpectedResult(fact).
+			SetResumeSupported(false).SetRestoreSupported(false).
 			SetLifecycle("blocked_external").Save(ctx)
 	}
 	if err != nil {

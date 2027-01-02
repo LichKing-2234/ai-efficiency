@@ -2,6 +2,7 @@ package relayplanning
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"reflect"
 	"testing"
@@ -46,8 +47,8 @@ func TestLegacyMigrationDryRunAndApplyAreFailClosedAndRelayReadOnly(t *testing.T
 	ctx := context.Background()
 	client := testdb.Open(t)
 	service, provider, actor, exactMapping := createLegacyMigrationFixture(t, ctx, client)
-	aligned := client.RelayGroupMapping.Create().SetProviderID(exactMapping.ProviderID).SetDepartmentExternalID("dept-aligned").SetDepartmentName("Aligned").SetPlatform("openai").SetTemplateGroupID(10).SetGroupIds([]int64{201}).SetStatus("active").SaveX(ctx)
 	ambiguous := client.RelayGroupMapping.Create().SetProviderID(exactMapping.ProviderID).SetDepartmentExternalID("dept-ambiguous").SetDepartmentName("Ambiguous").SetPlatform("openai").SetTemplateGroupID(10).SetGroupIds([]int64{301}).SetStatus("needs_retry").SetOperationState(map[string]map[string]string{"operation": {"status": "needs_retry"}, "member:999": {"subscription": "failed"}}).SaveX(ctx)
+	aligned := client.RelayGroupMapping.Create().SetProviderID(exactMapping.ProviderID).SetDepartmentExternalID("dept-aligned").SetDepartmentName("Aligned").SetPlatform("openai").SetTemplateGroupID(10).SetGroupIds([]int64{201}).SetStatus("active").SaveX(ctx)
 
 	dry, err := service.AuditLegacyOperations(ctx)
 	if err != nil {
@@ -102,6 +103,66 @@ func TestLegacyMigrationDryRunAndApplyAreFailClosedAndRelayReadOnly(t *testing.T
 	if blocked.Lifecycle != relationshipoperation.LifecycleBlockedExternal || blocked.ExternalBlocker["relationship"] != "missing_intent_identity" || len(blocked.SupportedDirections) != 0 {
 		t.Fatalf("ambiguous Operation = lifecycle:%q blocker:%v directions:%v", blocked.Lifecycle, blocked.ExternalBlocker, blocked.SupportedDirections)
 	}
+	hold := client.RelationshipOperationStep.Query().Where(relationshipoperationstep.OperationIDEQ(blocked.ID)).OnlyX(ctx)
+	if hold.LocalUserID == nil || *hold.LocalUserID != 999 || hold.ReviewedResourceIds == nil || len(hold.ReviewedResourceIds) != 0 ||
+		hold.Lifecycle != relationshipoperationstep.LifecycleBlockedExternal {
+		t.Fatalf("invalid blocked legacy evidence: %+v", hold)
+	}
+	if got := client.RelayGroupMapping.GetX(ctx, ambiguous.ID).OperationState; !reflect.DeepEqual(got, ambiguous.OperationState) {
+		t.Fatalf("blocked legacy evidence changed: %v", got)
+	}
+	again, err := service.MigrateLegacyOperations(ctx, LegacyMigrationRequest{Apply: true, InitiatedByUserID: actor.ID})
+	if err != nil || again.Counts[string(LegacyAlreadyOwned)] != 2 || again.Counts[string(LegacyAligned)] != 1 ||
+		client.RelationshipOperation.Query().CountX(ctx) != 2 || provider.assignmentCalls != 0 || len(provider.bound) != 0 {
+		t.Fatalf("migration retry must preserve ownership and continue without Relay writes: %+v, %v", again, err)
+	}
+}
+
+func TestFirstJoinAcceptsOnlyMatchingFinishedLegacyRemovalEvidence(t *testing.T) {
+	ctx := context.Background()
+	client := testdb.Open(t)
+	member := client.User.Create().SetUsername("alice").SetEmail("alice@example.com").SetAuthSource("ldap").SaveX(ctx)
+	memberKey := fmt.Sprintf("member:%d", member.ID)
+	state := map[string]map[string]string{
+		"operation": {"intent_hash": "v1:original-intent"},
+		memberKey:   {"action": "remove", "subscription": "failed", "step_identity": "v1:original-step"},
+	}
+	mapping := client.RelayGroupMapping.Create().SetProviderID(1).SetPlatform("openai").SetDepartmentExternalID("dept-alpha").
+		SetGroupIds([]int64{10}).SetOperationState(state).SaveX(ctx)
+	check := func(want error) {
+		t.Helper()
+		if err := checkFirstJoinMember(ctx, client, member.ID); !errors.Is(err, want) {
+			t.Fatalf("eligibility = %v, want %v", err, want)
+		}
+	}
+	check(ErrFirstJoinAssigned)
+
+	baseline := map[string]any{"mappings": []Mapping{mappingFromEnt(client.RelayGroupMapping.GetX(ctx, mapping.ID))}}
+	op := client.RelationshipOperation.Create().SetOperationKey(fmt.Sprintf("legacy-migration:%d:original", mapping.ID)).
+		SetProviderID(1).SetPlatform("openai").SetBaselineSnapshot(baseline).SetTargetSnapshot(map[string]any{}).
+		SetBaselineFingerprint("original-baseline").SetTargetFingerprint("original-target").
+		SetSupportedDirections([]string{"resume"}).SetInitiatedByUserID(member.ID).
+		SetLifecycle(relationshipoperation.LifecycleInterrupted).SaveX(ctx)
+	owner := client.RelationshipOperationMapping.Create().SetOperationID(op.ID).SetMappingID(mapping.ID).SetRole("primary").
+		SetBaselineRevision(1).SetBaselineSnapshot(map[string]any{}).SaveX(ctx)
+	step := client.RelationshipOperationStep.Create().SetOperationID(op.ID).SetStepKey(fmt.Sprintf("legacy:member:%d:intent", member.ID)).
+		SetLocalUserID(member.ID).SetAction("remove").SetRelationshipType("managed_member").SetDirection("target").
+		SetExpectedResult(map[string]any{}).SetReviewedResourceIds([]int64{}).SetResumeSupported(true).SetRestoreSupported(false).SaveX(ctx)
+	check(ErrFirstJoinAssigned)
+	step.Update().SetLifecycle(relationshipoperationstep.LifecycleReadbackVerified).
+		SetLatestVerifiedEffect(map[string]any{"direction": "resume", "local_user_id": member.ID, "action": "remove"}).SaveX(ctx)
+	check(ErrFirstJoinAssigned)
+	op.Update().SetLifecycle(relationshipoperation.LifecycleApplied).SetTerminalResult(map[string]any{"direction": "resume"}).SaveX(ctx)
+	check(ErrFirstJoinAssigned)
+	owner.Update().SetActive(false).SaveX(ctx)
+	check(nil)
+
+	if got := client.RelayGroupMapping.GetX(ctx, mapping.ID).OperationState; !reflect.DeepEqual(got, state) {
+		t.Fatalf("settling eligibility changed the legacy history: %v", got)
+	}
+	state[memberKey]["step_identity"] = "v1:later-step"
+	mapping.Update().SetOperationState(state).SaveX(ctx)
+	check(ErrFirstJoinAssigned)
 }
 
 func createLegacyMigrationFixture(t *testing.T, ctx context.Context, client *ent.Client) (*Service, *replanRetryProvider, *ent.User, *ent.RelayGroupMapping) {

@@ -268,6 +268,7 @@ type UserSearchPage struct {
 }
 
 type Candidate struct {
+	localIdentity string
 	UserID        int     `json:"user_id"`
 	RelayUserID   int64   `json:"relay_user_id"`
 	Username      string  `json:"username"`
@@ -2514,10 +2515,13 @@ func (s *Service) relationshipFingerprint(ctx context.Context, provider relay.Pr
 	}
 	subscriptionLister, supportsSubscriptions := provider.(relay.UserSubscriptionLister)
 	for index := range userFacts {
+		candidate, reusable := candidatesByUserID[userFacts[index].LocalUserID]
+		if reusable && candidate.localIdentity != "" && candidate.localIdentity != userFacts[index].LocalIdentity {
+			return "", staleLocalAdmission(plan, "reviewed member identity changed during Preview")
+		}
 		if userFacts[index].RelayUserID <= 0 {
 			continue
 		}
-		candidate, reusable := candidatesByUserID[userFacts[index].LocalUserID]
 		reviewedAPIKeys := reviewedAPIKeysByUser[userFacts[index].LocalUserID]
 		if reusable && candidate.RelayUserID == userFacts[index].RelayUserID {
 			if candidate.relationshipGroupErr != nil {
@@ -2630,8 +2634,9 @@ func (s *Service) relationshipFingerprint(ctx context.Context, provider relay.Pr
 
 func encodeRelationshipFingerprint(snapshot relationshipSnapshot) (string, error) {
 	identities := make([]struct {
-		LocalUserID int   `json:"local_user_id,omitempty"`
-		RelayUserID int64 `json:"relay_user_id"`
+		LocalUserID   int    `json:"local_user_id,omitempty"`
+		RelayUserID   int64  `json:"relay_user_id"`
+		LocalIdentity string `json:"local_identity,omitempty"`
 	}, len(snapshot.Users))
 	subscriptions := make([]struct {
 		LocalUserID   int                            `json:"local_user_id,omitempty"`
@@ -2646,6 +2651,7 @@ func encodeRelationshipFingerprint(snapshot relationshipSnapshot) (string, error
 	}, len(snapshot.Users))
 	for index, user := range snapshot.Users {
 		identities[index].LocalUserID, identities[index].RelayUserID = user.LocalUserID, user.RelayUserID
+		identities[index].LocalIdentity = user.LocalIdentity
 		subscriptions[index].LocalUserID, subscriptions[index].RelayUserID, subscriptions[index].Subscriptions = user.LocalUserID, user.RelayUserID, user.Subscriptions
 		apiKeys[index].LocalUserID, apiKeys[index].RelayUserID, apiKeys[index].APIKeys = user.LocalUserID, user.RelayUserID, user.APIKeys
 	}
@@ -2661,11 +2667,12 @@ func encodeRelationshipFingerprint(snapshot relationshipSnapshot) (string, error
 	}
 	parts := []any{
 		struct {
-			ProviderID     int                             `json:"provider_id"`
-			Platform       string                          `json:"platform"`
-			Groups         []relationshipGroupFact         `json:"groups"`
-			PlannedRenames []relationshipPlannedRenameFact `json:"planned_renames"`
-		}{snapshot.ProviderID, snapshot.Platform, snapshot.Groups, snapshot.PlannedRenames},
+			ProviderID      int                             `json:"provider_id"`
+			ProviderVersion int64                           `json:"provider_version,omitempty"`
+			Platform        string                          `json:"platform"`
+			Groups          []relationshipGroupFact         `json:"groups"`
+			PlannedRenames  []relationshipPlannedRenameFact `json:"planned_renames"`
+		}{snapshot.ProviderID, snapshot.ProviderVersion, snapshot.Platform, snapshot.Groups, snapshot.PlannedRenames},
 		struct {
 			Accounts        []relationshipAccountFact        `json:"accounts"`
 			PlannedAccounts []relationshipPlannedAccountFact `json:"planned_accounts"`
@@ -6239,6 +6246,7 @@ func (s *Service) loadCandidateGlobalUsage(ctx context.Context, p relay.Provider
 
 func (s *Service) buildCandidateRelationships(ctx context.Context, p relay.Provider, requestFacts *planningRequestFacts, u *ent.User, source relay.Group, platform, departmentWarning string, departments []*adminusers.Department) Candidate {
 	candidate := Candidate{UserID: u.ID, Username: u.Username, Email: u.Email, Eligible: false, Selected: true, replanUnavailableReason: replanRosterUnavailableIdentity}
+	candidate.localIdentity = reviewedLocalIdentity(u)
 	if len(departments) > 0 && departments[0] != nil {
 		candidate.Department = &CandidateDepartment{
 			ExternalID:  departments[0].ExternalID,

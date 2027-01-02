@@ -75,7 +75,7 @@ func newMemberSourceFixture(t *testing.T) *memberSourceFixture {
 			"member:" + fmt.Sprint(alice.ID): {"subscription": "succeeded", "source_removal": "succeeded", "target_group_id": "101"},
 			"member:" + fmt.Sprint(dave.ID):  {"subscription": "succeeded", "source_removal": "succeeded", "target_group_id": "101"},
 		}).SetStatus("active").SetWeeklyCostTarget(2500).SaveX(ctx)
-	return &memberSourceFixture{service: service, client: client, provider: provider, mapping: mapping, alice: alice, dave: dave, carol: carol}
+	return &memberSourceFixture{service: service, client: client, provider: provider, mapping: client.RelayGroupMapping.GetX(ctx, mapping.ID), alice: alice, dave: dave, carol: carol}
 }
 
 func (f *memberSourceFixture) request(carolSource int64) ExecuteRequest {

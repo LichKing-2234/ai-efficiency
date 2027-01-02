@@ -1291,7 +1291,10 @@ representative may confirm an eligible employee in the directly represented
 target. A positive saved member assignment in any AE mapping counts, across
 providers, platforms and departments. A pending member operation also blocks
 admission, including a failed historical member effect recorded only on a
-Mapping. Lookup gives one unavailable response for missing, already assigned,
+Mapping. An applied Resume with released ownership and verified evidence for
+the same historical operation and member intent supersedes its failed marker
+for eligibility. It preserves the original evidence. Lookup gives one
+unavailable response for missing, already assigned,
 pending or ambiguously linked identities. Representative and administrator
 planning admissions acquire transaction locks on affected AE users in ID order.
 A completed first join with a current assignment blocks ordinary additions
@@ -1323,6 +1326,9 @@ reject an abandoned reuse-only operation and release its ownership without
 writing to Relay. The UI displays completed only after the verified
 relationship and saved roster have a committed receipt. A missing receipt
 allows explicit reconciliation using the original reviewed intent and key.
+If confirmation is refused before admission, AE reads the exact original
+intent's receipt before returning `not_admitted`. The interface releases the
+form on this confirmed result and retains the key when the outcome is unknown.
 
 The switch defaults off. Before enabling it, the operator must confirm that
 all instances capable of member writes implement the shared admission guard,
