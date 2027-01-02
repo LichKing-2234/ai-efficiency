@@ -21,7 +21,7 @@ let disposed = false
 onScopeDispose(() => { disposed = true })
 const isRequestCurrent = () => !disposed && ownsPage()
 
-const loading = ref(false)
+const loading = ref(true)
 const error = ref('')
 const accounts = ref<AccountWorkspaceAccount[]>([])
 const query = ref('')
@@ -227,7 +227,7 @@ onMounted(() => { void load(); void loadPending() })
         <h2 class="text-lg font-semibold text-slate-900">Relay 账号工作台</h2>
         <p class="mt-1 text-sm text-slate-500">账号关系独立于 AE 成员分配。选择分组只修改 Relay Account 的 Group 绑定。</p>
       </div>
-      <el-button :loading="loading" @click="() => { void load(); void loadPending() }">重新读取</el-button>
+      <el-button data-testid="refresh-workspace-accounts" :loading="loading" @click="() => { void load(); void loadPending() }">重新读取</el-button>
     </div>
     <el-alert v-if="pendingReadFailed" type="warning" :closable="false" title="暂时无法读取待确认操作，请重新读取。" />
     <section v-if="pendingKeys.length" aria-label="待确认操作" class="space-y-2">
@@ -257,8 +257,9 @@ onMounted(() => { void load(); void loadPending() })
         <el-option v-for="item in statusOptions" :key="item" :label="item" :value="item" />
       </el-select>
     </div>
-    <el-alert v-if="error" type="error" :closable="false" :title="error" />
-    <el-table v-loading="loading" :data="accounts" row-key="account_id" stripe>
+    <el-alert v-if="error" data-testid="workspace-account-list-error" type="error" :closable="false" :title="error" />
+    <el-skeleton v-else-if="loading && !accounts.length" :rows="3" animated />
+    <el-table v-else v-loading="loading" :data="accounts" row-key="account_id" stripe>
       <el-table-column label="Account ID" width="120"><template #default="scope">#{{ scope.row.account_id }}</template></el-table-column>
       <el-table-column label="账号" min-width="210">
         <template #default="scope">

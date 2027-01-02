@@ -1332,6 +1332,11 @@ relationships. Both views derive selectable Groups from enabled Sub2API
 Providers and uniquely mapped active Targets. Account rows remain independent
 of local users, member search, and member_assignments.
 
+The workbench account search and administrator configuration comparison
+have independent loading, error and retry states. A failed workbench read
+shows the failure with its own refresh action. The empty result is shown
+only after a successful workbench read.
+
 Preview is read-only. A changed selection clears the preview. Confirmation
 requires current session validity and role, active Mapping ownership and
 revisions, Provider/authority identity, and the reviewed Account relationship
