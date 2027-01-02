@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -66,7 +65,7 @@ type firstJoinSubscriptionReader interface {
 	ReadUserSubscriptionsForFirstJoin(context.Context, int64) ([]relay.UserSubscription, error)
 }
 
-func memberOperationPending(ctx context.Context, client *ent.Client, userID int, firstOnly bool, reviewedAt time.Time) (bool, error) {
+func memberOperationPending(ctx context.Context, client *ent.Client, userIDs []int, firstOnly bool, reviewedAt time.Time) (bool, error) {
 	nonterminal := relationshipoperation.LifecycleNotIn(relationshipoperation.LifecycleApplied, relationshipoperation.LifecycleRestored)
 	if firstOnly && !reviewedAt.IsZero() {
 		nonterminal = relationshipoperation.Or(nonterminal, relationshipoperation.And(
@@ -75,7 +74,7 @@ func memberOperationPending(ctx context.Context, client *ent.Client, userID int,
 		))
 	}
 	predicates := []predicate.RelationshipOperationStep{
-		relationshipoperationstep.LocalUserIDEQ(userID),
+		relationshipoperationstep.LocalUserIDIn(userIDs...),
 		relationshipoperationstep.RelationshipTypeEQ("managed_member"),
 		relationshipoperationstep.HasOperationWith(nonterminal),
 	}
@@ -105,39 +104,39 @@ func checkFirstJoinMember(ctx context.Context, client *ent.Client, userID int) e
 
 func guardMemberAssignmentAdmission(ctx context.Context, client *ent.Client, plan *Plan, steps []durableStepPlan) error {
 	ids := make([]int, 0)
-	ordinary := make(map[int]bool)
+	ordinary := make([]int, 0)
 	for _, step := range steps {
 		if step.RelationshipType == "managed_member" && step.LocalUserID > 0 {
 			ids = append(ids, step.LocalUserID)
 			if step.Action == "add" && !boolValue(step.ExpectedResult["additionally"]) {
-				ordinary[step.LocalUserID] = true
+				ordinary = append(ordinary, step.LocalUserID)
 			}
 		}
 	}
-	slices.Sort(ids)
-	ids = slices.Compact(ids)
-	for _, id := range ids {
-		if err := client.LockRelayMember(ctx, id); err != nil {
-			return fmt.Errorf("lock Relay planning member: %w", err)
-		}
+	if len(ids) == 0 {
+		return nil
 	}
-	for _, id := range ids {
-		if plan.RepresentativeFirstJoin != nil {
-			if err := checkFirstJoinMember(ctx, client, id); err != nil {
-				return err
-			}
-		}
-		var reviewedAt time.Time
-		if ordinary[id] {
-			reviewedAt = plan.GeneratedAt
-		}
-		busy, err := memberOperationPending(ctx, client, id, plan.RepresentativeFirstJoin == nil, reviewedAt)
-		if err != nil {
+	if err := client.LockRelayMembers(ctx, ids...); err != nil {
+		return fmt.Errorf("lock Relay planning members: %w", err)
+	}
+	firstOnly := plan.RepresentativeFirstJoin == nil
+	if !firstOnly {
+		if err := checkFirstJoinMember(ctx, client, plan.RepresentativeFirstJoin.UserID); err != nil {
 			return err
 		}
-		if busy {
-			return ErrFirstJoinAssigned
-		}
+	}
+	busy, err := memberOperationPending(ctx, client, ids, firstOnly, time.Time{})
+	if err != nil {
+		return err
+	}
+	if !busy && firstOnly && len(ordinary) != 0 && !plan.GeneratedAt.IsZero() {
+		busy, err = memberOperationPending(ctx, client, ordinary, true, plan.GeneratedAt)
+	}
+	if err != nil {
+		return err
+	}
+	if busy {
+		return ErrFirstJoinAssigned
 	}
 	return nil
 }
@@ -247,7 +246,7 @@ func (s *Service) firstJoinReview(ctx context.Context, req RepresentativeAccount
 	if err := checkFirstJoinMember(ctx, s.client, member.ID); err != nil {
 		return FirstJoinPreview{}, nil, nil, err
 	}
-	if busy, err := memberOperationPending(ctx, s.client, member.ID, false, time.Time{}); err != nil {
+	if busy, err := memberOperationPending(ctx, s.client, []int{member.ID}, false, time.Time{}); err != nil {
 		return FirstJoinPreview{}, nil, nil, err
 	} else if busy {
 		return FirstJoinPreview{}, nil, nil, ErrFirstJoinAssigned
@@ -312,21 +311,40 @@ func (s *Service) FirstJoinReceipt(ctx context.Context, req RepresentativeAccoun
 	return &FirstJoinResult{OperationKey: operationKey, Status: status}, nil
 }
 
+func (s *Service) loadFirstJoinIntent(ctx context.Context, key string, userID int, fingerprint string) (*ent.RelationshipOperation, *firstJoinIntent, error) {
+	op, err := s.client.RelationshipOperation.Query().Where(relationshipoperation.OperationKeyEQ(key),
+		relationshipoperation.HasStepsWith(relationshipoperationstep.ActionEQ(firstJoinAction))).Only(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	var intent firstJoinIntent
+	snapshot, _ := op.TargetSnapshot["representative_first_join"].(map[string]any)
+	if err := decodeJSONMap(snapshot, &intent); err != nil || intent.UserID != userID || op.TargetFingerprint != fingerprint {
+		return nil, nil, ErrFirstJoinChanged
+	}
+	return op, &intent, nil
+}
+
+func (s *Service) firstJoinAdmissionFailure(ctx context.Context, req RepresentativeAccountPoolRequest, operationKey, key string, userID int, fingerprint string, cause error) (*FirstJoinResult, error) {
+	// Another confirmation of the same original request may have won admission.
+	// Return its receipt after rolling back our transaction and checking intent.
+	ctx, cancel := OperationContext(context.WithoutCancel(ctx))
+	defer cancel()
+	if _, _, err := s.loadFirstJoinIntent(ctx, key, userID, fingerprint); err == nil {
+		return s.FirstJoinReceipt(ctx, req, operationKey)
+	} else if !ent.IsNotFound(err) {
+		return nil, err
+	}
+	return nil, cause
+}
+
 func (s *Service) ConfirmFirstJoin(ctx context.Context, req RepresentativeAccountPoolRequest, userID int, fingerprint, operationKey string) (*FirstJoinResult, error) {
 	key, err := firstJoinOperationKey(req, operationKey)
 	if err != nil || userID <= 0 || strings.TrimSpace(fingerprint) == "" {
 		return nil, ErrFirstJoinInvalid
 	}
-	old, err := s.client.RelationshipOperation.Query().Where(relationshipoperation.OperationKeyEQ(key)).Only(ctx)
+	old, original, err := s.loadFirstJoinIntent(ctx, key, userID, fingerprint)
 	if err == nil {
-		if old.TargetFingerprint != fingerprint {
-			return nil, ErrFirstJoinChanged
-		}
-		var intent firstJoinIntent
-		snapshot, _ := old.TargetSnapshot["representative_first_join"].(map[string]any)
-		if err := decodeJSONMap(snapshot, &intent); err != nil || intent.UserID != userID {
-			return nil, ErrFirstJoinChanged
-		}
 		if !firstJoinPending(old) {
 			return s.FirstJoinReceipt(ctx, req, operationKey)
 		}
@@ -337,14 +355,14 @@ func (s *Service) ConfirmFirstJoin(ctx context.Context, req RepresentativeAccoun
 			return nil, err
 		}
 		execution := &durableExecution{client: s.client, operationID: old.ID, attemptID: attempt.ID}
-		return s.completeFirstJoin(ctx, req, &intent, execution, operationKey)
+		return s.completeFirstJoin(ctx, req, original, execution, operationKey)
 	}
 	if !ent.IsNotFound(err) {
 		return nil, err
 	}
 	preview, intent, facts, err := s.firstJoinReview(ctx, req, user.IDEQ(userID))
 	if err != nil {
-		return nil, err
+		return s.firstJoinAdmissionFailure(ctx, req, operationKey, key, userID, fingerprint, err)
 	}
 	if preview.Subscription != "reuse" || fingerprint != preview.Fingerprint {
 		return nil, ErrFirstJoinChanged
@@ -365,10 +383,11 @@ func (s *Service) ConfirmFirstJoin(ctx context.Context, req RepresentativeAccoun
 	execution, err := persistDurableExecution(ctx, tx.Client(), []Mapping{mappingFromEnt(facts.row)}, plan,
 		ExecuteRequest{OperationKey: key, InitiatedByUserID: req.ActorID}, []durableStepPlan{step})
 	if err != nil {
-		return nil, err
+		_ = tx.Rollback()
+		return s.firstJoinAdmissionFailure(ctx, req, operationKey, key, userID, fingerprint, err)
 	}
 	if err := tx.Commit(); err != nil {
-		return nil, err
+		return s.firstJoinAdmissionFailure(ctx, req, operationKey, key, userID, fingerprint, err)
 	}
 	execution.client = s.client
 	return s.completeFirstJoin(ctx, req, intent, execution, operationKey)
@@ -399,7 +418,7 @@ func (s *Service) recordFirstJoinOutcome(ctx context.Context, userID int, execut
 	}
 	defer tx.Rollback()
 	client := tx.Client()
-	if err := client.LockRelayMember(ctx, userID); err != nil {
+	if err := client.LockRelayMembers(ctx, userID); err != nil {
 		return err
 	}
 	op, err := client.RelationshipOperation.Get(ctx, execution.operationID)
@@ -461,7 +480,7 @@ func (s *Service) finishFirstJoin(ctx context.Context, req RepresentativeAccount
 	}
 	defer tx.Rollback()
 	client := tx.Client()
-	if err := client.LockRelayMember(ctx, intent.UserID); err != nil {
+	if err := client.LockRelayMembers(ctx, intent.UserID); err != nil {
 		return err
 	}
 	op, err := client.RelationshipOperation.Get(ctx, execution.operationID)
