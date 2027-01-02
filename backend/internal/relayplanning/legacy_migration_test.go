@@ -9,6 +9,7 @@ import (
 
 	"github.com/ai-efficiency/backend/ent"
 	"github.com/ai-efficiency/backend/ent/relationshipoperation"
+	"github.com/ai-efficiency/backend/ent/relationshipoperationattempt"
 	"github.com/ai-efficiency/backend/ent/relationshipoperationmapping"
 	"github.com/ai-efficiency/backend/ent/relationshipoperationstep"
 	entuser "github.com/ai-efficiency/backend/ent/user"
@@ -138,30 +139,54 @@ func TestFirstJoinAcceptsOnlyMatchingFinishedLegacyRemovalEvidence(t *testing.T)
 	check(ErrFirstJoinAssigned)
 
 	baseline := map[string]any{"mappings": []Mapping{mappingFromEnt(client.RelayGroupMapping.GetX(ctx, mapping.ID))}}
+	plan := &Plan{MappingID: mapping.ID, ProviderID: 1, Platform: "openai", DepartmentID: "dept-alpha", GroupCount: 1,
+		Assignments: []Assignment{{TargetGroupID: 10}}}
 	op := client.RelationshipOperation.Create().SetOperationKey(fmt.Sprintf("legacy-migration:%d:original", mapping.ID)).
-		SetProviderID(1).SetPlatform("openai").SetBaselineSnapshot(baseline).SetTargetSnapshot(map[string]any{}).
+		SetProviderID(1).SetPlatform("openai").SetBaselineSnapshot(baseline).SetTargetSnapshot(jsonObject(plan)).
 		SetBaselineFingerprint("original-baseline").SetTargetFingerprint("original-target").
 		SetSupportedDirections([]string{"resume"}).SetInitiatedByUserID(member.ID).
 		SetLifecycle(relationshipoperation.LifecycleInterrupted).SaveX(ctx)
-	owner := client.RelationshipOperationMapping.Create().SetOperationID(op.ID).SetMappingID(mapping.ID).SetRole("primary").
+	client.RelationshipOperationMapping.Create().SetOperationID(op.ID).SetMappingID(mapping.ID).SetRole("primary").
 		SetBaselineRevision(1).SetBaselineSnapshot(map[string]any{}).SaveX(ctx)
+	attempt := client.RelationshipOperationAttempt.Create().SetOperationID(op.ID).SetAttemptNumber(1).
+		SetDirection(relationshipoperationattempt.DirectionResume).SetStatus(relationshipoperationattempt.StatusRunning).
+		SetInitiatedByUserID(member.ID).SaveX(ctx)
 	step := client.RelationshipOperationStep.Create().SetOperationID(op.ID).SetStepKey(fmt.Sprintf("legacy:member:%d:intent", member.ID)).
-		SetLocalUserID(member.ID).SetAction("remove").SetRelationshipType("managed_member").SetDirection("target").
+		SetLocalUserID(member.ID).SetRelayUserID(41).SetTargetGroupID(10).SetAction("remove").SetRelationshipType("managed_member").SetDirection("target").
 		SetExpectedResult(map[string]any{}).SetReviewedResourceIds([]int64{}).SetResumeSupported(true).SetRestoreSupported(false).SaveX(ctx)
 	check(ErrFirstJoinAssigned)
 	step.Update().SetLifecycle(relationshipoperationstep.LifecycleReadbackVerified).
-		SetLatestVerifiedEffect(map[string]any{"direction": "resume", "local_user_id": member.ID, "action": "remove"}).SaveX(ctx)
+		SetLatestVerifiedEffect(map[string]any{"direction": "resume", "local_user_id": member.ID, "action": "remove",
+			"relay_user_id": 41, "source_group_id": 0, "target_group_id": 10}).SaveX(ctx)
 	check(ErrFirstJoinAssigned)
-	op.Update().SetLifecycle(relationshipoperation.LifecycleApplied).SetTerminalResult(map[string]any{"direction": "resume"}).SaveX(ctx)
-	check(ErrFirstJoinAssigned)
-	owner.Update().SetActive(false).SaveX(ctx)
+	client.RelationshipOperationStep.Create().SetOperationID(op.ID).SetStepKey(fmt.Sprintf("legacy:member:%d:subscription:target", member.ID)).
+		SetLocalUserID(member.ID).SetRelayUserID(41).SetTargetGroupID(10).SetAction("remove").SetRelationshipType("subscription").
+		SetDirection("target").SetExpectedResult(map[string]any{"target_active": false}).SetReviewedResourceIds([]int64{}).
+		SetResumeSupported(true).SetRestoreSupported(false).SetLifecycle(relationshipoperationstep.LifecycleReadbackVerified).
+		SetLatestVerifiedEffect(map[string]any{"relay_user_id": 41, "group_id": 10, "active": false}).SaveX(ctx)
+	if err := NewService(client, nil, nil).promoteRecoveryTarget(ctx, op, attempt.ID); err != nil {
+		t.Fatalf("promote recovered local baseline with verified removal: %v", err)
+	}
 	check(nil)
 
-	if got := client.RelayGroupMapping.GetX(ctx, mapping.ID).OperationState; !reflect.DeepEqual(got, state) {
-		t.Fatalf("settling eligibility changed the legacy history: %v", got)
+	current := client.RelayGroupMapping.GetX(ctx, mapping.ID)
+	got := current.OperationState
+	if got["operation"]["intent_hash"] != "" || got["operation"]["key"] != op.OperationKey ||
+		got[memberKey]["settled_legacy_operation"] != op.OperationKey || current.Status != "active" ||
+		client.RelationshipOperationMapping.Query().Where(relationshipoperationmapping.OperationIDEQ(op.ID), relationshipoperationmapping.ActiveEQ(true)).ExistX(ctx) {
+		t.Fatalf("promotion did not settle the original marker and release ownership: %v", got)
 	}
-	state[memberKey]["step_identity"] = "v1:later-step"
-	mapping.Update().SetOperationState(state).SaveX(ctx)
+	for k, v := range state[memberKey] {
+		if got[memberKey][k] != v {
+			t.Fatalf("promotion lost original member evidence %q: %v", k, got)
+		}
+	}
+	// A later mapping operation leaves the per-member settlement intact.
+	later := mergeOperationState(got, map[string]map[string]string{"operation": {"key": "another-operation", "status": "succeeded"}})
+	mapping.Update().SetOperationState(later).SaveX(ctx)
+	check(nil)
+	later[memberKey]["step_identity"] = "v1:later-step"
+	mapping.Update().SetOperationState(later).SaveX(ctx)
 	check(ErrFirstJoinAssigned)
 }
 

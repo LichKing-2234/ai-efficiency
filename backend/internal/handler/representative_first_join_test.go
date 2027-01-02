@@ -3,11 +3,13 @@ package handler
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strconv"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/ai-efficiency/backend/ent"
 	"github.com/ai-efficiency/backend/ent/directorydepartment"
 	"github.com/ai-efficiency/backend/ent/relationshipoperationmapping"
 	"github.com/ai-efficiency/backend/internal/relay"
@@ -224,10 +226,93 @@ func TestRepresentativeFirstJoin(t *testing.T) {
 	db.RelayGroupMapping.UpdateOneID(alphaMapping).SetMemberAssignments(map[string]int64{}).
 		SetMemberSources(map[string]int64{}).AddBaselineRevision(1).SaveX(ctx)
 	alphaPreview, betaPreview = lookup(alpha), lookup(betaReq)
+
 	type outcome struct {
 		result *relayplanning.FirstJoinResult
 		err    error
 	}
+	// A Relay read failure cannot establish a refusal for this original key.
+	upstream.unavailableAt.Store(upstream.reads.Load() + 1)
+	unread := uuid.NewString()
+	if result, err := service.ConfirmFirstJoin(ctx, alpha, member.ID, alphaPreview.Fingerprint, unread); result != nil || !errors.Is(err, relayplanning.ErrFirstJoinReadUnknown) {
+		t.Fatalf("failed read settled an operation: %#v, %v", result, err)
+	}
+	if _, err := service.FirstJoinReceipt(ctx, alpha, unread); !ent.IsNotFound(err) {
+		t.Fatalf("a failed read must leave no terminal receipt: %v", err)
+	}
+
+	// A positive receipt that has been inserted but not committed isn't
+	// visible to a read. The competing refusal must wait for the unique key.
+	contested := uuid.NewString()
+	storedKey := fmt.Sprintf("representative-first-join:%d:%d:%d:%s", alpha.ActorID, alpha.ProviderID, alpha.GroupID, contested)
+	uncommitted, err := db.Tx(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer uncommitted.Rollback()
+	op := uncommitted.RelationshipOperation.Create().SetOperationKey(storedKey).SetProviderID(alpha.ProviderID).
+		SetPlatform("openai").SetInitiatedByUserID(alpha.ActorID).SetLifecycle("applied").
+		SetBaselineSnapshot(map[string]any{}).SetBaselineFingerprint("fixture-baseline").
+		SetTargetSnapshot(map[string]any{"representative_first_join": map[string]any{"UserID": member.ID}}).
+		SetTargetFingerprint(alphaPreview.Fingerprint).SetSupportedDirections([]string{}).SaveX(ctx)
+	uncommitted.RelationshipOperationStep.Create().SetOperationID(op.ID).SetStepKey("representative:first-join").
+		SetAction("representative_first_join").SetRelationshipType("managed_member").SetDirection("target").
+		SetLocalUserID(member.ID).SetReviewedResourceIds([]int64{}).SetExpectedResult(map[string]any{}).
+		SetResumeSupported(false).SetRestoreSupported(false).SaveX(ctx)
+
+	allSubscriptions := upstream.subscriptions
+	upstream.subscriptions = nil
+	for _, sub := range allSubscriptions {
+		if sub.GroupID != alpha.GroupID {
+			upstream.subscriptions = append(upstream.subscriptions, sub)
+		}
+	}
+	denialInsert := make(chan struct{}, 1)
+	db.RelationshipOperation.Use(func(next ent.Mutator) ent.Mutator {
+		return ent.MutateFunc(func(ctx context.Context, mutation ent.Mutation) (ent.Value, error) {
+			if m, ok := mutation.(*ent.RelationshipOperationMutation); ok && m.Op() == ent.OpCreate {
+				if key, _ := m.OperationKey(); key == storedKey {
+					denialInsert <- struct{}{}
+				}
+			}
+			return next.Mutate(ctx, mutation)
+		})
+	})
+	contender := make(chan outcome, 1)
+	go func() {
+		result, err := service.ConfirmFirstJoin(ctx, alpha, member.ID, alphaPreview.Fingerprint, contested)
+		contender <- outcome{result, err}
+	}()
+	select {
+	case <-denialInsert:
+	case got := <-contender:
+		t.Fatalf("no visible receipt must not settle the request: %#v, %v", got.result, got.err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("refusal did not reach durable key arbitration")
+	}
+	if _, err := service.FirstJoinReceipt(ctx, alpha, contested); !ent.IsNotFound(err) {
+		t.Fatalf("uncommitted result was returned as terminal: %v", err)
+	}
+	if err := uncommitted.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case got := <-contender:
+		if got.err != nil || got.result == nil || got.result.Status != "completed" {
+			t.Fatalf("the committed original must win arbitration: %#v, %v", got.result, got.err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("refusal did not read the committed original")
+	}
+	denied := uuid.NewString()
+	if _, err := service.ConfirmFirstJoin(ctx, alpha, member.ID, alphaPreview.Fingerprint, denied); !errors.Is(err, relayplanning.ErrFirstJoinNotAdmitted) {
+		t.Fatalf("uncontested refusal must establish a durable result: %v", err)
+	}
+	upstream.subscriptions = allSubscriptions
+	if result, err := service.ConfirmFirstJoin(ctx, alpha, member.ID, alphaPreview.Fingerprint, denied); err != nil || result == nil || result.Status != "not_admitted" {
+		t.Fatalf("a durable refusal cannot be admitted by a later same-key request: %#v, %v", result, err)
+	}
+
 	start := make(chan struct{})
 	race := make(chan outcome, 2)
 	compete := func(target relayplanning.RepresentativeAccountPoolRequest, preview relayplanning.FirstJoinPreview) {

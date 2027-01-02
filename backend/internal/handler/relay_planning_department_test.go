@@ -48,6 +48,7 @@ func TestReplanDepartmentConfirmation(t *testing.T) {
 		{"destination renamed", false, "rename", 200},
 		{"destination renamed with join", true, "rename", 200},
 		{"administrator demoted after review", true, "admin-revoked", 403},
+		{"administrator demoted before a department-only save", false, "admin-revoked", 403},
 		{"correct unavailable source", false, "source", 200},
 		{"cross-department join", true, "none", 200},
 		{"preexistingMissing", false, "missing", 409},
@@ -101,7 +102,6 @@ func TestReplanDepartmentConfirmation(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newRelayPlanningRenewalExecutionFixture(t)
 			ctx, p := f.ctx, f.provider
-			f.client.User.UpdateOneID(f.dana.ID).SetRole("admin").SaveX(ctx)
 			source, run := createRelayPlanningHandlerDirectory(t, ctx, f.client, "dept-renewal")
 			target := f.client.DirectoryDepartment.Create().SetExternalID("child").SetName("Department Renewal").SetPath("synthetic/child").SetSourceID(source.ID).SetLastSeenRunID(run.ID).SaveX(ctx)
 			old := f.client.DirectoryDepartment.Query().AllX(ctx)

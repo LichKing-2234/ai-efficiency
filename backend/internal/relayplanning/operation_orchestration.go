@@ -288,15 +288,23 @@ func staleLocalAdmission(plan *Plan, difference string) error {
 	return &StalePlanError{ExpectedFingerprint: plan.RelationshipFingerprint, Differences: []string{difference}}
 }
 
+func checkCurrentPlanningAdmin(ctx context.Context, client *ent.Client, req ExecuteRequest) error {
+	if !req.RequireCurrentAdmin {
+		return nil
+	}
+	if err := client.LockRelayMembers(ctx, req.InitiatedByUserID); err != nil {
+		return err
+	}
+	actor, err := client.User.Get(ctx, req.InitiatedByUserID)
+	if ent.IsNotFound(err) || err == nil && actor.Role != user.RoleAdmin {
+		return ErrRepresentativeAccountScope
+	}
+	return err
+}
+
 func checkReviewedPlanningAdmission(ctx context.Context, client *ent.Client, mappings []Mapping, plan *Plan, req ExecuteRequest) error {
-	if req.RequireCurrentAdmin {
-		actor, err := client.User.Get(ctx, req.InitiatedByUserID)
-		if ent.IsNotFound(err) || err == nil && actor.Role != user.RoleAdmin {
-			return ErrRepresentativeAccountScope
-		}
-		if err != nil {
-			return err
-		}
+	if err := checkCurrentPlanningAdmin(ctx, client, req); err != nil {
+		return err
 	}
 	if plan.reviewedProviderVersion > 0 {
 		if err := client.LockRelayProviderVersion(ctx, plan.ProviderID); err != nil {

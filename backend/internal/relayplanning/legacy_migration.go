@@ -12,6 +12,7 @@ import (
 	"github.com/ai-efficiency/backend/ent/relationshipoperation"
 	"github.com/ai-efficiency/backend/ent/relationshipoperationattempt"
 	"github.com/ai-efficiency/backend/ent/relationshipoperationmapping"
+	"github.com/ai-efficiency/backend/ent/relationshipoperationstep"
 	"github.com/ai-efficiency/backend/ent/relaygroupmapping"
 )
 
@@ -246,6 +247,55 @@ func reconstructLegacyBaseline(mapping Mapping, members map[int]legacyMemberInte
 		}
 	}
 	return baseline
+}
+
+// Link verified legacy effects to their original failed member markers. The
+// mapping-wide "operation" entry will be overwritten by this save and later
+// planning writes, so it cannot keep this member's historical identity.
+func preserveLegacyMemberSettlements(ctx context.Context, client *ent.Client, op *ent.RelationshipOperation, mappingID int, steps []*ent.RelationshipOperationStep, state map[string]map[string]string) error {
+	if !strings.HasPrefix(op.OperationKey, fmt.Sprintf("legacy-migration:%d:", mappingID)) {
+		return nil
+	}
+	var original struct {
+		Mappings []Mapping `json:"mappings"`
+	}
+	if err := decodeJSONMap(op.BaselineSnapshot, &original); err != nil {
+		return err
+	}
+	if len(original.Mappings) != 1 || original.Mappings[0].ID != mappingID {
+		return nil
+	}
+	before := original.Mappings[0].OperationState
+	current, err := client.RelayGroupMapping.Get(ctx, mappingID)
+	if err != nil {
+		return err
+	}
+	intentHash := before["operation"]["intent_hash"]
+	if intentHash == "" || current.OperationState["operation"]["intent_hash"] != intentHash {
+		return nil
+	}
+	for _, step := range steps {
+		localID := intPointerValue(step.LocalUserID)
+		if step.RelationshipType != "managed_member" || localID <= 0 ||
+			step.StepKey != fmt.Sprintf("legacy:member:%d:intent", localID) ||
+			step.Lifecycle != relationshipoperationstep.LifecycleReadbackVerified {
+			continue
+		}
+		key := fmt.Sprintf("member:%d", localID)
+		marker := current.OperationState[key]
+		if !operationStateNeedsRetry(current.OperationState, key) || marker["step_identity"] == "" ||
+			marker["step_identity"] != before[key]["step_identity"] {
+			continue
+		}
+		settled := make(map[string]string, len(marker)+1)
+		for k, v := range marker {
+			settled[k] = v
+		}
+		settled["settled_legacy_operation"] = op.OperationKey
+		settled["settled_legacy_step"] = marker["step_identity"]
+		state[key] = settled
+	}
+	return nil
 }
 
 func legacyRemovedUserIDs(state map[string]map[string]string) []int {

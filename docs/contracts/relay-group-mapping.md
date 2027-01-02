@@ -1327,8 +1327,11 @@ writing to Relay. The UI displays completed only after the verified
 relationship and saved roster have a committed receipt. A missing receipt
 allows explicit reconciliation using the original reviewed intent and key.
 If confirmation is refused before admission, AE reads the exact original
-intent's receipt before returning `not_admitted`. The interface releases the
-form on this confirmed result and retains the key when the outcome is unknown.
+intent's receipt. AE returns `not_admitted` only after a terminal refusal owns
+the same unique operation key as an admission would. This receipt has no
+Mapping ownership or Relay effect. If another confirmation owns the key, AE
+uses that confirmation's exact receipt when available. The interface releases
+the form on a confirmed refusal and retains the key when the outcome is unknown.
 
 The switch defaults off. Before enabling it, the operator must confirm that
 all instances capable of member writes implement the shared admission guard,

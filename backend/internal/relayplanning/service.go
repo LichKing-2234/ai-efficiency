@@ -4703,7 +4703,7 @@ func (s *Service) ExecuteReplan(ctx context.Context, mappingID int, req ExecuteR
 		if err := s.verifyMergeScope(ctx, plan, false, nil); err != nil {
 			return nil, err
 		}
-		return s.persistDepartmentMigration(ctx, mapping, plan, req.OperationKey)
+		return s.persistDepartmentMigration(ctx, mapping, plan, req)
 	}
 	if isZeroChangeReplan(*mapping, plan, req) {
 		return &ExecutionResult{Plan: plan, Groups: []GroupResult{}, Accounts: []AccountResult{}, Members: []MemberResult{}, Mappings: []MappingPersistenceResult{{MappingID: mapping.ID, Role: "destination", Status: "unchanged"}}, Mapping: mapping}, nil
@@ -5195,23 +5195,24 @@ func containsInt(items []int, target int) bool {
 
 func atoiOrZero(value string) int { parsed, _ := strconv.Atoi(value); return parsed }
 
-func (s *Service) persistDepartmentMigration(ctx context.Context, mapping *Mapping, plan *Plan, operationKey string) (*ExecutionResult, error) {
+func (s *Service) persistDepartmentMigration(ctx context.Context, mapping *Mapping, plan *Plan, req ExecuteRequest) (*ExecutionResult, error) {
 	tx, err := s.client.Tx(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("start department migration transaction: %w", err)
 	}
-	if err := checkDepartmentChange(ctx, tx.Client(), plan, 0); err != nil {
-		_ = tx.Rollback()
+	defer tx.Rollback()
+	if err := checkCurrentPlanningAdmin(ctx, tx.Client(), req); err != nil {
 		return nil, err
 	}
-	state := executionState(operationKey, nil, nil)
+	if err := checkDepartmentChange(ctx, tx.Client(), plan, 0); err != nil {
+		return nil, err
+	}
+	state := executionState(req.OperationKey, nil, nil)
 	resultMapping, saveErr := saveReplannedMappingWithClient(ctx, tx.Client(), mapping, plan, append([]int64(nil), mapping.GroupIDs...), state)
 	if saveErr != nil {
-		_ = tx.Rollback()
 		return nil, &MappingPersistenceError{Cause: saveErr, Results: []MappingPersistenceResult{{MappingID: mapping.ID, Role: "destination", Status: "failed", Error: saveErr.Error()}}}
 	}
 	if commitErr := tx.Commit(); commitErr != nil {
-		_ = tx.Rollback()
 		return nil, &MappingPersistenceError{Cause: commitErr, Results: []MappingPersistenceResult{{MappingID: mapping.ID, Role: "destination", Status: "failed", Error: commitErr.Error()}}}
 	}
 	return &ExecutionResult{Plan: plan, Mappings: []MappingPersistenceResult{{MappingID: resultMapping.ID, Role: "destination", Status: "succeeded"}}, Mapping: resultMapping}, nil
@@ -7884,6 +7885,10 @@ func operationStatus(state map[string]map[string]string) string {
 	}
 	for key, entry := range state {
 		if key == "operation" {
+			continue
+		}
+		if strings.HasPrefix(key, "member:") && entry["settled_legacy_operation"] != "" &&
+			entry["settled_legacy_step"] != "" && entry["settled_legacy_step"] == entry["step_identity"] {
 			continue
 		}
 		if entry["error"] != "" || entry["status"] == "failed" || entry["subscription"] == "failed" || entry["source_removal"] == "failed" {

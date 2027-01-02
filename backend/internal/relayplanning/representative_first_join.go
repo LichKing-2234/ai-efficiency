@@ -23,6 +23,7 @@ import (
 
 const firstJoinAction = "representative_first_join"
 const firstJoinStep = "representative:first-join"
+const firstJoinDenial = "representative_first_join_not_admitted"
 
 var (
 	ErrFirstJoinInvalid     = errors.New("enter an exact AE email or local user ID")
@@ -122,7 +123,12 @@ func checkFirstJoinMember(ctx context.Context, client *ent.Client, userID int) e
 func legacyMemberRetrySettled(ctx context.Context, client *ent.Client, mapping *ent.RelayGroupMapping, userID int, stateKey string) (bool, error) {
 	intentHash := mapping.OperationState["operation"]["intent_hash"]
 	stepIdentity := mapping.OperationState[stateKey]["step_identity"]
-	if intentHash == "" || stepIdentity == "" {
+	settledKey := mapping.OperationState[stateKey]["settled_legacy_operation"]
+	if settledKey == "" && intentHash == "" {
+		// Previously promoted rows may only retain the successful operation key.
+		settledKey = mapping.OperationState["operation"]["key"]
+	}
+	if (intentHash == "" && settledKey == "") || stepIdentity == "" {
 		return false, nil
 	}
 	steps, err := client.RelationshipOperationStep.Query().Where(
@@ -155,7 +161,10 @@ func legacyMemberRetrySettled(ctx context.Context, client *ent.Client, mapping *
 			return false, fmt.Errorf("read legacy member retry evidence: %w", err)
 		}
 		for _, before := range original.Mappings {
-			if before.ID == mapping.ID && before.OperationState["operation"]["intent_hash"] == intentHash &&
+			sameOperation := before.OperationState["operation"]["intent_hash"] != "" &&
+				((settledKey != "" && op.OperationKey == settledKey) ||
+					(settledKey == "" && before.OperationState["operation"]["intent_hash"] == intentHash))
+			if sameOperation && before.ID == mapping.ID &&
 				before.OperationState[stateKey]["step_identity"] == stepIdentity {
 				return true, nil
 			}
@@ -415,7 +424,7 @@ func (s *Service) FirstJoinReceipt(ctx context.Context, req RepresentativeAccoun
 	}
 	op, err := s.client.RelationshipOperation.Query().Where(relationshipoperation.OperationKeyEQ(key),
 		relationshipoperation.InitiatedByUserIDEQ(req.ActorID),
-		relationshipoperation.HasStepsWith(relationshipoperationstep.ActionEQ(firstJoinAction))).Only(ctx)
+		relationshipoperation.HasStepsWith(relationshipoperationstep.ActionIn(firstJoinAction, firstJoinDenial))).Only(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -425,13 +434,16 @@ func (s *Service) FirstJoinReceipt(ctx context.Context, req RepresentativeAccoun
 		status = "completed"
 	case relationshipoperation.LifecycleRestored:
 		status = "rejected"
+		if stringValue(op.TerminalResult["status"]) == "not_admitted" {
+			status = "not_admitted"
+		}
 	}
 	return &FirstJoinResult{OperationKey: operationKey, Status: status}, nil
 }
 
 func (s *Service) loadFirstJoinIntent(ctx context.Context, key string, userID int, fingerprint string) (*ent.RelationshipOperation, *firstJoinIntent, error) {
 	op, err := s.client.RelationshipOperation.Query().Where(relationshipoperation.OperationKeyEQ(key),
-		relationshipoperation.HasStepsWith(relationshipoperationstep.ActionEQ(firstJoinAction))).Only(ctx)
+		relationshipoperation.HasStepsWith(relationshipoperationstep.ActionIn(firstJoinAction, firstJoinDenial))).Only(ctx)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -455,12 +467,70 @@ func (s *Service) firstJoinAdmissionFailure(ctx context.Context, req Representat
 	}
 	var busy *ActiveRelationshipOperationError
 	if errors.Is(cause, ErrFirstJoinUnavailable) || errors.Is(cause, ErrFirstJoinAssigned) ||
-		errors.Is(cause, ErrFirstJoinChanged) || errors.Is(cause, ErrFirstJoinDisabled) ||
+		errors.Is(cause, ErrFirstJoinChanged) ||
 		errors.Is(cause, ErrRepresentativeAccountScope) || errors.Is(cause, ErrRepresentativeAccountDraft) ||
 		errors.Is(cause, ErrRepresentativeRenameChanged) || errors.As(cause, &busy) {
-		return nil, errors.Join(ErrFirstJoinNotAdmitted, cause)
+		if err := s.recordFirstJoinDenial(ctx, req, key, userID, fingerprint); err == nil {
+			return nil, errors.Join(ErrFirstJoinNotAdmitted, cause)
+		} else if errors.Is(err, ErrRepresentativeAccountScope) {
+			return nil, cause
+		} else if !ent.IsConstraintError(err) {
+			return nil, err
+		}
+		// A concurrent admission or denial won the unique operation key. Read
+		// its exact intent after the attempted insert has rolled back.
+		if _, _, err := s.loadFirstJoinIntent(ctx, key, userID, fingerprint); err != nil {
+			return nil, err
+		}
+		return s.FirstJoinReceipt(ctx, req, operationKey)
 	}
 	return nil, cause
+}
+
+// A terminal refusal competes for the same durable key as admission, before
+// reporting absence as final. This audit record owns no Mapping and cannot run
+// a Relay or roster mutation. A later request using the key can only read it.
+func (s *Service) recordFirstJoinDenial(ctx context.Context, req RepresentativeAccountPoolRequest, key string, userID int, fingerprint string) error {
+	tx, err := s.client.Tx(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	client := tx.Client()
+	scope, err := resolveRepresentativeGroups(ctx, client, req.ActorID, req.ProviderID)
+	if err != nil {
+		return err
+	}
+	mapping := scope.mappings[representativeGroupKey{req.ProviderID, req.GroupID}]
+	if mapping == nil {
+		return ErrRepresentativeAccountScope
+	}
+	found, err := client.User.Query().Where(user.IDEQ(userID)).Exist(ctx)
+	if err != nil {
+		return err
+	}
+	if !found {
+		return ErrRepresentativeAccountScope
+	}
+	intent := &firstJoinIntent{UserID: userID, ActorID: req.ActorID, ProviderID: req.ProviderID,
+		GroupID: req.GroupID, Platform: mapping.Platform}
+	op, err := client.RelationshipOperation.Create().SetOperationKey(key).SetProviderID(req.ProviderID).
+		SetPlatform(mapping.Platform).SetLifecycle(relationshipoperation.LifecycleRestored).
+		SetBaselineSnapshot(map[string]any{}).SetBaselineFingerprint(jsonFingerprint(map[string]any{})).
+		SetTargetSnapshot(jsonObject(Plan{RepresentativeFirstJoin: intent})).SetTargetFingerprint(fingerprint).
+		SetSupportedDirections([]string{}).SetInitiatedByUserID(req.ActorID).
+		SetTerminalResult(map[string]any{"status": "not_admitted"}).SetCompletedAt(s.currentTime()).Save(ctx)
+	if err != nil {
+		return err
+	}
+	_, err = client.RelationshipOperationStep.Create().SetOperationID(op.ID).SetStepKey(firstJoinStep).
+		SetAction(firstJoinDenial).SetRelationshipType("first_join_decision").SetDirection(relationshipoperationstep.DirectionTarget).
+		SetLocalUserID(userID).SetTargetGroupID(req.GroupID).SetReviewedResourceIds([]int64{}).
+		SetExpectedResult(map[string]any{"status": "not_admitted"}).SetResumeSupported(false).SetRestoreSupported(false).Save(ctx)
+	if err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (s *Service) ConfirmFirstJoin(ctx context.Context, req RepresentativeAccountPoolRequest, userID int, fingerprint, operationKey string) (*FirstJoinResult, error) {

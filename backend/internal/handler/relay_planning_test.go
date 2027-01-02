@@ -1986,7 +1986,7 @@ func newRelayPlanningRenewalExecutionFixture(t *testing.T) *relayPlanningRenewal
 	alice := client.User.Create().SetUsername("renewal-alice").SetEmail("alice@example.com").SetAuthSource("ldap").SetRelayUserID(41).SaveX(ctx)
 	bob := client.User.Create().SetUsername("renewal-bob").SetEmail("bob@example.org").SetAuthSource("ldap").SetRelayUserID(42).SaveX(ctx)
 	carol := client.User.Create().SetUsername("renewal-carol").SetEmail("carol@example.net").SetAuthSource("ldap").SetRelayUserID(43).SaveX(ctx)
-	dana := client.User.Create().SetUsername("renewal-dana").SetEmail("dana@example.edu").SetAuthSource("ldap").SetRelayUserID(44).SaveX(ctx)
+	dana := client.User.Create().SetUsername("renewal-dana").SetEmail("dana@example.edu").SetAuthSource("ldap").SetRole("admin").SetRelayUserID(44).SaveX(ctx)
 	mapping := client.RelayGroupMapping.Create().SetProviderID(providerConfig.ID).SetDepartmentExternalID("dept-renewal").SetDepartmentName("Department Renewal").SetPlatform("openai").SetTemplateGroupID(10).SetGroupIds([]int64{101, 102, 103, 104}).SetMemberAssignments(map[string]int64{fmt.Sprint(alice.ID): 101, fmt.Sprint(bob.ID): 102, fmt.Sprint(carol.ID): 103, fmt.Sprint(dana.ID): 104}).SaveX(ctx)
 	provider := &relayPlanningSearchProvider{
 		users: map[int64]*relay.User{
