@@ -59,7 +59,10 @@ func (p *repairProvider) CreateRepairSubscription(ctx context.Context, user, gro
 
 func newRepairFixture(t *testing.T) (*memberSourceFixture, *repairProvider) {
 	t.Helper()
-	f := newMemberSourceFixture(t)
+	return seedRepairFixture(newMemberSourceFixture(t))
+}
+
+func seedRepairFixture(f *memberSourceFixture) (*memberSourceFixture, *repairProvider) {
 	p := &repairProvider{replanRetryProvider: f.provider}
 	for id, u := range p.relayUsers {
 		u.Status = "active"

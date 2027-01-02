@@ -428,8 +428,22 @@ func (h *RelayPlanningHandler) Replan(c *gin.Context) {
 		pkg.Error(c, http.StatusBadRequest, "invalid replan request")
 		return
 	}
+	if actor := appauth.GetUserContext(c); actor != nil {
+		req.InitiatedByUserID = actor.UserID
+	}
 	plan, err := h.service.PreviewReplan(c.Request.Context(), id, req)
 	if err != nil {
+		if errors.Is(err, relayplanning.ErrDepartmentOwnershipForbidden) {
+			pkg.Error(c, http.StatusForbidden, err.Error())
+			return
+		}
+		if req.DepartmentOwnershipOnly {
+			var readError *relayplanning.InspectionReadError
+			if !errors.As(err, &readError) {
+				pkg.Error(c, http.StatusServiceUnavailable, "读取部门或方案失败，请重新检查。")
+				return
+			}
+		}
 		pkg.Error(c, http.StatusUnprocessableEntity, err.Error())
 		return
 	}
@@ -455,6 +469,17 @@ func (h *RelayPlanningHandler) ReplanExecute(c *gin.Context) {
 	}
 	result, err := h.service.ExecuteReplan(c.Request.Context(), id, req)
 	if err != nil {
+		if errors.Is(err, relayplanning.ErrDepartmentOwnershipForbidden) {
+			pkg.Error(c, http.StatusForbidden, err.Error())
+			return
+		}
+		if req.DepartmentOwnershipOnly {
+			var stale *relayplanning.StalePlanError
+			if !errors.As(err, &stale) {
+				pkg.Error(c, http.StatusServiceUnavailable, "暂时无法确认归属保存结果，请重新检查当前归属。")
+				return
+			}
+		}
 		writeRelayPlanningExecutionError(c, err)
 		return
 	}

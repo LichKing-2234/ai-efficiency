@@ -731,6 +731,8 @@ function repairTreeIssue(mapping: RelayPlanningMapping, group?: { id: number; na
 // unsaved edits, including queued transfers between other mappings.
 const repairDraftPending = computed(() => treeHasPlanChanges.value
 	|| pendingTransfers.value.length > 0 || pendingAccountTransfers.value.length > 0)
+const repairDepartmentIssue = computed(() => treeIssueMapping.value?.alignment_differences
+	?.some(message => /^department .+ is unavailable$/.test(message)) ?? false)
 
 // Only use Mapping messages for issues not covered by the fresh subscription
 // inspection. In particular, "instead of" does not prove the target is absent.
@@ -744,7 +746,7 @@ const repairAdvisories = computed(() => {
 		if (/^(unmanaged (relay )?member |member .* is subscribed to target group |mapping member .* is missing from target group )/.test(raw)) return []
 		if (raw === 'Account relationship readback is unavailable') return ['无法读取 Relay 账号绑定。请先检查 Relay 连接，再刷新分组映射。']
 		const reason = translateWarning(raw)
-		if (raw.startsWith('department ')) return [reason + '。' + t('relayPlanning.departmentHelp')]
+		if (raw.startsWith('department ')) return []
 		if (raw.includes('group') || raw.startsWith('relay groups unavailable')) return [reason + '。请在 Relay 核对分组是否存在且可用，再刷新分组映射。']
 		if (raw.includes('multiple mappings')) return [reason + '。多方案分配本身无需修复。']
 		return [reason]
@@ -752,6 +754,27 @@ const repairAdvisories = computed(() => {
 })
 
 type RepairOutcome = 'applied' | 'refresh' | 'repair-unknown'
+
+async function refreshTreeOwnership(departmentID: string, saved?: RelayPlanningMapping) {
+	const opened = treeIssueMapping.value
+	if (!opened || pageExpired()) return
+	if (saved) {
+		const updated = { ...opened, department_id: saved.department_id, department_name: saved.department_name,
+			baseline_revision: saved.baseline_revision, updated_at: saved.updated_at }
+		mappings.value = mappings.value.map(mapping => mapping.id === saved.id ? updated : mapping)
+		treeIssueMapping.value = updated
+	}
+	invalidateTreePrefetch()
+	const read = await loadMappings({ full: true, refresh: true }).catch(() => null)
+	if (pageExpired() || treeIssueMapping.value?.id !== opened.id) return
+	const latest = read !== null && mappings.value.find(mapping => mapping.id === opened.id)
+	if (latest && latest.department_id === departmentID) treeIssueMapping.value = latest
+}
+
+function closeTreeRepair() {
+	treeIssueMapping.value = null
+	reconcileOpenTree(false)
+}
 
 async function finishTreeRepair(result: RepairOutcome, message: string, mapping = treeIssueMapping.value) {
 	treeIssueMapping.value = null
@@ -2662,7 +2685,7 @@ const recoveryUnavailable = computed(() => {
 const repairUnavailable = computed(() => {
 	const opened = treeIssueMapping.value
 	const latest = currentReviewMapping(opened)
-	return !latest || latest.alignment !== 'drifted' || containmentMode(latest) !== 'none'
+	return !latest || latest.alignment === 'operating' || containmentMode(latest) !== 'none'
 		|| (latest.shared_member_ids ?? []).join() !== (opened?.shared_member_ids ?? []).join()
 		|| (latest.unknown_subscription_member_ids ?? []).join() !== (opened?.unknown_subscription_member_ids ?? []).join()
 })
@@ -3495,7 +3518,9 @@ onBeforeUnmount(() => {
         :draft-pending="repairDraftPending"
         :unavailable="repairUnavailable"
         :advisories="repairAdvisories"
-        @close="treeIssueMapping = null"
+        :department-issue="repairDepartmentIssue"
+        @ownership-changed="refreshTreeOwnership"
+        @close="closeTreeRepair"
         @finish="finishTreeRepair"
       />
 

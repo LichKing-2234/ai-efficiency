@@ -2,6 +2,7 @@ package relayplanning
 
 import (
 	"context"
+	dbsql "database/sql"
 	"fmt"
 	"slices"
 	"strconv"
@@ -11,8 +12,32 @@ import (
 	"github.com/ai-efficiency/backend/ent"
 	"github.com/ai-efficiency/backend/ent/relationshipoperationmapping"
 	"github.com/ai-efficiency/backend/ent/relaygroupmapping"
+	"github.com/ai-efficiency/backend/ent/relayprovider"
 	"github.com/ai-efficiency/backend/internal/relay"
 )
+
+// Serialize the short local transactions that can claim a department for a
+// Provider. Ordinary planning retains its per-Platform conflict rules.
+func lockPlanningProvider(ctx context.Context, client *ent.Client, providerID int) error {
+	_, err := client.RelayProvider.Query().Where(relayprovider.IDEQ(providerID),
+		func(q *sql.Selector) { q.ForUpdate() }).Select(relayprovider.FieldID).Only(ctx)
+	if err != nil {
+		return fmt.Errorf("lock Relay planning provider: %w", err)
+	}
+	return nil
+}
+
+func (s *Service) beginMappingWrite(ctx context.Context, providerID int) (*ent.Tx, error) {
+	tx, err := s.client.BeginTx(ctx, &dbsql.TxOptions{Isolation: dbsql.LevelReadCommitted})
+	if err != nil {
+		return nil, err
+	}
+	if err := lockPlanningProvider(ctx, tx.Client(), providerID); err != nil {
+		_ = tx.Rollback()
+		return nil, err
+	}
+	return tx, nil
+}
 
 // A missing destination is itself a reviewed fact. Never discover and merge a
 // new destination implicitly at promotion. Directory labels are not identity.

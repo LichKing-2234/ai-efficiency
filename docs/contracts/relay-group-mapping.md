@@ -1168,6 +1168,46 @@ After confirmation the tree reloads server facts. The mapping may still
 have differences if the operator selected only some items. Failure to read
 the current state keeps a visible message and a read-only refresh action.
 
+When the tree reports a department issue, the repair dialog can recheck the
+saved department in the latest successful full-company directory snapshot.
+Unavailable or inconclusive directory reads can be retried. If the exact
+saved department ID is present, the dialog rechecks subscriptions in place.
+The saved name and ID remain visible if the old directory path is unavailable.
+The subscription review stays available when the directory is unavailable or
+the old ID is absent. It retains the same Relay relationship and selection
+checks for any explicit subscription repair.
+
+For an absent saved ID, the administrator may select a different department
+and review its directory path and ID, the retained plan, its groups, assigned
+members, saved account configuration, actual Relay account bindings, and the
+Relay subscriptions visible for those groups. An unverified Relay member
+identity leaves its subscriptions unknown and excludes those subscription
+rows from the review.
+The preview flags members with unknown, multiple or out-of-scope directory
+memberships for manual review. Other eligible directory users appear as
+candidates. A destination with another plan on the same Relay provider blocks
+confirmation and shows the affected plans. Active operations and shared
+managed assignments block the change.
+
+The dialog uses the administrator Replan preview and confirmation endpoints
+with `department_ownership_only`. Confirmation requires the reviewed
+fingerprint and rechecks the administrator's persisted role, current directory
+snapshot and exact IDs, source and destination plans, ownership and live Relay
+facts. A changed review receives a stale-plan conflict. Ordinary planning,
+Rebind and ownership recovery use the same Provider row lock for local writes
+that can claim a department. Ownership-only Confirm observes earlier commits
+after taking the lock. Ordinary planning still permits separate plans by
+Platform and keeps its own same-Platform collision or merge rules. The short local
+transaction updates the same plan's department ID and name, retains its
+department history, and advances its baseline revision. It preserves its
+groups, assignments and account configuration and performs zero Relay writes.
+The group representative endpoints grant their existing group-scoped
+permissions. Sending the save confirmation invalidates any earlier subscription
+check. After saving, the dialog starts a fresh check and reports its outcome
+separately. The dialog keeps the save receipt visible when another
+operation temporarily blocks that check. A lost save response offers read-only
+reconciliation.
+
 ## Mapping Renewal
 
 `Renew Subscriptions` is an explicit read-only Preview plus final Confirm. It

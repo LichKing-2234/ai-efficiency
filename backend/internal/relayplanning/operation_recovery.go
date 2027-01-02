@@ -841,7 +841,7 @@ func (s *Service) promoteRecoveryTarget(ctx context.Context, operation *ent.Rela
 	if err := s.verifyMergeScope(ctx, &plan, false, nil); err != nil {
 		return err
 	}
-	tx, err := s.client.Tx(dbCtx)
+	tx, err := s.beginMappingWrite(dbCtx, operation.ProviderID)
 	if err != nil {
 		return err
 	}
