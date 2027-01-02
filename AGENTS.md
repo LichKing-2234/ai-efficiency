@@ -165,6 +165,7 @@ ai-efficiency/
 
 ## Testing
 
+- 核对 PR 和 `main` 的 CI 时，先看[纯文档检查范围](docs/contracts/release-units.md#documentation-only-ci)。摘要为 `Docs only` 时报告文档校验通过、构建和测试已跳过。
 - 后端单元测试：`cd backend && go test ./...`
 - ae-cli 默认测试：`cd ae-cli && go test ./...`
 - 前端单元测试：`cd frontend && npm test`
@@ -173,6 +174,7 @@ ai-efficiency/
 
 ## Release Units
 
+- 预发验收、生产发布或遇到权限和排期问题时，先看[发布授权与协调](deploy/ae-delivery.md#发布授权与协调)。按已有授权和实际门禁执行，AE 不要求另行邮件审批。缺项先在当前会话说明，未经用户明确授权不得代为联系他人。
 - 经独立核查和授权的新单可用 [私有控制器](deploy/ae-private-controller.md)。在本公开仓另须按[公开演练合同](deploy/ae-public-controller.md)显式指定 `flow --controller --public-rehearsal` 的独立信任文件。两种策略、费用依据和状态分开。只用同版现场端，公开分支只准带核准的控制文件与可公开代码。四个角色须有不同的原生准入模型。GitHub 只写两条核准的新分支和本单 PR，默认分支只读。合后同一订单仅准在专属本机环境晋级同一制品、独验、恢复和收口。保管原订单、授权、控制器及 v1 日志。无实跑授权不得启动或以测试证据代用。
 - 新单可按[有界自动交付](deploy/ae-flow.md)运行 `deploy/ae-delivery flow`，由它先执行原 `start`，不要重复下单。独立保管订单锚、调度头和 v1 首头，只用原目录及原受信版本续跑。PR 与合后 main 推送分别核四项 CI，另核目标实拉、上版回退和每次操作授权。结果未知只补原件，冲突即停。
 - AE 平台需求按 [交付门禁说明](deploy/ae-delivery.md) 使用受信工具 `deploy/ae-delivery`。**开发前先运行 `start`**，只提供工具指纹、原目标、独立应用检出、拟用起点完整 SHA 和受管及全部实跑观察。保留首条 `head` 和原私有状态目录。构建后以该回执、新证据、延续起点的完整候选提交和制品执行 `plan`。`compare`、`resources` 仅作单项检查。验收按 `claim`、`finish`、`resume` 记录，冲突即停。发布前必须 `merge` 并以两份新证据重新 `gate`。起点可用、离线演练、祖先关系、配额推算和门禁成功均不授予发布权限。

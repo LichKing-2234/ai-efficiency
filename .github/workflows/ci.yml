@@ -47,8 +47,10 @@ jobs:
     env:
       AE_TEST_POSTGRES_DSN: postgres://postgres:postgres@127.0.0.1:5432/postgres?sslmode=disable
     steps:
-      - uses: actions/checkout@v6
+      - &checkout
+        uses: actions/checkout@v6
         with:
+          fetch-depth: 2
           persist-credentials: ${{ env.AE_PUBLIC_REHEARSAL != 'true' }}
       - name: AE checkout ${{ github.sha }} ${{ github.event_name }} ${{ github.event.number || 0 }} ${{ github.event.pull_request.base.sha || github.event.before }} ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
@@ -58,16 +60,26 @@ jobs:
             test "$RUNNER_ENVIRONMENT" = github-hosted
             test "$GITHUB_RUN_ATTEMPT" = 1
           fi
+      # Keep all four required checks and their checkout receipts. Integration
+      # rehearsals use a frozen overlay and must always run every test.
+      - &scope
+        id: scope
+        name: Select checks for main
+        if: github.base_ref == 'main' || github.ref == 'refs/heads/main'
+        run: python3 -IBS test/ci-scope.py >> "$GITHUB_OUTPUT"
       - uses: actions/setup-go@v6
+        if: &full steps.scope.outputs.docs_only != 'true'
         with:
           go-version-file: backend/go.mod
           check-latest: false
           cache: ${{ env.AE_PUBLIC_REHEARSAL != 'true' }}
           cache-dependency-path: backend/go.sum
       - name: Test backend
+        if: *full
         working-directory: backend
         run: go test ./...
       - name: Race test Relay Planning delivery safety
+        if: *full
         working-directory: backend
         run: go test -race ./internal/relayplanning -run '^TestPhase2' -count=1
 
@@ -81,9 +93,7 @@ jobs:
          !github.event.repository.private && startsWith(github.ref_name, 'ae-rehearsal/'))))
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
-        with:
-          persist-credentials: ${{ env.AE_PUBLIC_REHEARSAL != 'true' }}
+      - *checkout
       - name: AE checkout ${{ github.sha }} ${{ github.event_name }} ${{ github.event.number || 0 }} ${{ github.event.pull_request.base.sha || github.event.before }} ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
           test "$(git rev-parse --verify HEAD)" = "$GITHUB_SHA"
@@ -92,16 +102,20 @@ jobs:
             test "$RUNNER_ENVIRONMENT" = github-hosted
             test "$GITHUB_RUN_ATTEMPT" = 1
           fi
+      - *scope
       - uses: actions/setup-go@v6
+        if: *full
         with:
           go-version-file: ae-cli/go.mod
           check-latest: false
           cache: ${{ env.AE_PUBLIC_REHEARSAL != 'true' }}
           cache-dependency-path: ae-cli/go.sum
       - name: Test ae-cli
+        if: *full
         working-directory: ae-cli
         run: go test ./...
       - name: E2E ae-cli discover
+        if: *full
         working-directory: ae-cli
         run: |
           go build -o /tmp/ae-cli-e2e .
@@ -117,9 +131,7 @@ jobs:
          !github.event.repository.private && startsWith(github.ref_name, 'ae-rehearsal/'))))
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
-        with:
-          persist-credentials: ${{ env.AE_PUBLIC_REHEARSAL != 'true' }}
+      - *checkout
       - name: AE checkout ${{ github.sha }} ${{ github.event_name }} ${{ github.event.number || 0 }} ${{ github.event.pull_request.base.sha || github.event.before }} ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
           test "$(git rev-parse --verify HEAD)" = "$GITHUB_SHA"
@@ -128,19 +140,24 @@ jobs:
             test "$RUNNER_ENVIRONMENT" = github-hosted
             test "$GITHUB_RUN_ATTEMPT" = 1
           fi
+      - *scope
       - uses: actions/setup-node@v6
+        if: *full
         with:
           node-version: '20.20.2'
           cache: ${{ env.AE_PUBLIC_REHEARSAL != 'true' && 'npm' || '' }}
           package-manager-cache: ${{ env.AE_PUBLIC_REHEARSAL != 'true' }}
           cache-dependency-path: frontend/package-lock.json
       - name: Install frontend dependencies
+        if: *full
         working-directory: frontend
         run: npm ci
       - name: Test frontend
+        if: *full
         working-directory: frontend
         run: npm test
       - name: Build frontend
+        if: *full
         working-directory: frontend
         run: npm run build:measure
 
@@ -154,9 +171,7 @@ jobs:
          !github.event.repository.private && startsWith(github.ref_name, 'ae-rehearsal/'))))
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
-        with:
-          persist-credentials: ${{ env.AE_PUBLIC_REHEARSAL != 'true' }}
+      - *checkout
       - name: AE checkout ${{ github.sha }} ${{ github.event_name }} ${{ github.event.number || 0 }} ${{ github.event.pull_request.base.sha || github.event.before }} ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
           test "$(git rev-parse --verify HEAD)" = "$GITHUB_SHA"
@@ -165,11 +180,24 @@ jobs:
             test "$RUNNER_ENVIRONMENT" = github-hosted
             test "$GITHUB_RUN_ATTEMPT" = 1
           fi
+      - *scope
       - name: Validate documentation path policy
-        run: bash test/documentation-path-policy-test.sh
+        env:
+          DOCS_ONLY: ${{ steps.scope.outputs.docs_only }}
+        run: |
+          bash test/documentation-path-policy-test.sh
+          if [[ "$DOCS_ONLY" == true ]]; then
+            echo "**Docs only.** Documentation policy passed. Build and test suites were skipped." >> "$GITHUB_STEP_SUMMARY"
+          fi
       - name: Validate release workflow contracts
-        run: bash test/release-workflow-contract-test.sh
+        if: *full
+        run: |
+          bash test/release-workflow-contract-test.sh
+          if [[ "${GITHUB_BASE_REF:-$GITHUB_REF_NAME}" == main ]]; then
+            python3 -IBS test/ci-scope-test.py
+          fi
       - name: Test AE delivery gates and complete local flow offline
+        if: *full
         env:
           GIT_ALLOW_PROTOCOL: ''
           GIT_NO_LAZY_FETCH: '1'
@@ -192,6 +220,7 @@ jobs:
             grep -E '^test_linked_foreground_.*test_goal_link\.LinkedIntake\.test_linked_foreground_.* ok$' "$RUNNER_TEMP/ae-intake.log"
           fi
       - name: Verify frozen AE delivery controls and targeted mutations offline
+        if: *full
         env:
           GIT_ALLOW_PROTOCOL: ''
           GIT_NO_LAZY_FETCH: '1'
@@ -199,17 +228,20 @@ jobs:
           GIT_TERMINAL_PROMPT: '0'
           GIT_CONFIG_NOSYSTEM: '1'
           GIT_CONFIG_GLOBAL: /dev/null
-          AE_TOOL: 'sha256:2d6642622f502725302c87a24074351d9fac7386e1ba3a210913f34d8da49ef7'
+          AE_TOOL: 'sha256:9a6f5992125714622b3e5675a1e94cfd292a3c0207faaada49d5786a9c2b3c82'
           AE_CRITERIA: 'sha256:d1ef135729a5ca11c87299f9ddd5e182fa1737c3e8ecdde6f3cc9100943d8605'
         run: |
           tree="$(git -c core.fsmonitor=false rev-parse --verify 'HEAD^{tree}')"
           deploy/ae-delivery assure --offline --commit "$GITHUB_SHA" --tree "$tree" \
             --tool "$AE_TOOL" --criteria "$AE_CRITERIA"
       - name: Validate PowerShell installer
+        if: *full
         run: pwsh -NoProfile -File ae-cli/test/install-ps1-test.ps1
       - name: Validate deploy shell script
+        if: *full
         run: bash -n deploy/docker-deploy.sh
       - name: Validate compose configs
+        if: *full
         run: |
           validate_compose() {
             local compose_file="$1"
@@ -229,6 +261,8 @@ jobs:
           validate_compose deploy/docker-compose.yml
           validate_compose deploy/docker-compose.external.yml
       - name: Test docker bootstrap script
+        if: *full
         run: bash deploy/test/docker-deploy-bootstrap-test.sh
       - name: Test Dockerfile multi-arch build contract
+        if: *full
         run: bash deploy/test/dockerfile-multiarch-test.sh

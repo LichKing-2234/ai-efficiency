@@ -291,7 +291,7 @@ def verify_workflow(raw, source, expected):
         require(raw.count(literal) == 1, "wrong-ci-workflow")
         raw = raw.replace(literal, name.encode())
     # Exclude only the two checked pins above to avoid a self-referential tool hash.
-    require(sha256(raw) == "sha256:a865aac89ca3b505e9cd9c2139e3e6bda981a1dfd394ca523647720473022b29", "wrong-ci-workflow")
+    require(sha256(raw) == "sha256:43fdad3d253b512d8a792a9ebf8f271b33e75201a6319b34cf68bca23ed8a3c7", "wrong-ci-workflow")
 
 
 def publication(ctx, head, tree):
