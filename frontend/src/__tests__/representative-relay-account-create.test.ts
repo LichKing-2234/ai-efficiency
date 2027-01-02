@@ -1,4 +1,5 @@
 import { flushPromises, mount } from '@vue/test-utils'
+import { createPinia } from 'pinia'
 import { beforeEach, expect, it, vi } from 'vitest'
 import {
   confirmRepresentativeRelayRename,
@@ -34,6 +35,7 @@ const pool = {
 const mountView = (planning = false) => mount(RepresentativeRelayAccountsView, {
   props: { planning },
   global: {
+    plugins: [createPinia()],
     stubs: {
       AppLayout: { template: '<main><slot /></main>' },
       ElSelect: true,
@@ -87,10 +89,12 @@ it('reloads the selected group when switching from its accounts page to its plan
     expect(getRepresentativeRelayPlan).toHaveBeenCalledExactlyOnceWith(group)
     expect(view.text()).toContain('fixture-planned-member')
     expect(view.text()).toContain('Rename this group')
+    expect(view.find('input[placeholder="Exact AE email or local user ID"]').exists()).toBe(true)
     await view.setProps({ planning: false })
     await flushPromises()
     expect(getRepresentativeRelayPool).toHaveBeenCalledTimes(2)
     expect(view.text()).not.toContain('fixture-planned-member')
+    expect(view.find('input[placeholder="Exact AE email or local user ID"]').exists()).toBe(false)
   } finally {
     view.unmount()
   }
