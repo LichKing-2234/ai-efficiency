@@ -2,6 +2,7 @@ package relayplanning
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"strconv"
@@ -429,14 +430,22 @@ func firstJoinOperationKey(req RepresentativeAccountPoolRequest, operationKey st
 }
 
 func (s *Service) FirstJoinReceipt(ctx context.Context, req RepresentativeAccountPoolRequest, operationKey string) (*FirstJoinResult, error) {
-	if _, err := firstJoinAuthorizedMapping(ctx, s.client, req); err != nil {
+	// Observe the published grant and operation in one snapshot so a later
+	// terminal receipt cannot be paired with authorization read before a revocation.
+	tx, err := s.client.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
+	if err != nil {
+		return nil, fmt.Errorf("start first-join receipt snapshot: %w", err)
+	}
+	defer tx.Rollback()
+	client := tx.Client()
+	if _, err := firstJoinAuthorizedMapping(ctx, client, req); err != nil {
 		return nil, err
 	}
 	key, err := firstJoinOperationKey(req, operationKey)
 	if err != nil {
 		return nil, err
 	}
-	op, err := s.client.RelationshipOperation.Query().Where(relationshipoperation.OperationKeyEQ(key),
+	op, err := client.RelationshipOperation.Query().Where(relationshipoperation.OperationKeyEQ(key),
 		relationshipoperation.InitiatedByUserIDEQ(req.ActorID),
 		relationshipoperation.HasStepsWith(relationshipoperationstep.ActionIn(firstJoinAction, firstJoinDenial))).Only(ctx)
 	if err != nil {
@@ -454,6 +463,9 @@ func (s *Service) FirstJoinReceipt(ctx context.Context, req RepresentativeAccoun
 		if stringValue(op.TerminalResult["status"]) == "not_admitted" {
 			status = "not_admitted"
 		}
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("commit first-join receipt snapshot: %w", err)
 	}
 	return &FirstJoinResult{OperationKey: operationKey, Status: status}, nil
 }

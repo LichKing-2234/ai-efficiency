@@ -14,7 +14,9 @@ import (
 
 	"github.com/ai-efficiency/backend/ent"
 	"github.com/ai-efficiency/backend/ent/directorydepartment"
+	"github.com/ai-efficiency/backend/ent/relationshipoperation"
 	"github.com/ai-efficiency/backend/ent/relationshipoperationmapping"
+	"github.com/ai-efficiency/backend/ent/relaygroupmapping"
 	"github.com/ai-efficiency/backend/internal/auth"
 	"github.com/ai-efficiency/backend/internal/relay"
 	"github.com/ai-efficiency/backend/internal/relayplanning"
@@ -237,13 +239,22 @@ func TestRepresentativeFirstJoin(t *testing.T) {
 		t.Fatalf("reauthorized actor must see the original rejection: %#v, %v", rejected, err)
 	}
 
-	// Lose the second read (after persisting the admission) for the winner.
-	upstream.unavailableAt.Store(upstream.reads.Load() + 2)
+	// Finish the preview before arming the failure on Confirm's post-admission read.
 	alphaPreview = lookup(alpha)
 	key := alphaPreview.OperationKey
+	afterAdmissionRead := upstream.reads.Load() + 2
+	upstream.unavailableAt.Store(afterAdmissionRead)
 	result, err := service.ConfirmFirstJoin(ctx, alpha, member.ID, alphaPreview.Fingerprint, key)
-	if err != nil || result.Status != "pending" {
+	if err != nil || result == nil || result.Status != "pending" || result.OperationKey != key ||
+		upstream.reads.Load() != afterAdmissionRead {
 		t.Fatalf("lost readback must leave a durable pending result, got %#v, %v", result, err)
+	}
+	admittedKey := fmt.Sprintf("representative-first-join:%d:%d:%d:%s", alpha.ActorID, alpha.ProviderID, alpha.GroupID, key)
+	pending := db.RelationshipOperation.Query().Where(relationshipoperation.OperationKeyEQ(admittedKey)).OnlyX(ctx)
+	if pending.Lifecycle != relationshipoperation.LifecycleInterrupted ||
+		!db.RelationshipOperationMapping.Query().Where(relationshipoperationmapping.OperationIDEQ(pending.ID),
+			relationshipoperationmapping.MappingIDEQ(alphaMapping), relationshipoperationmapping.ActiveEQ(true)).ExistX(ctx) {
+		t.Fatalf("post-admission failure did not preserve interrupted ownership: %+v", pending)
 	}
 	if got := db.RelayGroupMapping.GetX(ctx, alphaMapping).MemberAssignments[localID]; got != 0 {
 		t.Fatalf("pending admission changed the roster: %d", got)
@@ -258,6 +269,12 @@ func TestRepresentativeFirstJoin(t *testing.T) {
 	result, err = service.ConfirmFirstJoin(ctx, alpha, member.ID, alphaPreview.Fingerprint, key)
 	if err != nil || result.Status != "completed" {
 		t.Fatalf("response replay did not return stored completion: %#v, %v", result, err)
+	}
+	if db.RelationshipOperation.GetX(ctx, pending.ID).Lifecycle != relationshipoperation.LifecycleApplied ||
+		db.RelationshipOperation.Query().Where(relationshipoperation.OperationKeyEQ(admittedKey)).CountX(ctx) != 1 ||
+		db.RelationshipOperationMapping.Query().Where(relationshipoperationmapping.OperationIDEQ(pending.ID),
+			relationshipoperationmapping.ActiveEQ(true)).ExistX(ctx) {
+		t.Fatal("same-key recovery did not settle the original operation and release ownership")
 	}
 	saved := db.RelayGroupMapping.GetX(ctx, alphaMapping)
 	sourceGroup, exists := saved.MemberSources[localID]
@@ -276,14 +293,23 @@ func TestRepresentativeFirstJoin(t *testing.T) {
 		err    error
 	}
 	// A Relay read failure cannot establish a refusal for this original key.
-	upstream.unavailableAt.Store(upstream.reads.Load() + 1)
 	denialPreview := lookup(alpha)
 	unread := alphaPreview.OperationKey
-	if result, err := service.ConfirmFirstJoin(ctx, alpha, member.ID, alphaPreview.Fingerprint, unread); result != nil || !errors.Is(err, relayplanning.ErrFirstJoinReadUnknown) {
+	beforeAdmissionRead := upstream.reads.Load() + 1
+	upstream.unavailableAt.Store(beforeAdmissionRead)
+	operationsBefore := db.RelationshipOperation.Query().CountX(ctx)
+	ownersBefore := db.RelationshipOperationMapping.Query().CountX(ctx)
+	if result, err := service.ConfirmFirstJoin(ctx, alpha, member.ID, alphaPreview.Fingerprint, unread); result != nil ||
+		!errors.Is(err, relayplanning.ErrFirstJoinReadUnknown) || upstream.reads.Load() != beforeAdmissionRead {
 		t.Fatalf("failed read settled an operation: %#v, %v", result, err)
 	}
 	if _, err := service.FirstJoinReceipt(ctx, alpha, unread); !ent.IsNotFound(err) {
 		t.Fatalf("a failed read must leave no terminal receipt: %v", err)
+	}
+	if db.RelationshipOperation.Query().CountX(ctx) != operationsBefore ||
+		db.RelationshipOperationMapping.Query().CountX(ctx) != ownersBefore ||
+		db.RelayGroupMapping.GetX(ctx, alphaMapping).MemberAssignments[localID] != 0 || len(upstream.events) != 0 {
+		t.Fatal("pre-admission read failure affected operations, ownership, roster or Relay")
 	}
 
 	// A positive receipt that has been inserted but not committed isn't
@@ -383,4 +409,85 @@ func TestRepresentativeFirstJoin(t *testing.T) {
 	if winners != 1 || (gotAlpha > 0) == (gotBeta > 0) || len(upstream.events) != 0 {
 		t.Fatalf("competing mappings have a single winner and zero Relay writes: %d, %d, %d; %v", winners, gotAlpha, gotBeta, upstream.events)
 	}
+
+	t.Run("receipt uses the same snapshot as authorization", func(t *testing.T) {
+		db.RelayGroupMapping.Update().Where(relaygroupmapping.IDIn(alphaMapping, betaMapping)).
+			SetMemberAssignments(map[string]int64{}).SetMemberSources(map[string]int64{}).AddBaselineRevision(1).SaveX(ctx)
+		admin := db.User.Create().SetUsername("admin").SetEmail("admin@example.com").SetAuthSource("ldap").SetRole("admin").SaveX(ctx)
+		review := lookup(alpha)
+		upstream.unavailableAt.Store(upstream.reads.Load() + 2)
+		initialReceipt, err := service.ConfirmFirstJoin(ctx, alpha, member.ID, review.Fingerprint, review.OperationKey)
+		if err != nil || initialReceipt == nil || initialReceipt.Status != "pending" {
+			t.Fatalf("fixture must have a pending admitted operation: %#v, %v", initialReceipt, err)
+		}
+		operationKey := fmt.Sprintf("representative-first-join:%d:%d:%d:%s", alpha.ActorID, alpha.ProviderID, alpha.GroupID, review.OperationKey)
+		operation := db.RelationshipOperation.Query().Where(relationshipoperation.OperationKeyEQ(operationKey)).OnlyX(ctx)
+
+		type receiptReadKey struct{}
+		readStarted, resumeRead := make(chan struct{}), make(chan struct{})
+		readErr := errors.New("fixture receipt read failed")
+		db.RelationshipOperation.Intercept(ent.InterceptFunc(func(next ent.Querier) ent.Querier {
+			return ent.QuerierFunc(func(ctx context.Context, query ent.Query) (ent.Value, error) {
+				switch ctx.Value(receiptReadKey{}) {
+				case "fail":
+					return nil, readErr
+				case "pause":
+					close(readStarted)
+					select {
+					case <-resumeRead:
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					}
+				}
+				return next.Query(ctx, query)
+			})
+		}))
+		failing := context.WithValue(ctx, receiptReadKey{}, "fail")
+		if result, err := service.FirstJoinReceipt(failing, alpha, review.OperationKey); result != nil || !errors.Is(err, readErr) {
+			t.Fatalf("a failed receipt read must not declare a result: %#v, %v", result, err)
+		}
+
+		paused, cancel := context.WithTimeout(context.WithValue(ctx, receiptReadKey{}, "pause"), 10*time.Second)
+		defer cancel()
+		receipt := make(chan outcome, 1)
+		go func() {
+			result, err := service.FirstJoinReceipt(paused, alpha, review.OperationKey)
+			receipt <- outcome{result, err}
+		}()
+		select {
+		case <-readStarted:
+		case <-paused.Done():
+			t.Fatal("receipt did not reach the operation query after authorizing the representative")
+		}
+
+		// Revocation commits before the administrator settles the operation.
+		db.DirectoryDepartment.UpdateOneID(dept.ID).SetMetadata(map[string]any{}).SaveX(ctx)
+		if err := service.CancelReadOnlyFirstJoin(ctx, operation.ID, admin.ID); err != nil {
+			t.Fatal(err)
+		}
+		close(resumeRead)
+		select {
+		case got := <-receipt:
+			if got.err != nil || got.result == nil || got.result.Status != "pending" || got.result.OperationKey != review.OperationKey {
+				t.Fatalf("receipt crossed the authorization snapshot: %#v, %v", got.result, got.err)
+			}
+		case <-paused.Done():
+			t.Fatal("paused receipt did not finish")
+		}
+
+		if result, err := service.FirstJoinReceipt(ctx, alpha, review.OperationKey); result != nil || !errors.Is(err, relayplanning.ErrRepresentativeAccountScope) {
+			t.Fatalf("revoked representative received a new receipt: %#v, %v", result, err)
+		}
+		settled, err := service.GetRelationshipOperation(ctx, operation.ID)
+		if err != nil || settled == nil || settled.Lifecycle != string(relationshipoperation.LifecycleRestored) ||
+			db.RelationshipOperationMapping.Query().Where(relationshipoperationmapping.OperationIDEQ(operation.ID),
+				relationshipoperationmapping.ActiveEQ(true)).ExistX(ctx) ||
+			db.RelayGroupMapping.GetX(ctx, alphaMapping).MemberAssignments[localID] != 0 || len(upstream.events) != 0 {
+			t.Fatalf("administrator did not settle the pending operation without roster or Relay writes: %#v, %v", settled, err)
+		}
+		canJoin(dept.ID, "member-alice")
+		if result, err := service.FirstJoinReceipt(ctx, alpha, review.OperationKey); err != nil || result == nil || result.Status != "rejected" {
+			t.Fatalf("reauthorized representative could not read the settled receipt: %#v, %v", result, err)
+		}
+	})
 }

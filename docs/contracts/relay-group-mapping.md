@@ -1319,7 +1319,9 @@ operation key before the representative flow can issue the existing 365-day term
 
 The operation receipt only returns the initiating actor's result for the
 original actor, provider, group and operation key while the actor still has
-direct access to the group. For an eligible preview, the server issues a
+direct access to the group. AE reads that grant and the operation in one
+read-only snapshot. A later settlement cannot be returned with authorization
+observed before its revocation. For an eligible preview, the server issues a
 single operation key and authenticates it with the reviewed facts, the local
 employee identity and the scope. An authenticated preview may be confirmed
 only in that scope. All write-capable instances use the same AE encryption key
