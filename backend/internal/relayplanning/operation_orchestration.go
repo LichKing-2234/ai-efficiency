@@ -153,6 +153,9 @@ func (s *Service) activeOperationForKey(ctx context.Context, operationKey string
 }
 
 func persistDurableExecution(ctx context.Context, client *ent.Client, mappings []Mapping, plan *Plan, req ExecuteRequest, steps []durableStepPlan) (*durableExecution, error) {
+	if err := guardMemberAssignmentAdmission(ctx, client, plan, steps); err != nil {
+		return nil, err
+	}
 	actorID := req.InitiatedByUserID
 	if actorID <= 0 {
 		actorID = 1
@@ -166,6 +169,9 @@ func persistDurableExecution(ctx context.Context, client *ent.Client, mappings [
 			directions = []string{"resume"}
 			break
 		}
+	}
+	if plan.RepresentativeFirstJoin != nil {
+		directions = []string{}
 	}
 	operation, err := client.RelationshipOperation.Create().
 		SetOperationKey(req.OperationKey).

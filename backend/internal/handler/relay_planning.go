@@ -471,6 +471,10 @@ func writeMergeRelationshipError(c *gin.Context, err error) bool {
 }
 
 func writeRelayPlanningExecutionError(c *gin.Context, err error) {
+	if errors.Is(err, relayplanning.ErrFirstJoinAssigned) {
+		pkg.Error(c, http.StatusConflict, err.Error())
+		return
+	}
 	if writeMergeRelationshipError(c, err) {
 		return
 	}

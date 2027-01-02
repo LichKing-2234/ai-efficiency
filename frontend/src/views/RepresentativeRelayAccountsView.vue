@@ -2,6 +2,7 @@
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import AppLayout from '@/components/AppLayout.vue'
+import RepresentativeFirstJoin from '@/components/relay/RepresentativeFirstJoin.vue'
 import { usePageOwner } from '@/composables/usePageSession'
 import {
   createRepresentativeRelayAccount,
@@ -399,6 +400,7 @@ onUnmounted(() => {
               {{ member.username }} <span class="text-slate-500">#{{ member.user_id }}</span>
             </li>
           </ul>
+          <RepresentativeFirstJoin v-if="group" :key="groupKey" :group="group" @completed="loadPool" />
         </section>
         <el-input v-model="search" :aria-label="copy.search" :placeholder="copy.search" clearable class="max-w-sm" />
         <el-checkbox-group v-model="selected" :disabled="saving || !pool.editable">

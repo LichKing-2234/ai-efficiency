@@ -2763,9 +2763,22 @@ type sub2apiUsageInfo struct {
 }
 
 func (s *sub2apiRelay) ListUserSubscriptions(ctx context.Context, userID int64) ([]UserSubscription, error) {
+	return s.readAdministrativeUserSubscriptions(ctx, userID, false)
+}
+
+// ReadUserSubscriptionsForFirstJoin requires an explicit subscription list.
+// A missing/null upstream collection cannot establish absence of a subscription.
+func (s *sub2apiRelay) ReadUserSubscriptionsForFirstJoin(ctx context.Context, userID int64) ([]UserSubscription, error) {
+	return s.readAdministrativeUserSubscriptions(ctx, userID, true)
+}
+
+func (s *sub2apiRelay) readAdministrativeUserSubscriptions(ctx context.Context, userID int64, required bool) ([]UserSubscription, error) {
 	items, err := s.listUserSubscriptions(ctx, userID)
 	if err != nil {
 		return nil, err
+	}
+	if required && items == nil {
+		return nil, fmt.Errorf("Relay subscription collection is missing")
 	}
 	out := make([]UserSubscription, 0, len(items))
 	for _, item := range items {

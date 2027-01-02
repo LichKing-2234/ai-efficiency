@@ -345,6 +345,7 @@ func (assignment Assignment) MarshalJSON() ([]byte, error) {
 
 type Plan struct {
 	RepresentativeRename      *representativeRenameTarget `json:"representative_rename,omitempty"`
+	RepresentativeFirstJoin   *firstJoinIntent            `json:"representative_first_join,omitempty"`
 	DepartmentChange          *DepartmentChange           `json:"department_change,omitempty"`
 	RepairItems               []MappingRepairItem         `json:"repair_items,omitempty"`
 	ProviderID                int                         `json:"provider_id"`

@@ -1284,6 +1284,32 @@ until administrator recovery. That recovery checks the original Provider
 configuration, the reviewed group and both names. It leaves every account,
 assignment, subscription and API Key in place.
 
+The group plan accepts an exact AE employee email or local user ID in
+`/user/relay-accounts/groups/:group_id/plan/first-join/preview`. The
+representative may confirm an eligible employee in the directly represented
+target. A positive saved member assignment in any AE mapping counts, across
+providers, platforms and departments. A pending member operation also blocks
+admission. Representative and administrator planning admissions acquire
+transaction locks on the affected AE users in ID order and recheck in-flight
+operations. Explicit administrator moves and additional joins remain
+available after overlapping operations settle.
+
+The first-join confirmation supports reuse of a unique active subscription
+matching the verified Relay user and target group. It checks its identity and
+effective term again before persisting the AE assignment and explicit zero
+source. The action performs no Relay writes. A missing, inactive or incompletely
+read subscription cannot be confirmed through this route. The missing case
+requires a Relay create-only operation with durable lookup by the original
+operation key before the representative flow can issue the existing 365-day term.
+
+The operation receipt only returns the initiating actor's result for the
+original actor, provider, group and operation key. A repeated confirmation
+with the same reviewed fingerprint can finish a pending operation by reading
+Relay again and saving the original local intent. A changed grant, target or
+definitively different subscription rejects that intent. First joins have no
+generic Resume or Restore direction. The UI displays completed only after the
+verified relationship and saved roster have a committed receipt.
+
 The page also saves account pool drafts for administrator review. The current
 Relay account-binding interface updates the account's full group ordering,
 so this page does not confirm pool drafts directly. Department changes,
